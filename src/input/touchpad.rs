@@ -1,17 +1,19 @@
-//! Opt-in Precision Touchpad Raw Input on the existing hotkey pump. No idle clock.
+//! Precision Touchpad swipes on the existing hotkey pump.
 //! HID descriptors, not a vendor-specific packed layout, identify each contact.
 use crate::backend::BackendHandle;
-use crate::layout::TilingEngine;
+use crate::layout::{TilingEngine, WorkspaceDirection};
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+mod swipe_override;
+use swipe_override::SwipeOverride;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Contact {
@@ -19,117 +21,86 @@ pub struct Contact {
     pub x: f64,
     pub y: f64,
 }
-#[derive(Debug, PartialEq)]
-pub enum Swipe {
-    Begin,
-    Delta(f64, f64),
-    End(bool),
-    /// A completed four-finger vertical swipe: `true` (up) opens the overview, `false`
-    /// (down) closes it. Fired once per touch; the spring then animates the camera.
-    Overview(bool),
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Swipe {
+    Workspace(WorkspaceDirection),
+    Window { next: bool },
+    Overview { open: bool },
 }
 
-/// Net centroid travel (device units, where the pad is 300 across) that makes a
-/// four-finger swipe, and how much more vertical than horizontal it must be.
-const OVERVIEW_SWIPE_DISTANCE: f64 = 45.0;
-const OVERVIEW_SWIPE_DOMINANCE: f64 = 1.5;
+const SWIPE_DISTANCE: f64 = 45.0;
+const AXIS_DOMINANCE: f64 = 1.5;
 
-/// niri's four-finger vertical swipe, recognized as a discrete gesture: Windows has no
-/// compositor camera to scrub with the fingers, so the completed swipe toggles and the
-/// existing active-only spring plays. Three fingers keep their own recognizer.
 #[derive(Default)]
-struct FourFinger {
+struct Recognizer {
     last: BTreeMap<u32, (f64, f64)>,
     net: (f64, f64),
-    fired: bool,
+    blocked: bool,
 }
-impl FourFinger {
-    fn frame(&mut self, contacts: &[Contact]) -> Option<bool> {
+
+impl Recognizer {
+    fn frame(&mut self, contacts: &[Contact]) -> Option<Swipe> {
+        let count = contacts.len();
+        if count < self.last.len() {
+            // Commit on the first lift. A fourth finger arriving before that
+            // starts a new candidate and discards the three-finger movement.
+            let swipe = self.completed_swipe();
+            *self = Self {
+                blocked: count > 0,
+                ..Self::default()
+            };
+            return swipe;
+        }
         if contacts.is_empty() {
-            // Every finger lifted: the next touch may fire again.
             *self = Self::default();
+        }
+        if self.blocked || count < 3 {
             return None;
         }
+
         let points: BTreeMap<_, _> = contacts.iter().map(|c| (c.id, (c.x, c.y))).collect();
-        if points.len() != 4
+        if count > 4
+            || points.len() != count
             || points
                 .values()
                 .any(|(x, y)| !x.is_finite() || !y.is_finite())
         {
-            // Any other count ends the swipe; `fired` stays until all fingers lift so one
-            // touch is one action even if a finger leaves and returns.
             self.last.clear();
-            self.net = (0.0, 0.0);
-            return None;
-        }
-        let rebase = !self.last.keys().eq(points.keys());
-        if !rebase && !self.fired {
-            let (dx, dy) = points.iter().fold((0.0, 0.0), |(dx, dy), (id, (x, y))| {
-                let (px, py) = self.last[id];
-                (dx + x - px, dy + y - py)
-            });
-            self.net.0 += dx / 4.0;
-            self.net.1 += dy / 4.0;
-        }
-        self.last = points;
-        if self.fired
-            || self.net.1.abs() < OVERVIEW_SWIPE_DISTANCE
-            || self.net.1.abs() < self.net.0.abs() * OVERVIEW_SWIPE_DOMINANCE
-        {
-            return None;
-        }
-        self.fired = true;
-        // Pad y grows downward: fingers moving up open the overview.
-        Some(self.net.1 < 0.0)
-    }
-}
-#[derive(Default)]
-pub struct Recognizer {
-    last: BTreeMap<u32, (f64, f64)>,
-    active: bool,
-    blocked: bool,
-    four: FourFinger,
-}
-impl Recognizer {
-    pub fn frame(&mut self, contacts: &[Contact]) -> Vec<Swipe> {
-        let mut out = self.three_finger_frame(contacts);
-        out.extend(self.four.frame(contacts).map(Swipe::Overview));
-        out
-    }
-    fn three_finger_frame(&mut self, contacts: &[Contact]) -> Vec<Swipe> {
-        if contacts.is_empty() {
-            self.blocked = false;
-        }
-        let points: BTreeMap<_, _> = contacts.iter().map(|c| (c.id, (c.x, c.y))).collect();
-        let valid = points.len() == 3
-            && points.values().all(|(x, y)| x.is_finite() && y.is_finite())
-            && !self.blocked;
-        let mut out = vec![];
-        if contacts.len() > 3 {
             self.blocked = true;
+            return None;
         }
-        if !valid {
-            if self.active {
-                out.push(Swipe::End(contacts.len() > 3));
-            }
-            self.active = false;
-            self.last.clear();
-            return out;
-        }
-        if !self.active {
-            self.active = true;
-            out.push(Swipe::Begin);
-        } else if self.last.keys().eq(points.keys()) {
+        if self.last.keys().eq(points.keys()) {
             let (dx, dy) = points.iter().fold((0.0, 0.0), |(dx, dy), (id, (x, y))| {
                 let (px, py) = self.last[id];
                 (dx + x - px, dy + y - py)
             });
-            out.push(Swipe::Delta(dx / 3.0, dy / 3.0));
+            self.net.0 += dx / count as f64;
+            self.net.1 += dy / count as f64;
+        } else {
+            self.net = (0.0, 0.0);
         }
         self.last = points;
-        out
+        None
+    }
+
+    fn completed_swipe(&self) -> Option<Swipe> {
+        let (dx, dy) = self.net;
+        let vertical = dy.abs() >= SWIPE_DISTANCE && dy.abs() >= dx.abs() * AXIS_DOMINANCE;
+        match self.last.len() {
+            3 if vertical => Some(Swipe::Workspace(if dy < 0.0 {
+                WorkspaceDirection::Previous
+            } else {
+                WorkspaceDirection::Next
+            })),
+            3 if dx.abs() >= SWIPE_DISTANCE && dx.abs() >= dy.abs() * AXIS_DOMINANCE => {
+                Some(Swipe::Window { next: dx > 0.0 })
+            }
+            4 if vertical => Some(Swipe::Overview { open: dy < 0.0 }),
+            _ => None,
+        }
     }
 }
+
 /// Serial/hybrid reports with Contact Count only in the first report of a frame.
 #[derive(Default)]
 struct Assembly {
@@ -197,6 +168,9 @@ impl Device {
         ids.retain(|c| {
             c.UsagePage == 0x0d && !c.IsRange.as_bool() && c.Anonymous.NotRange.Usage == 0x51
         });
+        if ids.is_empty() {
+            return None;
+        }
         Some(Self {
             data,
             ids,
@@ -232,12 +206,17 @@ impl Device {
                 / (cap.LogicalMax as i64 - cap.LogicalMin as i64) as f64,
         )
     }
-    unsafe fn report(&mut self, report: &[u8]) -> Option<Vec<Contact>> {
+    unsafe fn report(&mut self, report: &[u8], tracking: bool) -> Option<Vec<Contact>> {
         let count = self.value(0x0d, 0, 0x54, report)? as usize;
         if count > 32 {
             return None;
         }
         let scan = self.value(0x0d, 0, 0x56, report).unwrap_or(0);
+        let continuation = count == 0 && self.assembly.scan == Some(scan);
+        if !tracking && count < 3 && !continuation {
+            self.assembly = Assembly::default();
+            return None;
+        }
         let mut contacts = vec![];
         // Keep inactive entries until frame assembly is complete, then filter them.
         for cap in &self.ids {
@@ -294,15 +273,19 @@ struct Service {
     devices: HashMap<isize, Option<Device>>,
     recognizer: Recognizer,
     owner: Option<isize>,
-    clock: Instant,
+    swipe_override: Option<SwipeOverride>,
 }
 thread_local! { static SERVICE: RefCell<Option<Service>> = const { RefCell::new(None) }; }
 
 pub fn configure(enabled: bool, engine: Arc<RwLock<TilingEngine>>, backend: BackendHandle) {
-    shutdown();
     if !enabled {
+        shutdown();
         return;
     }
+    if SERVICE.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    restore_swipes();
     unsafe {
         let class = w!("WiriTouchpadRawInput");
         let wc = WNDCLASSW {
@@ -349,13 +332,92 @@ pub fn configure(enabled: bool, engine: Arc<RwLock<TilingEngine>>, backend: Back
                 hwnd,
                 engine,
                 backend,
-                devices: HashMap::new(),
+                devices: enumerate_devices(),
                 recognizer: Recognizer::default(),
                 owner: None,
-                clock: Instant::now(),
+                swipe_override: None,
             })
         });
         tracing::info!("Precision touchpad Raw Input registered");
+    }
+    refresh_override();
+}
+
+unsafe fn enumerate_devices() -> HashMap<isize, Option<Device>> {
+    let mut devices = HashMap::new();
+    let mut count = 0;
+    let size = size_of::<RAWINPUTDEVICELIST>() as u32;
+    if GetRawInputDeviceList(None, &mut count, size) == u32::MAX || count == 0 {
+        return devices;
+    }
+    let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+    let read = GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, size);
+    if read != u32::MAX {
+        for entry in list
+            .into_iter()
+            .take(read as usize)
+            .filter(|d| d.dwType == RIM_TYPEHID)
+        {
+            if let Some(device) = Device::load(entry.hDevice) {
+                devices.insert(entry.hDevice.0 as isize, Some(device));
+            }
+        }
+    }
+    devices
+}
+
+fn refresh_override() {
+    let (claim, released) = SERVICE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(s) = slot.as_mut() else {
+            return (false, None);
+        };
+        if s.devices.values().any(Option::is_some) {
+            (s.swipe_override.is_none(), None)
+        } else {
+            (false, s.swipe_override.take())
+        }
+    });
+    drop(released);
+    if !claim {
+        return;
+    }
+    match SwipeOverride::claim() {
+        Ok(Some(swipe_override)) => {
+            SERVICE.with(|slot| {
+                if let Some(s) = slot.borrow_mut().as_mut() {
+                    s.swipe_override = Some(swipe_override);
+                }
+            });
+            tracing::info!("Wiri three-finger swipe navigation enabled");
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!("Could not override Windows three-finger swipes: {error:#}");
+        }
+    }
+}
+
+fn restore_swipes() {
+    if let Err(error) = swipe_override::recover() {
+        tracing::warn!("Could not restore Windows three-finger swipes: {error:#}");
+    }
+}
+
+fn navigate_swipe(engine: &Arc<RwLock<TilingEngine>>, backend: &BackendHandle, swipe: Swipe) {
+    let _state_changed = crate::ipc::StateChangeGuard;
+    let mut engine = engine.write();
+    if engine.is_overview() || engine.is_resize_mode() {
+        return;
+    }
+    engine.cancel_composited_transitions(backend);
+    let target = engine.resolve_action_target(backend);
+    match swipe {
+        Swipe::Workspace(direction) => engine.focus_workspace_relative(direction, backend),
+        Swipe::Window { next } => {
+            engine.focus_workspace_window(next, target.map(|target| target.window), backend);
+        }
+        Swipe::Overview { .. } => unreachable!(),
     }
 }
 /// A completed four-finger swipe on the input pump: up opens (or reverses a closing)
@@ -379,7 +441,6 @@ fn overview_swipe(engine: &Arc<RwLock<TilingEngine>>, backend: &BackendHandle, o
 }
 pub fn shutdown() {
     if let Some(s) = SERVICE.with(|s| s.borrow_mut().take()) {
-        super::gestures::external_end(&s.engine, &s.backend, s.clock.elapsed(), true);
         unsafe {
             let devices = [RAWINPUTDEVICE {
                 usUsagePage: 0x0d,
@@ -395,20 +456,26 @@ pub fn shutdown() {
             let _ = DestroyWindow(s.hwnd);
         }
         tracing::info!("Precision touchpad Raw Input removed");
+    } else {
+        restore_swipes();
     }
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if message == WM_INPUT {
         receive(HRAWINPUT(lp.0 as *mut _));
     } else if message == WM_INPUT_DEVICE_CHANGE {
-        SERVICE.with(|s| {
-            if let Some(s) = s.borrow_mut().as_mut() {
-                s.devices.remove(&lp.0);
-                if s.owner == Some(lp.0) {
-                    super::gestures::external_end(&s.engine, &s.backend, s.clock.elapsed(), true);
-                    s.recognizer = Recognizer::default();
-                    s.owner = None;
+        SERVICE.with(|slot| {
+            if let Some(s) = slot.borrow_mut().as_mut() {
+                if wp.0 == GIDC_ARRIVAL as usize {
+                    s.devices.insert(lp.0, Device::load(HANDLE(lp.0 as *mut _)));
+                } else {
+                    s.devices.remove(&lp.0);
+                    if s.owner == Some(lp.0) {
+                        s.recognizer = Recognizer::default();
+                        s.owner = None;
+                    }
                 }
+                super::dispatch::send_work(Box::new(refresh_override));
             }
         });
     }
@@ -463,35 +530,46 @@ unsafe fn receive(raw: HRAWINPUT) {
                 if s.devices.len() >= 16 {
                     return;
                 }
-                s.devices.insert(key, Device::load(header.hDevice));
+                let device = Device::load(header.hDevice);
+                if device.is_some() {
+                    super::dispatch::send_work(Box::new(refresh_override));
+                }
+                s.devices.insert(key, device);
             }
             for report in bytes[header_size + 8..end].chunks_exact(size) {
+                let tracking = s.owner == Some(key);
                 let frame = s
                     .devices
                     .get_mut(&key)
                     .and_then(|d| d.as_mut())
-                    .and_then(|d| d.report(report));
-                if let Some(frame) = frame {
-                    for event in s.recognizer.frame(&frame) {
-                        let engine = s.engine.clone();
-                        let backend = s.backend.clone();
-                        let time = s.clock.elapsed();
-                        match event {
-                            Swipe::Begin => s.owner = Some(key),
-                            Swipe::End(_) => s.owner = None,
-                            _ => {}
+                    .and_then(|d| d.report(report, tracking));
+                let Some(frame) = frame else {
+                    continue;
+                };
+                if frame.len() >= 3 {
+                    s.owner = Some(key);
+                } else if frame.is_empty() {
+                    s.owner = None;
+                }
+                if let Some(swipe) = s.recognizer.frame(&frame) {
+                    super::dispatch::send_work(Box::new(move || {
+                        // This work may run after a reload or toggle closed the service.
+                        let service = SERVICE.with(|slot| {
+                            let slot = slot.borrow();
+                            let s = slot.as_ref()?;
+                            let four = matches!(swipe, Swipe::Overview { .. });
+                            let enabled = (four || s.swipe_override.is_some())
+                                && swipe_override::swipes_off(four);
+                            enabled.then(|| (s.engine.clone(), s.backend.clone()))
+                        });
+                        if let Some((engine, backend)) = service {
+                            tracing::debug!(?swipe, "Precision touchpad swipe recognized");
+                            match swipe {
+                                Swipe::Overview { open } => overview_swipe(&engine, &backend, open),
+                                _ => navigate_swipe(&engine, &backend, swipe),
+                            }
                         }
-                        super::dispatch::send_work(Box::new(move || match event {
-                            Swipe::Begin => super::gestures::external_begin(&engine, &backend),
-                            Swipe::Delta(dx, dy) => {
-                                super::gestures::external_update(&engine, &backend, dx, dy, time)
-                            }
-                            Swipe::End(cancel) => {
-                                super::gestures::external_end(&engine, &backend, time, cancel)
-                            }
-                            Swipe::Overview(open) => overview_swipe(&engine, &backend, open),
-                        }));
-                    }
+                    }));
                 }
             }
         }
@@ -511,125 +589,69 @@ mod tests {
             .collect()
     }
     #[test]
-    fn recorded_three_finger_frames_follow_centroid_and_end_once() {
-        let mut r = Recognizer::default();
-        assert!(r.frame(&frame(0.0, 0.0, 2)).is_empty());
-        assert_eq!(r.frame(&frame(0.0, 0.0, 3)), vec![Swipe::Begin]);
-        assert_eq!(
-            r.frame(&frame(12.0, -5.0, 3)),
-            vec![Swipe::Delta(12.0, -5.0)]
-        );
-        let mut changed = frame(50.0, 50.0, 3);
-        changed[0].id = 8;
-        assert!(
-            r.frame(&changed).is_empty(),
-            "contact replacement rebases, never jumps"
-        );
-        assert_eq!(r.frame(&[]), vec![Swipe::End(false)]);
-        assert!(r.frame(&[]).is_empty());
-    }
-    #[test]
-    fn recorded_swipe_hands_distance_velocity_and_pause_to_kinetics() {
-        use crate::input::gestures::{Axis, SpatialGesture};
-        use std::time::Duration;
-        let mut r = Recognizer::default();
-        let mut g = SpatialGesture::default();
-        for (ms, x) in [(0, 0.0), (20, 12.0), (40, 30.0), (60, 54.0)] {
-            for event in r.frame(&frame(x, 0.0, 3)) {
-                if let Swipe::Delta(dx, dy) = event {
-                    g.update(dx, dy, Duration::from_millis(ms));
-                }
+    fn three_fingers_navigate_one_step_in_each_direction() {
+        for (x, y, expected) in [
+            (60.0, 12.0, Swipe::Window { next: true }),
+            (-60.0, 12.0, Swipe::Window { next: false }),
+            (12.0, 60.0, Swipe::Workspace(WorkspaceDirection::Next)),
+            (12.0, -60.0, Swipe::Workspace(WorkspaceDirection::Previous)),
+        ] {
+            let mut r = Recognizer::default();
+            for _ in 0..2 {
+                assert_eq!(r.frame(&frame(100.0, 100.0, 3)), None);
+                assert_eq!(r.frame(&frame(100.0 + x, 100.0 + y, 3)), None);
+                assert_eq!(r.frame(&frame(100.0 + x, 100.0 + y, 2)), Some(expected));
+                assert_eq!(r.frame(&frame(100.0, 100.0, 3)), None);
+                assert_eq!(r.frame(&frame(100.0 + x, 100.0 + y, 3)), None);
+                assert_eq!(r.frame(&[]), None);
             }
         }
-        assert_eq!(g.axis, Some(Axis::Horizontal));
-        assert_eq!(g.x.position(), 54.0);
-        assert!(g.x.velocity() > 0.0 && g.x.projected() > 54.0);
-        g.release(Duration::from_millis(300));
-        assert_eq!(g.x.velocity(), 0.0);
     }
+
     #[test]
-    fn raw_contacts_are_opt_in_and_niri_off_removes_opt_in() {
+    fn short_diagonal_and_replaced_contacts_do_not_navigate() {
+        for (x, y) in [(30.0, 0.0), (90.0, 80.0)] {
+            let mut r = Recognizer::default();
+            r.frame(&frame(0.0, 0.0, 3));
+            r.frame(&frame(x, y, 3));
+            assert_eq!(r.frame(&[]), None);
+        }
+        let mut r = Recognizer::default();
+        r.frame(&frame(0.0, 0.0, 3));
+        r.frame(&frame(50.0, 0.0, 3));
+        let mut replaced = frame(150.0, 0.0, 3);
+        replaced[0].id = 8;
+        r.frame(&replaced);
+        assert_eq!(r.frame(&[]), None);
+    }
+
+    #[test]
+    fn four_fingers_cancel_navigation_and_vertical_travel_controls_overview() {
+        for (x, y, expected) in [
+            (0.0, -60.0, Some(Swipe::Overview { open: true })),
+            (0.0, 60.0, Some(Swipe::Overview { open: false })),
+            (60.0, 0.0, None),
+        ] {
+            let mut r = Recognizer::default();
+            r.frame(&frame(40.0, 100.0, 3));
+            r.frame(&frame(100.0, 100.0, 3));
+            r.frame(&frame(100.0, 100.0, 4));
+            r.frame(&frame(100.0 + x, 100.0 + y, 4));
+            assert_eq!(r.frame(&frame(100.0 + x, 100.0 + y, 3)), expected);
+            assert_eq!(r.frame(&frame(40.0, 100.0, 3)), None);
+            assert_eq!(r.frame(&[]), None);
+        }
+    }
+
+    #[test]
+    fn raw_swipes_are_on_by_default_and_can_be_disabled() {
         let decode = |text| crate::config::decode::decode_text(text, "", None);
-        assert!(!decode("").config.input.touchpad_enabled);
-        let enabled = decode("input { touchpad { } }");
-        assert!(!enabled.has_errors());
-        assert!(enabled.config.input.touchpad_enabled);
+        assert!(decode("").config.input.touchpad_enabled);
         let disabled = decode("input { touchpad { off; } }");
         assert!(!disabled.has_errors());
         assert!(!disabled.config.input.touchpad_enabled);
     }
-    #[test]
-    fn fourth_finger_cancels_and_requires_all_up() {
-        let mut r = Recognizer::default();
-        r.frame(&frame(0.0, 0.0, 3));
-        assert_eq!(r.frame(&frame(5.0, 0.0, 4)), vec![Swipe::End(true)]);
-        assert!(r.frame(&frame(5.0, 0.0, 3)).is_empty());
-        r.frame(&[]);
-        assert_eq!(r.frame(&frame(5.0, 0.0, 3)), vec![Swipe::Begin]);
-    }
-    fn four_at(y: f64, x: f64) -> Vec<Contact> {
-        frame(x, y, 4)
-    }
-    #[test]
-    fn four_finger_vertical_swipe_fires_once_and_rearms_after_all_fingers_lift() {
-        let mut r = Recognizer::default();
-        assert!(!r
-            .frame(&four_at(200.0, 50.0))
-            .contains(&Swipe::Overview(true)));
-        // Fingers travel up the pad (y shrinks): below the distance nothing happens.
-        assert!(!r
-            .frame(&four_at(180.0, 50.0))
-            .contains(&Swipe::Overview(true)));
-        // Crossing the distance opens exactly once; continuing to swipe does not repeat.
-        let fired = r.frame(&four_at(150.0, 50.0));
-        assert!(fired.contains(&Swipe::Overview(true)), "{fired:?}");
-        assert!(r.frame(&four_at(60.0, 50.0)).is_empty());
-        assert!(r.frame(&four_at(220.0, 50.0)).is_empty());
-        // Three fingers while four are lifting keep it spent for this touch.
-        assert!(r.frame(&frame(50.0, 100.0, 3)).is_empty());
-        assert!(r.frame(&four_at(40.0, 50.0)).is_empty());
-        r.frame(&[]);
-        // A new touch swiping down closes.
-        r.frame(&four_at(40.0, 50.0));
-        let closed = r.frame(&four_at(100.0, 50.0));
-        assert!(closed.contains(&Swipe::Overview(false)), "{closed:?}");
-    }
-    #[test]
-    fn four_finger_swipe_must_be_mostly_vertical_and_ignores_rebased_contacts() {
-        let mut r = Recognizer::default();
-        r.frame(&four_at(100.0, 0.0));
-        // Long sideways travel with little vertical movement is not an overview swipe.
-        for x in [40.0, 80.0, 120.0, 160.0] {
-            assert!(!r
-                .frame(&four_at(100.0 - x / 10.0, x))
-                .iter()
-                .any(|e| matches!(e, Swipe::Overview(_))));
-        }
-        let mut r = Recognizer::default();
-        r.frame(&four_at(200.0, 50.0));
-        // A replaced finger rebases: its id jump must not count as travel.
-        let mut replaced = four_at(200.0, 50.0);
-        replaced[0].id = 9;
-        replaced[0].y = 20.0;
-        assert!(r.frame(&replaced).is_empty());
-        assert!(r.frame(&replaced).is_empty());
-        let mut moved = replaced.clone();
-        for contact in &mut moved {
-            contact.y -= 50.0;
-        }
-        assert!(r.frame(&moved).contains(&Swipe::Overview(true)));
-    }
-    #[test]
-    fn three_fingers_never_produce_an_overview_swipe() {
-        let mut r = Recognizer::default();
-        r.frame(&frame(50.0, 200.0, 3));
-        for y in [150.0, 100.0, 20.0] {
-            assert!(!r
-                .frame(&frame(50.0, y, 3))
-                .iter()
-                .any(|e| matches!(e, Swipe::Overview(_))));
-        }
-    }
+
     #[test]
     fn overview_swipe_opens_closes_and_ignores_close_when_not_open() {
         use crate::layout::Monitor;

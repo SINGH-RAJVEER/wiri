@@ -313,20 +313,7 @@ pub fn cancel() {
     }
 }
 
-/// Raw touchpad reports call these on the dispatcher thread. Deltas are in
-/// logical gesture units (300 horizontal / 300 vertical = a full view/workspace).
-pub fn external_begin(engine: &Arc<RwLock<TilingEngine>>, backend: &BackendHandle) {
-    let mut position = windows::Win32::Foundation::POINT::default();
-    let point = if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut position) }
-        .is_ok()
-    {
-        Point::new(position.x, position.y)
-    } else {
-        Point::new(0, 0)
-    };
-    begin(engine, backend, point, true);
-}
-/// Promoted absolute touch/pen movement uses physical pixels, not PTP units.
+/// Promoted touch and pen gestures start at the contact's screen position.
 pub fn external_begin_at(
     engine: &Arc<RwLock<TilingEngine>>,
     backend: &BackendHandle,
@@ -344,24 +331,6 @@ pub fn external_update_pixels(
     SESSION.with(|slot| {
         if let Some(s) = slot.borrow_mut().as_mut().filter(|s| s.touchpad) {
             s.gesture.update(dx, dy, time);
-            display(s, engine, backend);
-        }
-    });
-}
-pub fn external_update(
-    engine: &Arc<RwLock<TilingEngine>>,
-    backend: &BackendHandle,
-    dx: f64,
-    dy: f64,
-    time: Duration,
-) {
-    SESSION.with(|slot| {
-        if let Some(s) = slot.borrow_mut().as_mut().filter(|s| s.touchpad) {
-            s.gesture.update(
-                dx * s.context.width / 300.0,
-                dy * s.context.height / 300.0,
-                time,
-            );
             display(s, engine, backend);
         }
     });

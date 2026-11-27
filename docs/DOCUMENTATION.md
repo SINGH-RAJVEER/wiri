@@ -226,7 +226,7 @@ A config with a mistake does not load; niri does the same.
 * **Errors** reject the file: a syntax error, an unknown section or key (with a "did you mean"), a
   value of the wrong type or out of range, a bad color, an unknown bind action, a bad regular
   expression, a missing `include`.  Each one names `file:line:column`.
-* **Warnings** load the file and say what is ignored: a niri option wiri does not have (`touchpad {}`,
+* **Warnings** load the file and say what is ignored: an unsupported niri option (`touchpad { dwtp; }`,
   `animations { workspace-switch {...} }`, `prefer-no-csd`), a bind that cannot work on Windows (an AltGr
   modifier, a mouse or media-key trigger, a niri action wiri lacks), a duplicate bind.
 * At startup an erroneous config is not used: wiri starts with its defaults and shows a tray balloon
@@ -251,11 +251,12 @@ depth is limited to 8, a file that includes itself is an error, and the included
 | `mod-key "ctrl-alt"` | what `Mod` means in binds: `ctrl-alt` (default), `alt`, `ctrl`, `super`, `win-alt`, `ctrl-shift` |
 | `keyboard { repeat-delay N; repeat-rate N; numlock }` | `repeat-rate` also paces held-key binds |
 | `mouse { natural-scroll; scroll-speed N; acceleration N; sensitivity N; tap-to-click }` | wiri's own wheel binds; `scroll-factor N` is niri's name for `scroll-speed` |
+| `touchpad { off; }` | disable Wiri's Precision Touchpad gestures and restore Windows' three-finger swipes |
 | `focus-follows-mouse` / `warp-mouse-to-focus` / `focus-delay-ms N` | flags (or `true`/`false`) |
 | `workspace-auto-back-and-forth` | asking for the workspace you are on goes back to the previous one |
 | `touch { enable; tap-to-click; scroll-speed N }` | |
 
-niri's `touchpad`, `trackpoint`, `trackball`, `tablet`, `xkb`, `track-layout`, `mod-key-nested` and
+niri's `trackpoint`, `trackball`, `tablet`, `xkb`, `track-layout`, `mod-key-nested` and
 `disable-power-key-handling` are accepted with a warning: Windows has one pointer setup for all devices.
 
 ### `cursor {}`
@@ -418,9 +419,15 @@ block may carry its own `hot-corners {}`, which replaces the global one for that
 empty `gestures {}` or either of those blocks turns the drag-capture approximation on, a block
 holding only `hot-corners` does not.
 
-With `input { touchpad { } }` (a Precision Touchpad; set Windows' own three- and four-finger
-Swipes to Nothing first) three fingers move the view or switch workspace and a four-finger swipe up
-or down opens or closes the overview.
+On a Precision Touchpad, three-finger swipes navigate when Wiri is running. Swipe up or down to
+switch to the workspace above or below. Swipe left or right to cycle backward or forward through
+windows in the active workspace, including stacked and floating windows. Wiri temporarily takes over
+Windows' three-finger swipes on supported Windows 11 builds and restores the previous setting on
+quit. On other builds, set **Three-finger gestures → Swipes** to **Nothing** in Windows Touchpad
+settings to let Wiri use those swipes.
+
+If Windows' four-finger **Swipes** setting is **Nothing**, a four-finger swipe up opens Wiri's
+overview and a swipe down closes it.
 
 ### Programs to start
 

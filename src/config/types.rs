@@ -207,7 +207,7 @@ pub struct InputConfig {
     pub touch_enabled: bool,
     /// Opt-in promoted tablet pen gestures (input.tablet without off).
     pub tablet_enabled: bool,
-    /// Opt-in raw Precision Touchpad contacts: presence of input.touchpad without off.
+    /// Precision Touchpad swipe navigation, enabled unless `input.touchpad.off` is set.
     pub touchpad_enabled: bool,
     /// Convert a tap into a left-click event (mirrors trackpad behaviour).
     pub touch_tap_to_click: bool,
@@ -285,7 +285,7 @@ impl InputConfig {
             numlock: false,
             touch_enabled: false,
             tablet_enabled: false,
-            touchpad_enabled: false,
+            touchpad_enabled: true,
             touch_tap_to_click: true,
             touch_scroll_speed: 1.0,
             accel_profile: None,

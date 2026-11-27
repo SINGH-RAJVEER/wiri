@@ -289,6 +289,59 @@ impl TilingEngine {
         true
     }
 
+    /// Cycle the focused workspace's windows in column order, then floating windows.
+    pub(crate) fn focus_workspace_window(
+        &mut self,
+        next: bool,
+        foreground: Option<WindowId>,
+        backend: &BackendHandle,
+    ) {
+        let Some(monitor) = self.monitors.focused() else {
+            return;
+        };
+        let Some(workspace) = monitor.workspace() else {
+            return;
+        };
+        let mut floats: Vec<_> = self
+            .floating_windows
+            .iter()
+            .copied()
+            .filter(|&window| {
+                self.float_location(window) == Some((monitor.output_id, monitor.active_workspace))
+            })
+            .collect();
+        // Focus can raise a float, so z-order is unsuitable for a stable cycle.
+        floats.sort_unstable_by_key(|window| {
+            (
+                self.float_rect_of(*window).map(|rect| rect.loc.x),
+                window.as_isize(),
+            )
+        });
+        let windows: Vec<_> = workspace
+            .columns
+            .iter()
+            .flat_map(|column| column.tiles.iter().map(|tile| tile.window_id))
+            .chain(floats)
+            .filter(|window| !self.minimized.contains_key(window))
+            .collect();
+        let Some(last) = windows.len().checked_sub(1) else {
+            return;
+        };
+        let current = foreground
+            .filter(|window| windows.contains(window))
+            .or(workspace.active_float)
+            .or(monitor.focus_window);
+        let index = current.and_then(|window| windows.iter().position(|&id| id == window));
+        let target = if next {
+            windows[index.map_or(0, |index| (index + 1) % windows.len())]
+        } else {
+            windows[index.and_then(|index| index.checked_sub(1)).unwrap_or(last)]
+        };
+        if Some(target) != current {
+            self.focus_action_window(target, backend);
+        }
+    }
+
     pub(super) fn focus_step(
         &mut self,
         step: FocusStep,
@@ -518,6 +571,33 @@ mod tests {
             .and_then(|m| m.focus_window)
             .map(WindowId::as_isize)
     }
+
+    #[test]
+    fn workspace_window_cycle_includes_stacked_and_floating_windows() {
+        let (mut engine, backend) = fixture();
+        let output = engine.monitors.focused_id().unwrap();
+        let monitor = engine.monitors.get_mut(&output).unwrap();
+        let workspace = monitor.active_workspace;
+        let floating = WindowId::new(103);
+        monitor.remove_window(floating);
+        engine.register_float(floating, output, workspace, Rect::new(50, 50, 300, 200));
+        engine.focus_action_window(WindowId::new(100), &backend);
+
+        for (next, order) in [(true, [101, 102, 103, 100]), (false, [103, 102, 101, 100])] {
+            for expected in order {
+                engine.focus_workspace_window(next, None, &backend);
+                let monitor = engine.monitors.focused().unwrap();
+                let current = monitor
+                    .workspace()
+                    .unwrap()
+                    .active_float
+                    .or(monitor.focus_window);
+                assert_eq!(current, Some(WindowId::new(expected)));
+                assert_eq!(monitor.active_workspace, workspace);
+            }
+        }
+    }
+
     #[test]
     fn floating_focus_keeps_the_tiled_workspace_memory() {
         let (mut engine, backend) = fixture();

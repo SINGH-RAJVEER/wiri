@@ -463,8 +463,8 @@ pub fn restore() {
     }
 }
 
-/// The touchpad switch `toggle-touchpad` flips: `configured` is `input { touchpad { } }` without
-/// `off`.  Returns whether the touchpad is on afterwards.
+/// The touchpad switch `toggle-touchpad` flips. `configured` is false for
+/// `input { touchpad { off; } }`. Returns whether the touchpad is on afterwards.
 pub fn toggle_touchpad(configured: bool) -> bool {
     let was_off = TOUCHPAD_TOGGLED_OFF.fetch_xor(true, Ordering::AcqRel);
     let on = configured && was_off;

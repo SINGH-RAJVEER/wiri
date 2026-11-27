@@ -600,6 +600,7 @@ pub fn current_bindings() -> Vec<RegisteredBinding> {
 
 pub struct MessageLoop {
     running: Arc<Mutex<bool>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     quit_tx: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
 }
 
@@ -608,6 +609,7 @@ impl MessageLoop {
         let running = Arc::new(Mutex::new(false));
         Ok(Self {
             running,
+            thread: Mutex::new(None),
             quit_tx: Arc::new(Mutex::new(None)),
         })
     }
@@ -621,17 +623,27 @@ impl MessageLoop {
         engine: Arc<parking_lot::RwLock<TilingEngine>>,
         backend_handle: BackendHandle,
     ) {
+        let mut thread = self.thread.lock();
+        if thread.is_some() {
+            return;
+        }
         let running = self.running.clone();
+        *running.lock() = true;
         let quit_tx = self.quit_tx.clone();
         // The one session UI thread: the hotkey window, the low-level keyboard hook, the
         // compositor and decoration windows and the tray icon all pump here.
         let spawned = std::thread::Builder::new()
             .name("wiri-ui".to_string())
             .spawn(move || {
-                Self::run_message_loop(running, engine, backend_handle, quit_tx);
+                Self::run_message_loop(running.clone(), engine, backend_handle, quit_tx);
+                *running.lock() = false;
             });
-        if let Err(e) = spawned {
-            error!("Failed to start the hotkey message loop: {}", e);
+        match spawned {
+            Ok(handle) => *thread = Some(handle),
+            Err(e) => {
+                *self.running.lock() = false;
+                error!("Failed to start the hotkey message loop: {}", e);
+            }
         }
     }
 
@@ -740,7 +752,6 @@ impl MessageLoop {
             &bind_options,
         );
 
-        *running.lock() = true;
         info!(
             "Hotkey message loop started on thread {:?}",
             std::thread::current().id()
@@ -749,7 +760,7 @@ impl MessageLoop {
         // Standard GetMessageW message loop
         unsafe {
             let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-            loop {
+            while *running.lock() {
                 let ret = GetMessageW(&mut msg, None, 0, 0);
                 if ret.0 == 0 || ret.0 == -1 {
                     break;
@@ -778,7 +789,6 @@ impl MessageLoop {
                     crate::input::focus::reload();
                     crate::input::dnd::configure(engine.clone(), backend_handle.clone());
                     crate::input::touchpen::shutdown();
-                    crate::input::touchpad::shutdown();
                     crate::input::gestures::configure(engine.clone(), backend_handle.clone());
                     let touchpad_enabled = engine
                         .read()
@@ -955,14 +965,19 @@ impl MessageLoop {
     }
 
     pub fn stop(&self) {
+        let mut thread = self.thread.lock();
         *self.running.lock() = false;
         crate::overlay::screenshot_ui::cancel();
         crate::input::stop_keyboard_hook();
-        let state = HOTKEY_THREAD.lock();
-        if let Some(s) = &*state {
+        let thread_id = HOTKEY_THREAD.lock().as_ref().map(|state| state.thread_id);
+        if let Some(thread_id) = thread_id {
             unsafe {
-                let _ = PostThreadMessageW(s.thread_id, WM_STOP_MESSAGE_LOOP, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(thread_id, WM_STOP_MESSAGE_LOOP, WPARAM(0), LPARAM(0));
             }
+        }
+        // The UI thread owns the gesture override and restores it during cleanup.
+        if let Some(handle) = thread.take() {
+            let _ = handle.join();
         }
     }
 

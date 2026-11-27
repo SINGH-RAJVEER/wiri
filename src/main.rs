@@ -1098,6 +1098,9 @@ async fn run() -> Result<()> {
     animation_worker.abort();
     let _ = animation_worker.await;
 
+    // The UI thread restores the native swipe setting and stops dispatching layout actions.
+    message_loop.stop();
+
     // Lane P: give the user their own pointer settings back before anything else goes away.
     wiri::input::pointer_settings::restore();
 
