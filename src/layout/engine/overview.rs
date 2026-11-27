@@ -8,7 +8,10 @@
 use super::{AppliedState, BackendHandle, OverviewState, TilingEngine};
 use crate::layout::animation::Animation;
 use crate::layout::overview_geometry;
-use crate::overlay::thumbnail_overview::{OverviewCommand, OverviewContext, OverviewWorkspace};
+use crate::overlay::thumbnail_overview::{
+    OverviewCommand, OverviewContext, OverviewFrame, OverviewTile, OverviewWindowState,
+    OverviewWorkspace,
+};
 use crate::utils::{OutputId, Point, Rect, WindowId};
 
 #[derive(Default)]
@@ -16,6 +19,7 @@ pub(super) struct OverviewCamera {
     pub timeline: Option<Animation>,
     pub closing: bool,
     pub output: Option<OutputId>,
+    pub selected_float: Option<WindowId>,
     /// niri's `workspace_render_idx`: the fractional index of the workspace the
     /// camera is centred on.  It pans (never jumps) when the focused workspace
     /// changes, exactly like niri's workspace-switch animation.
@@ -68,6 +72,38 @@ pub(super) fn overview_workspace_stack(
 }
 
 impl TilingEngine {
+    pub(super) fn overview_native_state(
+        &self,
+        output: OutputId,
+    ) -> std::collections::HashMap<WindowId, OverviewWindowState> {
+        let tiles = self
+            .monitors
+            .get(&output)
+            .into_iter()
+            .flat_map(|monitor| monitor.workspaces.values())
+            .flat_map(|ws| &ws.columns)
+            .flat_map(|col| col.tiles.iter().map(|tile| tile.window_id));
+        let floats = self
+            .float_homes
+            .iter()
+            .filter_map(|(&wid, home)| (home.output == output).then_some(wid));
+        tiles
+            .chain(floats)
+            .filter_map(|id| {
+                let state = self.applied_state.get(&id)?;
+                let rect = state.rect;
+                Some((
+                    id,
+                    OverviewWindowState {
+                        id,
+                        visible: state.visible,
+                        rect: (state.visible && rect.size.w > 0 && rect.size.h > 0).then_some(rect),
+                    },
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn overview_options(&self) -> crate::config::overview_config::OverviewConfig {
         let mut options = self
             .full_config
@@ -123,11 +159,6 @@ impl TilingEngine {
                 overview_geometry::configured_zoom(self.overview_options().zoom)
             };
             self.start_overview_camera(target);
-            // Even an Off retarget needs one frame to retire a closing host.
-            if self.overview_camera.closing && !self.overview_camera.animating() {
-                self.overview_camera.timeline =
-                    Some(Animation::new(0.0, 1.0, 1, crate::layout::Easing::Linear));
-            }
         }
     }
 
@@ -139,15 +170,34 @@ impl TilingEngine {
             return true;
         }
         self.overview_camera.closing = true;
+        self.retarget_overview_vertical_camera();
+        if let Some(output) = self.overview_camera.output {
+            // Resolve the normal view's camera while the thumbnails still cover it.
+            if self.overview_camera.selected_float.is_none() {
+                self.reveal_focused_column(output);
+            }
+        }
         self.start_overview_camera(1.0);
-        self.overview_camera.animating()
+        self.overview_close_animating()
     }
 
-    pub(super) fn tick_overview_camera(&mut self, delta_ms: u32, backend: &BackendHandle) {
-        // niri animates the workspace stack's vertical camera with the workspace
-        // switch and the zoom with the overview open/close animation; both are
-        // ticked here, then one layout pass republishes the scene.
-        let mut moved = false;
+    fn overview_close_animating(&self) -> bool {
+        self.overview_camera.animating()
+            || (self.animation_wake.is_some()
+                && self.overview_camera.output.is_some_and(|output| {
+                    self.animation
+                        .get_value(&crate::layout::AnimationTarget::ScrollX(output))
+                        .is_some()
+                }))
+    }
+
+    pub(super) fn tick_overview_camera(
+        &mut self,
+        delta_ms: u32,
+        mut moved: bool,
+        backend: &BackendHandle,
+    ) {
+        // Publish once after advancing the horizontal camera, workspace pan and zoom.
         let mut finished_pan = false;
         if let Some((a, target)) = &mut self.overview_camera.pan {
             if !a.is_finished() {
@@ -169,16 +219,19 @@ impl TilingEngine {
                     state.zoom = zoom;
                 }
                 moved = true;
-                if a.is_finished() && self.overview_camera.closing {
-                    self.finish_overview_close(backend);
-                    return;
-                }
             }
         }
         if moved {
             if let Some(output) = self.overview_camera.output {
-                self.apply_layout_for_monitor(output, backend);
+                if let (Some(sink), Some(frame)) =
+                    (&self.thumbnail_overview, self.overview_frame(output))
+                {
+                    sink.update(frame);
+                }
             }
+        }
+        if self.overview_camera.closing && !self.overview_close_animating() {
+            self.finish_overview_close(backend);
         }
     }
 
@@ -237,15 +290,16 @@ impl TilingEngine {
         let Some(output) = self.monitors.focused_id() else {
             return;
         };
-        let Some(sink) = self.thumbnail_overview.clone() else {
-            return;
-        };
         if self.overview.is_some() {
             if self.overview_camera.closing {
                 self.overview_camera.closing = false;
+                self.overview_camera.selected_float = None;
                 self.start_overview_camera(overview_geometry::configured_zoom(
                     self.overview_options().zoom,
                 ));
+                if let Some(output) = self.overview_camera.output {
+                    self.publish_overview_frame(output, backend, false);
+                }
                 crate::a11y::announce_overview(true);
             }
             return;
@@ -271,30 +325,37 @@ impl TilingEngine {
         self.start_overview_camera(overview_geometry::configured_zoom(
             self.overview_options().zoom,
         ));
-        sink.enter();
-        let sources: Vec<_> = self
-            .monitors
-            .get(&output)
-            .into_iter()
-            .flat_map(|m| m.workspaces.values())
-            .flat_map(|ws| &ws.columns)
-            .flat_map(|col| {
-                col.visible_tile_indices()
-                    .into_iter()
-                    .map(|i| col.tiles[i].window_id)
-            })
-            .collect();
-        for wid in sources {
-            sink.register(wid, wid.as_isize());
-            // Hidden HWNDs yield stale/blank DWM surfaces. Let them render behind the opaque
-            // topmost host. SW_SHOWNOACTIVATE never steals keyboard focus.
-            let _ = backend.show_window(wid.as_isize(), true);
-            self.applied_state
+        self.publish_overview_frame(output, backend, true);
+    }
+
+    pub(super) fn publish_overview_frame(
+        &mut self,
+        output: OutputId,
+        backend: &BackendHandle,
+        entering: bool,
+    ) {
+        let (Some(sink), Some(frame)) =
+            (self.thumbnail_overview.clone(), self.overview_frame(output))
+        else {
+            return;
+        };
+        for &wid in frame.tiles.keys() {
+            let state = self
+                .applied_state
                 .entry(wid)
-                .or_insert_with(AppliedState::unset)
-                .visible = true;
+                .or_insert_with(AppliedState::unset);
+            if !state.visible && backend.show_window(wid.as_isize(), true).is_ok() {
+                state.visible = true;
+            }
         }
-        self.apply_layout_for_monitor(output, backend);
+        if entering {
+            if let Some(decor) = &self.decor {
+                decor.set_output(output.as_u64(), Vec::new());
+            }
+            sink.enter(frame);
+        } else {
+            sink.update(frame);
+        }
     }
 
     /// The tiles of every workspace on `output` under the overview camera, as
@@ -317,9 +378,20 @@ impl TilingEngine {
         &self,
         output: OutputId,
     ) -> (Vec<(WindowId, Rect)>, Vec<(WindowId, Rect)>) {
-        let Some(monitor) = self.monitors.get(&output) else {
+        let Some(frame) = self.overview_frame(output) else {
             return (Vec::new(), Vec::new());
         };
+        let mut positions = Vec::with_capacity(frame.tiles.len());
+        let mut clips = Vec::with_capacity(frame.tiles.len());
+        for (wid, tile) in frame.tiles {
+            positions.push((wid, tile.rect));
+            clips.push((wid, tile.clip));
+        }
+        (positions, clips)
+    }
+
+    fn overview_frame(&self, output: OutputId) -> Option<OverviewFrame> {
+        let monitor = self.monitors.get(&output)?;
         // The camera spans the full work area; each workspace resolves its own
         // insets inside it (C2), rather than inheriting the active workspace's view.
         let view = monitor.work_area;
@@ -331,8 +403,7 @@ impl TilingEngine {
             .then(|| self.camera_offset(output));
         let workspaces =
             overview_workspace_stack(monitor, view, zoom, self.overview_camera.render_index);
-        let mut positions = Vec::new();
-        let mut clips = Vec::new();
+        let mut tiles = std::collections::HashMap::new();
         for entry in &workspaces {
             let (id, workspace_rect) = (entry.id, entry.rect);
             let Some(ws) = monitor.workspaces.get(&id) else {
@@ -342,12 +413,6 @@ impl TilingEngine {
             // camera transform places that inside the shared stack entry.
             let cfg = self.effective_config_for_workspace(output, id);
             let workspace_view = Self::precise_tiling_area(monitor, cfg);
-            let view_rect = Rect::new(
-                workspace_view.loc.x,
-                workspace_view.loc.y,
-                workspace_view.width as u32,
-                workspace_view.height as u32,
-            );
             // The horizontal camera: the layout already applies this workspace's own
             // scroll offset (niri's `render_scrolling`), so only the difference a shared
             // monitor camera needs is applied here.  With `unified-grid` on that
@@ -365,9 +430,16 @@ impl TilingEngine {
             );
             let mut push = |wid: WindowId, rect: Rect, camera: i32| {
                 let panned = Rect::new(rect.loc.x - camera, rect.loc.y, rect.size.w, rect.size.h);
-                let screen = overview_geometry::zoom_tile(panned, workspace_rect, view_rect, zoom);
-                positions.push((wid, screen));
-                clips.push((wid, workspace_rect));
+                let screen = overview_geometry::zoom_tile(panned, workspace_rect, view, zoom);
+                if !self.native_move_resize_active(wid) && !self.minimized.contains_key(&wid) {
+                    tiles.insert(
+                        wid,
+                        OverviewTile {
+                            rect: screen,
+                            clip: workspace_rect,
+                        },
+                    );
+                }
             };
             for (wid, rect) in normal {
                 push(wid, rect, camera);
@@ -384,18 +456,16 @@ impl TilingEngine {
                 push(wid, rect, 0);
             }
         }
-        // One session host exists, on the output the camera opened over: another
-        // output's layout pass must not republish its own geometry to that host.
-        let hosted = self.overview_camera.output.map_or(true, |o| o == output);
-        if let (true, Some(sink)) = (hosted, &self.thumbnail_overview) {
-            sink.set_appearance(self.overview_options(), zoom);
-            sink.set_context(OverviewContext {
+        Some(OverviewFrame {
+            context: OverviewContext {
                 bounds: monitor.bounds,
                 workspaces,
-                focused: monitor.focus_window,
-            });
-        }
-        (positions, clips)
+                focused: self.overview_camera.selected_float.or(monitor.focus_window),
+            },
+            tiles,
+            appearance: self.overview_options(),
+            zoom,
+        })
     }
 
     /// The workspace the overview currently draws under `point` (screen pixels), found in
@@ -419,13 +489,15 @@ impl TilingEngine {
 
     /// Called by the session-local host, never while holding a host mutex.
     pub fn overview_command(&mut self, command: OverviewCommand, backend: &BackendHandle) {
-        if !self.is_overview() {
+        if !self.is_overview() || self.overview_camera.closing {
             return;
         }
         match command {
             OverviewCommand::SelectWindow(wid) => {
-                if self.floating_windows.contains(&wid) {
-                    self.focus_float(wid, backend);
+                if let Some((output, workspace)) = self.float_location(wid) {
+                    self.monitors.set_focused(output);
+                    self.switch_workspace_in_overview(workspace, backend);
+                    self.overview_camera.selected_float = Some(wid);
                     self.exit_overview(backend);
                 } else if let Some((output, ws, _)) = self.locate_window(wid) {
                     self.monitors.set_focused(output);
@@ -518,7 +590,7 @@ mod tests {
             normal[0].1.size.w,
             normal[0].1.size.h,
         );
-        let expected = overview_geometry::zoom_tile(panned, rects[1], inset, zoom);
+        let expected = overview_geometry::zoom_tile(panned, rects[1], view, zoom);
         let (scene, clips) = engine.workspace_overview_scene(output);
         assert_eq!(
             scene.iter().find(|(wid, _)| *wid == id).unwrap().1,
@@ -539,7 +611,7 @@ mod tests {
             1.0,
         );
         assert_ne!(
-            overview_geometry::zoom_tile(wrong[0].1, rects[1], inset, zoom),
+            overview_geometry::zoom_tile(wrong[0].1, rects[1], view, zoom),
             expected
         );
         // The inactive workspace's insets really differ from the view the camera spans.
@@ -586,13 +658,7 @@ mod tests {
             cfg,
             1.0,
         );
-        let view_rect = Rect::new(
-            inset.loc.x,
-            inset.loc.y,
-            inset.width as u32,
-            inset.height as u32,
-        );
-        let expected = overview_geometry::zoom_tile(normal[0].1, ws, view_rect, 0.5);
+        let expected = overview_geometry::zoom_tile(normal[0].1, ws, view, 0.5);
         assert_eq!(scaled, expected);
         // 700 px of camera at half zoom is 350 px: the column is scrolled out of the
         // workspace and therefore cropped away, not drawn inside it.
@@ -626,8 +692,10 @@ mod tests {
         e.enter_overview(&backend);
         assert_eq!(e.overview_zoom(), 1.0);
         assert!(e.has_active_animations());
+        let native_calls = e.win32_call_count;
         e.tick_animations_with_backend(50, &backend);
         assert!(e.overview_zoom() > 0.5 && e.overview_zoom() < 1.0);
+        assert_eq!(e.win32_call_count, native_calls);
         let zoom = e.overview_zoom();
         e.exit_overview(&backend);
         // Reversing preserves the displayed position and reuses the host/session.

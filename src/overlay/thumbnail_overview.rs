@@ -5,8 +5,7 @@
 //! or timer). Engine calls only publish snapshots and post messages: in
 //! particular, `exit` never waits while the engine lock is held.
 //!
-//! The engine supplies workspace backgrounds and its keyboard focus through
-//! `set_context`, and keeps using `register`/`update_thumbnail` for tile geometry.
+//! The engine publishes workspace backgrounds, keyboard focus and tiles in one frame.
 //! Mouse selections are delivered to `set_handler` on the overlay thread. The
 //! handler must route them through the engine, not activate source HWNDs directly.
 
@@ -77,24 +76,35 @@ pub enum OverviewCommand {
 
 pub type OverviewHandler = Arc<dyn Fn(OverviewCommand) + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverviewTile {
+    pub rect: Rect,
+    pub clip: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewFrame {
+    pub context: OverviewContext,
+    pub tiles: HashMap<WindowId, OverviewTile>,
+    pub appearance: OverviewConfig,
+    pub zoom: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverviewWindowState {
+    pub id: WindowId,
+    pub visible: bool,
+    pub rect: Option<Rect>,
+}
+
 pub trait ThumbnailOverviewSink: Send + Sync {
-    fn enter(&self);
-    fn register(&self, window_id: WindowId, source_hwnd: isize);
-    /// Destination in screen coordinates, not host-client coordinates.
-    fn update_thumbnail(&self, window_id: WindowId, dst_rect: Rect);
-    /// Same, with the workspace rectangle the tile must be cropped to: niri draws
-    /// each workspace's tiles inside that workspace's own rect, so a column that
-    /// runs past the edge is cut there rather than painted into the backdrop.
-    /// The default keeps existing/test sinks source-compatible.
-    fn update_thumbnail_clipped(&self, window_id: WindowId, dst_rect: Rect, _clip: Option<Rect>) {
-        self.update_thumbnail(window_id, dst_rect);
-    }
-    /// Default keeps existing/test sinks source-compatible.
-    fn set_context(&self, _context: OverviewContext) {}
-    fn set_appearance(&self, _style: OverviewConfig, _zoom: f64) {}
-    fn retain_windows(&self, _windows: &[WindowId]) {}
+    fn enter(&self, frame: OverviewFrame);
+    fn update(&self, frame: OverviewFrame);
     /// Asynchronous: safe while holding the engine lock.
     fn exit(&self);
+    fn exit_after_layout(&self, _changes: Vec<OverviewWindowState>) {
+        self.exit();
+    }
     fn registered_count(&self) -> usize;
 }
 
@@ -109,10 +119,27 @@ struct MockState {
     unregister_calls: u32,
     enter_calls: u32,
     exit_calls: u32,
-    last_dst_rect: HashMap<WindowId, Rect>,
-    last_clip: HashMap<WindowId, Rect>,
-    registered: HashMap<WindowId, isize>,
-    context: Option<OverviewContext>,
+    frame: Option<OverviewFrame>,
+}
+
+impl MockState {
+    fn replace_frame(&mut self, frame: Option<OverviewFrame>) {
+        let previous = std::mem::replace(&mut self.frame, frame);
+        let old = previous.as_ref().map(|f| &f.tiles);
+        let new = self.frame.as_ref().map(|f| &f.tiles);
+        if let Some(tiles) = old {
+            self.unregister_calls += tiles
+                .keys()
+                .filter(|id| new.is_none_or(|tiles| !tiles.contains_key(id)))
+                .count() as u32;
+        }
+        if let Some(tiles) = new {
+            self.register_calls += tiles
+                .keys()
+                .filter(|id| old.is_none_or(|tiles| !tiles.contains_key(id)))
+                .count() as u32;
+        }
+    }
 }
 
 impl MockThumbnailOverview {
@@ -132,79 +159,44 @@ impl MockThumbnailOverview {
         self.inner.lock().exit_calls
     }
     pub fn last_dst_rect(&self, id: WindowId) -> Option<Rect> {
-        self.inner.lock().last_dst_rect.get(&id).copied()
+        Some(self.inner.lock().frame.as_ref()?.tiles.get(&id)?.rect)
     }
     /// The workspace crop the engine published for this tile, if it published one.
     pub fn last_clip(&self, id: WindowId) -> Option<Rect> {
-        self.inner.lock().last_clip.get(&id).copied()
+        Some(self.inner.lock().frame.as_ref()?.tiles.get(&id)?.clip)
     }
     pub fn last_context(&self) -> Option<OverviewContext> {
-        self.inner.lock().context.clone()
+        Some(self.inner.lock().frame.as_ref()?.context.clone())
     }
     pub fn registered_count(&self) -> usize {
-        self.inner.lock().registered.len()
+        self.inner
+            .lock()
+            .frame
+            .as_ref()
+            .map_or(0, |f| f.tiles.len())
     }
 }
 
 impl ThumbnailOverviewSink for MockThumbnailOverview {
-    fn enter(&self) {
-        let mut s = self.inner.lock();
-        s.enter_calls += 1;
-        s.unregister_calls += s.registered.len() as u32;
-        s.registered.clear();
-        s.last_dst_rect.clear();
-        s.last_clip.clear();
-        s.context = None;
+    fn enter(&self, frame: OverviewFrame) {
+        let mut state = self.inner.lock();
+        state.enter_calls += 1;
+        state.replace_frame(None);
+        state.replace_frame(Some(frame));
     }
-    fn register(&self, id: WindowId, source: isize) {
-        let mut s = self.inner.lock();
-        if s.registered.insert(id, source).is_none() {
-            s.register_calls += 1;
+    fn update(&self, frame: OverviewFrame) {
+        let mut state = self.inner.lock();
+        if state.frame.is_some() {
+            state.replace_frame(Some(frame));
         }
-    }
-    fn update_thumbnail(&self, id: WindowId, rect: Rect) {
-        let mut s = self.inner.lock();
-        if s.registered.contains_key(&id) {
-            s.last_dst_rect.insert(id, rect);
-            s.last_clip.remove(&id);
-        }
-    }
-    fn update_thumbnail_clipped(&self, id: WindowId, rect: Rect, clip: Option<Rect>) {
-        let mut s = self.inner.lock();
-        if s.registered.contains_key(&id) {
-            s.last_dst_rect.insert(id, rect);
-            match clip {
-                Some(clip) => {
-                    s.last_clip.insert(id, clip);
-                }
-                None => {
-                    s.last_clip.remove(&id);
-                }
-            }
-        }
-    }
-    fn set_context(&self, context: OverviewContext) {
-        self.inner.lock().context = Some(context);
     }
     fn exit(&self) {
-        let mut s = self.inner.lock();
-        s.exit_calls += 1;
-        s.unregister_calls += s.registered.len() as u32;
-        s.registered.clear();
-        s.last_dst_rect.clear();
-        s.last_clip.clear();
-        s.context = None;
-    }
-    fn retain_windows(&self, windows: &[WindowId]) {
-        let mut s = self.inner.lock();
-        let before = s.registered.len();
-        s.registered.retain(|id, _| windows.contains(id));
-        s.unregister_calls += (before - s.registered.len()) as u32;
-        s.last_dst_rect.retain(|id, _| windows.contains(id));
-        s.last_clip.retain(|id, _| windows.contains(id));
+        let mut state = self.inner.lock();
+        state.exit_calls += 1;
+        state.replace_frame(None);
     }
     fn registered_count(&self) -> usize {
-        self.inner.lock().registered.len()
+        self.registered_count()
     }
 }
 
@@ -256,29 +248,39 @@ fn hit_test(
 /// niri renders each workspace's windows inside that workspace's own rectangle,
 /// so a column running past the edge is cut there and the crop still shows the
 /// right part of the window.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn thumbnail_geometry(
     dst: Rect,
     bounds: Rect,
     source: (i32, i32),
     clip: Option<Rect>,
 ) -> Option<(Rect, Rect)> {
-    if dst.size.w == 0 || dst.size.h == 0 || source.0 <= 0 || source.1 <= 0 {
-        return None;
-    }
+    source_crop(
+        dst,
+        bounds,
+        thumbnail_destination(dst, bounds, clip)?,
+        source,
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn thumbnail_destination(dst: Rect, bounds: Rect, clip: Option<Rect>) -> Option<Rect> {
     let clip_bounds = match clip {
         Some(clip) => intersect(bounds, clip)?,
         None => bounds,
     };
-    let x = i64::from(dst.loc.x).max(i64::from(clip_bounds.loc.x));
-    let y = i64::from(dst.loc.y).max(i64::from(clip_bounds.loc.y));
-    let right = (i64::from(dst.loc.x) + i64::from(dst.size.w))
-        .min(i64::from(clip_bounds.loc.x) + i64::from(clip_bounds.size.w));
-    let bottom = (i64::from(dst.loc.y) + i64::from(dst.size.h))
-        .min(i64::from(clip_bounds.loc.y) + i64::from(clip_bounds.size.h));
-    if right <= x || bottom <= y {
+    intersect(dst, clip_bounds)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn source_crop(dst: Rect, bounds: Rect, visible: Rect, source: (i32, i32)) -> Option<(Rect, Rect)> {
+    if source.0 <= 0 || source.1 <= 0 {
         return None;
     }
+    let x = i64::from(visible.loc.x);
+    let y = i64::from(visible.loc.y);
+    let right = x + i64::from(visible.size.w);
+    let bottom = y + i64::from(visible.size.h);
     let sx =
         |v: i64| ((v - i64::from(dst.loc.x)) * i64::from(source.0) / i64::from(dst.size.w)) as i32;
     let sy =
@@ -325,6 +327,7 @@ mod win {
         atomic::{AtomicBool, AtomicIsize, Ordering},
         OnceLock,
     };
+    use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
@@ -344,32 +347,20 @@ mod win {
 
     const DRAG_DWELL: usize = 1;
     const LONG_PRESS: usize = 2;
+    const HANDOFF: usize = 3;
+    const HANDOFF_TIMEOUT: Duration = Duration::from_millis(100);
     const REFRESH: u32 = WM_APP + 0x219;
     const BACKDROP: u32 = 0x0018_1210;
     const WORKSPACE: u32 = 0x0036_2b24;
     const FOCUS: u32 = 0x00ff_c878;
     const HOVER: u32 = 0x00aa_aaa0;
 
-    #[derive(Clone)]
-    struct Tile {
-        source: isize,
-        rect: Option<Rect>,
-        /// The workspace rectangle this tile is cropped to (niri draws each
-        /// workspace's windows inside that workspace's own rect).
-        clip: Option<Rect>,
-    }
-    #[derive(Clone, Default)]
-    struct Scene {
-        context: Option<OverviewContext>,
-        tiles: HashMap<WindowId, Tile>,
-        appearance: OverviewConfig,
-        zoom: f64,
-    }
     struct Session {
-        scene: Mutex<Scene>,
+        scene: Mutex<Arc<OverviewFrame>>,
         hwnd: AtomicIsize,
         queued: AtomicBool,
         closed: AtomicBool,
+        handoff: Mutex<Option<(Instant, Vec<OverviewWindowState>)>>,
         handler: Arc<Mutex<Option<OverviewHandler>>>,
     }
     impl Session {
@@ -388,7 +379,7 @@ mod win {
             self.wake();
         }
         fn command(&self, command: OverviewCommand) {
-            if self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) || self.handoff.lock().is_some() {
                 return;
             }
             // Do not hold any overlay mutex across a callback into the engine.
@@ -416,21 +407,16 @@ mod win {
         pub fn set_handler(&self, handler: OverviewHandler) {
             *self.handler.lock() = Some(handler);
         }
-        fn publish(&self, update: impl FnOnce(&mut Scene)) {
-            if let Some(session) = self.session.lock().as_ref() {
-                update(&mut session.scene.lock());
-                session.wake();
-            }
-        }
     }
     impl ThumbnailOverviewSink for DwmThumbnailOverview {
-        fn enter(&self) {
+        fn enter(&self, frame: OverviewFrame) {
             self.exit();
             let session = Arc::new(Session {
-                scene: Mutex::new(Scene::default()),
+                scene: Mutex::new(Arc::new(frame)),
                 hwnd: AtomicIsize::new(0),
                 queued: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                handoff: Mutex::new(None),
                 handler: self.handler.clone(),
             });
             *self.session.lock() = Some(session.clone());
@@ -443,44 +429,23 @@ mod win {
                 session.close();
             }
         }
-        fn register(&self, id: WindowId, source: isize) {
-            self.publish(|s| {
-                s.tiles
-                    .entry(id)
-                    .and_modify(|t| t.source = source)
-                    .or_insert(Tile {
-                        source,
-                        rect: None,
-                        clip: None,
-                    });
-            });
-        }
-        fn update_thumbnail(&self, id: WindowId, rect: Rect) {
-            self.update_thumbnail_clipped(id, rect, None);
-        }
-        fn update_thumbnail_clipped(&self, id: WindowId, rect: Rect, clip: Option<Rect>) {
-            self.publish(|s| {
-                if let Some(tile) = s.tiles.get_mut(&id) {
-                    tile.rect = Some(rect);
-                    tile.clip = clip;
-                }
-            });
-        }
-        fn set_context(&self, context: OverviewContext) {
-            self.publish(|s| s.context = Some(context));
-        }
-        fn set_appearance(&self, style: OverviewConfig, zoom: f64) {
-            self.publish(|s| {
-                s.appearance = style;
-                s.zoom = zoom;
-            });
-        }
-        fn retain_windows(&self, windows: &[WindowId]) {
-            self.publish(|s| s.tiles.retain(|id, _| windows.contains(id)));
+        fn update(&self, frame: OverviewFrame) {
+            if let Some(session) = self.session.lock().as_ref() {
+                *session.scene.lock() = Arc::new(frame);
+                session.wake();
+            }
         }
         fn exit(&self) {
             if let Some(session) = self.session.lock().take() {
                 session.close();
+            }
+        }
+        fn exit_after_layout(&self, changes: Vec<OverviewWindowState>) {
+            if changes.is_empty() {
+                self.exit();
+            } else if let Some(session) = self.session.lock().as_ref() {
+                *session.handoff.lock() = Some((Instant::now() + HANDOFF_TIMEOUT, changes));
+                session.wake();
             }
         }
         fn registered_count(&self) -> usize {
@@ -498,12 +463,12 @@ mod win {
     }
 
     struct Thumbnail {
-        source: isize,
         handle: isize,
+        geometry: Option<(Rect, Rect)>,
     }
     struct Host {
         session: Arc<Session>,
-        scene: Scene,
+        scene: Arc<OverviewFrame>,
         bounds: Rect,
         thumbnails: HashMap<WindowId, Thumbnail>,
         hovered: Option<WindowId>,
@@ -530,60 +495,62 @@ mod win {
                 if !self.thumbnails.contains_key(id) {
                     return None;
                 }
-                let rect = t.rect?;
-                // Only the part inside the tile's workspace is clickable.
-                let visible = match t.clip {
-                    Some(clip) => intersect(rect, clip)?,
-                    None => rect,
-                };
-                Some((*id, visible))
+                let (rect, clip) = self.tile_geometry(*id, t);
+                Some((*id, thumbnail_destination(rect, self.bounds, clip)?))
             })
         }
+
+        fn tile_geometry(&self, id: WindowId, tile: &OverviewTile) -> (Rect, Option<Rect>) {
+            let rect = self.pointer.dragged_rect(id, tile.rect);
+            (rect, (rect == tile.rect).then_some(tile.clip))
+        }
+
         unsafe fn update(&mut self, hwnd: HWND) {
             let scene = self.session.scene.lock().clone();
+            let bounds = scene.context.bounds;
             let background_changed = self.background.is_empty()
-                || self.scene.context != scene.context
+                || self.bounds != bounds
+                || self
+                    .scene
+                    .context
+                    .workspaces
+                    .iter()
+                    .map(|ws| ws.rect)
+                    .ne(scene.context.workspaces.iter().map(|ws| ws.rect))
                 || self.scene.appearance != scene.appearance
                 || self.scene.zoom != scene.zoom;
+            self.bounds = bounds;
             self.scene = scene;
-            for (&id, tile) in &mut self.scene.tiles {
-                if let Some(rect) = tile.rect {
-                    let dragged = self.pointer.dragged_rect(id, rect);
-                    if dragged != rect {
-                        // A window dragged in the overview follows the pointer across
-                        // workspaces, so its workspace crop no longer applies.
-                        tile.clip = None;
-                        tile.rect = Some(dragged);
-                    }
-                }
-            }
-            if let Some(context) = &self.scene.context {
-                self.bounds = context.bounds;
-            }
             self.thumbnails.retain(|id, thumbnail| {
-                let keep = self.scene.tiles.get(id).map(|t| t.source) == Some(thumbnail.source);
+                let keep = self.scene.tiles.contains_key(id);
                 if !keep {
                     let _ = DwmUnregisterThumbnail(thumbnail.handle);
                 }
                 keep
             });
             for (&id, tile) in &self.scene.tiles {
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.thumbnails.entry(id)
-                {
-                    if let Ok(handle) = DwmRegisterThumbnail(hwnd, HWND(tile.source as *mut _)) {
+                let (rect, clip) = self.tile_geometry(id, tile);
+                let visible = thumbnail_destination(rect, bounds, clip);
+                let thumbnail = match self.thumbnails.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Ok(handle) = DwmRegisterThumbnail(hwnd, HWND(id.as_isize() as *mut _))
+                        else {
+                            continue;
+                        };
                         entry.insert(Thumbnail {
-                            source: tile.source,
                             handle,
-                        });
+                            geometry: None,
+                        })
                     }
-                }
-                let Some(thumbnail) = self.thumbnails.get(&id) else {
-                    continue;
                 };
-                let geometry = tile.rect.and_then(|rect| {
+                let geometry = visible.and_then(|visible| {
                     let size: SIZE = DwmQueryThumbnailSourceSize(thumbnail.handle).ok()?;
-                    thumbnail_geometry(rect, self.bounds, (size.cx, size.cy), tile.clip)
+                    source_crop(rect, bounds, visible, (size.cx, size.cy))
                 });
+                if thumbnail.geometry == geometry {
+                    continue;
+                }
                 let mut props = DWM_THUMBNAIL_PROPERTIES {
                     dwFlags: DWM_TNP_VISIBLE,
                     fVisible: BOOL(0),
@@ -600,7 +567,9 @@ mod win {
                     props.fVisible = BOOL(1);
                     props.fSourceClientAreaOnly = BOOL(0);
                 }
-                let _ = DwmUpdateThumbnailProperties(thumbnail.handle, &props);
+                if DwmUpdateThumbnailProperties(thumbnail.handle, &props).is_ok() {
+                    thumbnail.geometry = geometry;
+                }
             }
             // Session-local properties let the live harness assert real DWM
             // registrations and focus geometry, rather than trusting screenshots.
@@ -609,7 +578,7 @@ mod win {
                 "WiriOverviewThumbnailCount",
                 self.thumbnails.len() as isize,
             );
-            let focused = self.scene.context.as_ref().and_then(|c| c.focused);
+            let focused = self.scene.context.focused;
             property(
                 hwnd,
                 "WiriOverviewFocusedWindow",
@@ -618,13 +587,10 @@ mod win {
             property(
                 hwnd,
                 "WiriOverviewWorkspaceCount",
-                self.scene
-                    .context
-                    .as_ref()
-                    .map(|c| c.workspaces.len())
-                    .unwrap_or(0) as isize,
+                self.scene.context.workspaces.len() as isize,
             );
-            if let Some(context) = &self.scene.context {
+            {
+                let context = &self.scene.context;
                 for (index, ws) in context.workspaces.iter().enumerate() {
                     let prefix = format!("WiriOverviewWorkspace{index}");
                     for (suffix, value) in [
@@ -654,7 +620,7 @@ mod win {
             }
             let rect = focused
                 .and_then(|id| self.scene.tiles.get(&id))
-                .and_then(|t| t.rect)
+                .map(|t| t.rect)
                 .unwrap_or_default();
             property(hwnd, "WiriOverviewFocusX", rect.loc.x as isize);
             property(hwnd, "WiriOverviewFocusY", rect.loc.y as isize);
@@ -667,7 +633,7 @@ mod win {
                 .scene
                 .tiles
                 .iter()
-                .filter_map(|(id, tile)| tile.rect.map(|rect| (*id, rect)))
+                .map(|(id, tile)| (*id, self.tile_geometry(*id, tile).0))
                 .collect();
             tiles.sort_by_key(|(id, rect)| (rect.loc.y, rect.loc.x, id.as_isize()));
             property(hwnd, "WiriOverviewTileCount", tiles.len() as isize);
@@ -682,10 +648,7 @@ mod win {
             if background_changed {
                 self.background = appearance::background(
                     self.bounds,
-                    self.scene
-                        .context
-                        .iter()
-                        .flat_map(|c| c.workspaces.iter().map(|ws| ws.rect)),
+                    self.scene.context.workspaces.iter().map(|ws| ws.rect),
                     self.scene.appearance,
                     self.scene.zoom,
                 );
@@ -707,7 +670,8 @@ mod win {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
             appearance::paint(dc, self.bounds, &self.background);
-            if let Some(context) = &self.scene.context {
+            {
+                let context = &self.scene.context;
                 let mut metrics = TEXTMETRICW::default();
                 let _ = GetTextMetricsW(dc, &mut metrics);
                 let mut previous_bottom = 0;
@@ -729,14 +693,19 @@ mod win {
                     );
                 }
                 if let Some(id) = self.hovered.filter(|id| Some(*id) != context.focused) {
-                    if let Some(rect) = self.scene.tiles.get(&id).and_then(|t| t.rect) {
+                    if let Some(rect) = self
+                        .scene
+                        .tiles
+                        .get(&id)
+                        .map(|t| self.tile_geometry(id, t).0)
+                    {
                         ring(dc, local(rect, self.bounds), HOVER, 2);
                     }
                 }
                 if let Some(rect) = context
                     .focused
                     .and_then(|id| self.scene.tiles.get(&id))
-                    .and_then(|t| t.rect)
+                    .map(|t| t.rect)
                 {
                     ring(dc, local(rect, self.bounds), FOCUS, 4);
                 }
@@ -752,8 +721,22 @@ mod win {
             let _ = DestroyWindow(hwnd);
             return;
         }
+        let handing_off = session.handoff.lock().is_some();
+        if handing_off {
+            // The native requests were queued on foreign UI threads. Keep the
+            // last frame up until they land, with a deadline for unresponsive apps.
+            if !(*ptr).background.is_empty() {
+                (*ptr).update(hwnd);
+            }
+            finish_handoff(hwnd, &session);
+            return;
+        }
+        let previous_bounds = (*ptr).bounds;
         (*ptr).update(hwnd);
         let bounds = (*ptr).bounds;
+        if bounds == previous_bounds {
+            return;
+        }
         // SetWindowPos/DestroyWindow may re-enter WndProc. No Host borrow is
         // alive across them, and no engine/scene lock is held here.
         let _ = SetWindowPos(
@@ -765,6 +748,39 @@ mod win {
             bounds.size.h.max(1) as i32,
             SWP_NOACTIVATE,
         );
+    }
+
+    unsafe fn finish_handoff(hwnd: HWND, session: &Session) {
+        let ready = session
+            .handoff
+            .lock()
+            .as_ref()
+            .is_none_or(|(deadline, changes)| {
+                Instant::now() >= *deadline || changes.iter().all(window_ready)
+            });
+        if ready || SetTimer(hwnd, HANDOFF, 10, None) == 0 {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    fn window_ready(state: &OverviewWindowState) -> bool {
+        let hwnd = HWND(state.id.as_isize() as *mut _);
+        if !unsafe { IsWindow(hwnd).as_bool() } {
+            return true;
+        }
+        let visible =
+            unsafe { IsWindowVisible(hwnd).as_bool() } && !crate::window::is_dwm_cloaked(hwnd);
+        visible == state.visible
+            && state.rect.is_none_or(|rect| {
+                crate::backend::get_dwm_window_bounds(hwnd)
+                    .or_else(|| crate::window::get_window_bounds(hwnd))
+                    .is_some_and(|actual| {
+                        actual.loc.x.abs_diff(rect.loc.x) <= 2
+                            && actual.loc.y.abs_diff(rect.loc.y) <= 2
+                            && actual.size.w.abs_diff(rect.size.w) <= 2
+                            && actual.size.h.abs_diff(rect.size.h) <= 2
+                    })
+            })
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -857,15 +873,11 @@ mod win {
         let Ok(instance) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else {
             return;
         };
-        let bounds = Rect::new(
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
-        );
+        let scene = session.scene.lock().clone();
+        let bounds = scene.context.bounds;
         let mut host = Box::new(Host {
             session: session.clone(),
-            scene: Scene::default(),
+            scene,
             bounds,
             thumbnails: HashMap::new(),
             hovered: None,
@@ -897,7 +909,7 @@ mod win {
         );
         // Catches enter/exit racing before window creation; no ready-channel wait.
         refresh(&mut *host, hwnd);
-        if !session.closed.load(Ordering::Acquire) {
+        if !session.closed.load(Ordering::Acquire) && session.handoff.lock().is_none() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         let mut msg = MSG::default();
@@ -935,13 +947,14 @@ mod win {
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE => {
                 let x = (l.0 as u16 as i16 as i32) + (*ptr).bounds.loc.x;
                 let y = ((l.0 >> 16) as u16 as i16 as i32) + (*ptr).bounds.loc.y;
-                let hit = hit_test((*ptr).scene.context.as_ref(), (*ptr).tiles(), x, y);
+                let scene = (&(*ptr).scene).as_ref();
+                let hit = hit_test(Some(&scene.context), (*ptr).tiles(), x, y);
                 let mut command = None;
                 match msg {
                     WM_LBUTTONDOWN => {
                         let anchor = match hit {
                             OverviewCommand::SelectWindow(id) => {
-                                (*ptr).scene.tiles.get(&id).and_then(|t| t.rect)
+                                scene.tiles.get(&id).map(|t| t.rect)
                             }
                             _ => None,
                         };
@@ -958,7 +971,7 @@ mod win {
                         SetCapture(hwnd);
                     }
                     WM_LBUTTONUP => {
-                        command = (*ptr).pointer.release((*ptr).scene.context.as_ref(), x, y);
+                        command = (*ptr).pointer.release(Some(&scene.context), x, y);
                         (*ptr).dwell_target = None;
                         let _ = KillTimer(hwnd, DRAG_DWELL);
                         stop_long_press(&mut *ptr, hwnd);
@@ -987,15 +1000,11 @@ mod win {
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         let target = if (*ptr).pointer.dragging_window().is_some() {
-                            (*ptr)
-                                .scene
+                            scene
                                 .context
-                                .as_ref()
-                                .and_then(|c| {
-                                    c.workspaces
-                                        .iter()
-                                        .find(|ws| !ws.active && contains(ws.rect, x, y))
-                                })
+                                .workspaces
+                                .iter()
+                                .find(|ws| !ws.active && contains(ws.rect, x, y))
                                 .map(|ws| ws.id)
                         } else {
                             None
@@ -1023,6 +1032,11 @@ mod win {
                     // The window is now picked up: show the drag image under the finger.
                     (*ptr).update(hwnd);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == HANDOFF => {
+                let session = (*ptr).session.clone();
+                finish_handoff(hwnd, &session);
                 LRESULT(0)
             }
             WM_TIMER if w.0 == DRAG_DWELL => {
@@ -1104,39 +1118,31 @@ mod tests {
         }
     }
     #[test]
-    fn mock_registration_is_idempotent_and_exit_clears_everything() {
+    fn complete_frames_update_geometry_and_retire_sources() {
         let sink = MockThumbnailOverview::new();
-        sink.enter();
-        sink.register(WindowId::new(1), 100);
-        sink.register(WindowId::new(1), 100);
-        sink.update_thumbnail(WindowId::new(1), Rect::new(4, 5, 6, 7));
-        sink.set_context(context());
+        let window = WindowId::new(1);
+        let tile = OverviewTile {
+            rect: Rect::new(4, 5, 6, 7),
+            clip: context().bounds,
+        };
+        let mut frame = OverviewFrame {
+            context: context(),
+            tiles: HashMap::from([(window, tile)]),
+            appearance: OverviewConfig::default(),
+            zoom: 0.5,
+        };
+        sink.enter(frame.clone());
+        sink.update(frame.clone());
         assert_eq!(sink.register_calls(), 1);
-        assert_eq!(
-            sink.last_dst_rect(WindowId::new(1)),
-            Some(Rect::new(4, 5, 6, 7))
-        );
+        assert_eq!(sink.last_dst_rect(window), Some(tile.rect));
         assert_eq!(sink.last_context(), Some(context()));
-        sink.exit();
+        frame.tiles.clear();
+        sink.update(frame);
         assert_eq!(sink.registered_count(), 0);
         assert_eq!(sink.unregister_calls(), 1);
+        assert_eq!(sink.last_dst_rect(window), None);
+        sink.exit();
         assert_eq!(sink.last_context(), None);
-        assert_eq!(sink.last_dst_rect(WindowId::new(1)), None);
-        sink.enter();
-        assert_eq!(sink.enter_calls(), 2);
-        assert_eq!(sink.exit_calls(), 1);
-    }
-    #[test]
-    fn new_session_drops_stale_focus_and_geometry() {
-        let sink = MockThumbnailOverview::new();
-        sink.enter();
-        sink.register(WindowId::new(1), 100);
-        sink.set_context(context());
-        sink.enter();
-        assert_eq!(sink.registered_count(), 0);
-        assert_eq!(sink.last_context(), None);
-        sink.update_thumbnail(WindowId::new(7), Rect::new(1, 2, 3, 4));
-        assert_eq!(sink.last_dst_rect(WindowId::new(7)), None);
     }
     #[test]
     fn negative_monitor_origin_is_translated_and_source_is_cropped() {

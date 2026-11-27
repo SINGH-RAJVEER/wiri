@@ -2964,15 +2964,14 @@ impl TilingEngine {
             }
         }
 
-        let overview_active = self.is_overview();
-        if overview_active {
-            // niri's workspace stack follows the focused workspace; do it before the
-            // scene is built so a keyboard/IPC switch pans instead of jumping.
+        // Live overview geometry belongs only to its host output. Native layout and
+        // activation are deferred until the host hands the view back to the apps.
+        if self.overview_camera.output == Some(output_id) {
             self.retarget_overview_vertical_camera();
+            self.publish_overview_frame(output_id, backend, false);
+            return;
         }
-        if overview_active {
-            self.refresh_overview_sources(output_id, backend);
-        }
+        let overview_active = self.is_overview() && self.thumbnail_overview.is_none();
         if !overview_active {
             self.hide_inactive_tabs_for_monitor(output_id, backend);
             self.hide_inactive_workspace_windows_for_monitor(output_id, backend);
@@ -3060,16 +3059,12 @@ impl TilingEngine {
 
         // Compute positions.  Outside the overview this is the active workspace's
         // strip; in the overview it is niri's camera over every workspace of the
-        // monitor, with or without a DWM host (only the sink's presence decides
-        // whether the rects become thumbnails or real HWND placements).  A real
-        // HWND cannot be cropped to its workspace rectangle, so the hostless path
+        // monitor in the hostless fallback. A real HWND cannot be cropped to its
+        // workspace rectangle, so the hostless path
         // (tests and --headless only; the daemon always installs the host) places
         // the full rect where the live host would draw a cropped thumbnail.
-        let mut overview_clips: HashMap<WindowId, Rect> = HashMap::new();
         let positions: Vec<(WindowId, Rect)> = if overview_active {
-            let (positions, clips) = self.workspace_overview_scene(output_id);
-            overview_clips = clips.into_iter().collect();
-            positions
+            self.workspace_overview_scene(output_id).0
         } else {
             // Item 5: branch on per-workspace layout mode.
             use crate::layout::workspace::WorkspaceLayout;
@@ -3169,14 +3164,6 @@ impl TilingEngine {
             false
         };
 
-        // When `true`, the overview pass routes per-tile geometry to the
-        // installed DWM-thumbnail sink instead of resizing live HWNDs.
-        // This leaves the real windows alone (no SetWindowPos, no
-        // ShowWindow, no border colour change) so applications keep
-        // rendering at their normal size while their thumbnails appear
-        // in the transparent overview host.
-        let use_thumbnail_overview = overview_active && self.thumbnail_overview.is_some();
-
         // Track which windows had set_window_position called so we can mark_sent() afterwards.
         let mut applied_windows: HashSet<WindowId> = HashSet::new();
         // Windows whose position was rejected enough times to trigger auto-float.
@@ -3202,21 +3189,6 @@ impl TilingEngine {
 
         for (window_id, rect) in positions {
             if self.native_move_resize_active(window_id) {
-                continue;
-            }
-            // niri-parity thumbnail overview: route every tile's rect
-            // to the sink and DON'T touch the source HWND.  The sink
-            // composites scaled live previews via DwmRegisterThumbnail
-            // so we never SetWindowPos / ShowWindow / change borders on
-            // the real windows while overview is active.
-            if use_thumbnail_overview {
-                if let Some(sink) = &self.thumbnail_overview {
-                    // The workspace crop is part of the geometry: a thumbnail that
-                    // runs past its workspace edge is cut there, not drawn into the
-                    // backdrop margin (niri crops inside `render_workspaces`).
-                    let clip = overview_clips.get(&window_id).copied();
-                    sink.update_thumbnail_clipped(window_id, rect, clip);
-                }
                 continue;
             }
             if self.floating_windows.contains(&window_id) {
@@ -6267,6 +6239,7 @@ impl TilingEngine {
             || !self.animating_rects.is_empty()
             || self.transitions.active()
             || self.overview_camera.animating()
+            || self.overview_camera.closing
     }
 
     /// Convenience alias for `has_active_animations` — exposes whether any rect
@@ -6491,25 +6464,6 @@ impl TilingEngine {
         });
         crate::a11y::announce_overview(true);
 
-        // niri-parity DWM-thumbnail overview.  When a sink is installed,
-        // open a session and register a thumbnail for every visible
-        // tile across every workspace on the focused monitor.  The
-        // engine then routes per-tile rects into the sink during the
-        // subsequent `apply_layout_for_monitor` pass instead of
-        // physically resizing the source HWNDs.
-        if let Some(sink) = self.thumbnail_overview.clone() {
-            sink.enter();
-            if let Some(monitor) = self.monitors.get(&focused_output) {
-                for ws in monitor.workspaces.values() {
-                    for col in ws.columns.iter() {
-                        for tile in col.tiles.iter() {
-                            sink.register(tile.window_id, tile.window_id.as_isize());
-                        }
-                    }
-                }
-            }
-        }
-
         // Banner: show on the focused monitor.  No-op when the global
         // banner singleton hasn't been wired (unit tests, --headless paths).
         if let Some(m) = self.monitors.get(&focused_output) {
@@ -6540,56 +6494,80 @@ impl TilingEngine {
     }
 
     fn finish_overview_close(&mut self, backend: &BackendHandle) {
-        self.overview_camera = overview::OverviewCamera::default();
-        let focused_output = match self.monitors.focused_id() {
-            Some(o) => o,
-            None => return,
-        };
-
-        info!("Exiting overview mode");
-        self.overview = None;
-        crate::a11y::announce_overview(false);
-        crate::overlay::overview_banner::global_hide();
-        // niri-parity DWM-thumbnail overview: tear down the host window
-        // and unregister every thumbnail.  No-op when no sink is wired.
-        if let Some(sink) = self.thumbnail_overview.clone() {
-            sink.exit();
+        if self.overview.take().is_none() {
+            return;
         }
-        // Moving around the overview can leave an empty workspace behind in the middle of
-        // the stack (niri drops it once you have left it). Restore the one-trailing-empty
-        // invariant on the way out, before deciding which tiles to hide.
-        self.maintain_empty_workspace(focused_output);
+        let camera = std::mem::take(&mut self.overview_camera);
+        let focused_output = self.monitors.focused_id();
+        info!("Exiting overview mode");
+        crate::overlay::overview_banner::global_hide();
 
-        // Hide every tile that isn't on the active workspace of the focused
-        // monitor.  Other monitors' active workspaces stay visible.
-        let to_hide: Vec<WindowId> = {
-            let mut acc: Vec<WindowId> = Vec::new();
-            if let Some(monitor) = self.monitors.get(&focused_output) {
-                let active_ws = monitor.active_workspace;
-                for (&ws_id, ws) in monitor.workspaces.iter() {
-                    if ws_id == active_ws {
-                        continue;
-                    }
-                    for col in &ws.columns {
-                        for tile in &col.tiles {
-                            acc.push(tile.window_id);
-                        }
-                    }
+        if let Some(output) = camera.output {
+            let selected_float = camera.selected_float.filter(|wid| {
+                self.float_location(*wid).is_some() && !self.minimized.contains_key(wid)
+            });
+            if let Some(wid) = selected_float {
+                self.touch_float(wid);
+            }
+            let focus = selected_float.or_else(|| {
+                (focused_output == Some(output))
+                    .then(|| self.monitors.get(&output).and_then(|m| m.focus_window))
+                    .flatten()
+                    .filter(|wid| self.tiled_windows.contains_key(wid))
+            });
+            if let Some(wid) = focus {
+                self.remember_action_focus(wid);
+            }
+            let previous = self.overview_native_state(output);
+
+            // Stage the ordinary layout under the opaque host. Its closing zoom
+            // has already animated the view, so commit the real HWND geometry
+            // in one layout pass with movement animations and activation deferred.
+            let was_preparing = self.transitions.preparing;
+            self.transitions.preparing = true;
+            self.maintain_empty_workspace(output);
+            self.animation
+                .cancel(&crate::layout::AnimationTarget::ScrollX(output));
+            if selected_float.is_none() {
+                self.reveal_focused_column(output);
+            }
+            if let Some(workspace) = self
+                .monitors
+                .get_mut(&output)
+                .and_then(|m| m.workspace_mut())
+            {
+                for tile in workspace.columns.iter_mut().flat_map(|col| &mut col.tiles) {
+                    // This is the final native layout, even if overview was opened and
+                    // closed before the configure throttle's next interval.
+                    tile.configure_throttle.last_send = None;
                 }
             }
-            acc
-        };
-        for wid in to_hide {
-            let _ = backend.show_window(wid.as_isize(), false);
-            #[cfg(test)]
-            {
-                self.win32_call_count += 1;
-            }
-            self.note_hidden(wid);
-        }
+            self.apply_layout_for_monitor_with_activation(output, backend, false);
+            self.transitions.preparing = was_preparing;
 
-        // Re-scroll to the focused column
-        self.scroll_to_focused_column(focused_output, backend);
+            if let Some(sink) = &self.thumbnail_overview {
+                let changes = self
+                    .overview_native_state(output)
+                    .into_iter()
+                    .filter(|(id, state)| previous.get(id) != Some(state))
+                    .map(|(_, state)| state)
+                    .collect();
+                sink.exit_after_layout(changes);
+            }
+            if let Some(wid) = selected_float {
+                self.focus_float(wid, backend);
+            } else if let Some(focused) = focused_output {
+                if focused != output {
+                    self.apply_layout_for_monitor(focused, backend);
+                } else if let Some(wid) = focus {
+                    self.activate_now(wid, backend);
+                }
+            }
+        } else if let Some(output) = focused_output {
+            self.maintain_empty_workspace(output);
+            self.scroll_to_focused_column(output, backend);
+        }
+        crate::a11y::announce_overview(false);
     }
 
     /// Check if overview mode is active
@@ -6607,11 +6585,11 @@ impl TilingEngine {
     /// Item 4 — effective zoom for `calculate_positions`.
     ///
     /// Priority:
-    /// 1. If a manual overview is active, use `overview_zoom()`.
+    /// 1. If the hostless overview is active, use `overview_zoom()`.
     /// 2. Else if `auto_tile_zoom` is set, use that.
     /// 3. Otherwise 1.0 (no scaling).
     fn effective_zoom(&self) -> f64 {
-        if self.overview.is_some() {
+        if self.overview.is_some() && self.thumbnail_overview.is_none() {
             return self.overview_zoom();
         }
         self.auto_tile_zoom.unwrap_or(1.0)

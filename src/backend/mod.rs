@@ -510,26 +510,27 @@ impl WindowInfo {
     }
 
     pub fn get_dwm_bounds(&self) -> Option<Rect> {
-        let mut rect = RECT::default();
-        let hr = unsafe {
-            DwmGetWindowAttribute(
-                self.hwnd(),
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut _ as *mut _,
-                std::mem::size_of::<RECT>() as u32,
-            )
-        };
-        if hr.is_ok() {
-            Some(Rect::new(
-                rect.left,
-                rect.top,
-                (rect.right - rect.left) as u32,
-                (rect.bottom - rect.top) as u32,
-            ))
-        } else {
-            None
-        }
+        get_dwm_window_bounds(self.hwnd())
     }
+}
+
+pub(crate) fn get_dwm_window_bounds(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    Some(Rect::new(
+        rect.left,
+        rect.top,
+        (rect.right - rect.left) as u32,
+        (rect.bottom - rect.top) as u32,
+    ))
 }
 
 fn should_cache_window_info(info: &WindowInfo) -> bool {

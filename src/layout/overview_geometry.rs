@@ -64,7 +64,7 @@ pub fn zoom_for_progress(zoom: f64, progress: f64) -> f64 {
 /// `to_physical_precise_ceil` at scale 1.
 pub fn workspace_size(view: Rect, zoom: f64) -> Size {
     let zoom = if zoom.is_finite() {
-        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        zoom.clamp(MIN_ZOOM, 1.0)
     } else {
         1.0
     };
@@ -168,7 +168,7 @@ pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 /// workspace is multiplied by the zoom.
 pub fn zoom_tile(tile: Rect, workspace: Rect, view: Rect, zoom: f64) -> Rect {
     let zoom = if zoom.is_finite() {
-        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        zoom.clamp(MIN_ZOOM, 1.0)
     } else {
         1.0
     };
@@ -249,6 +249,18 @@ mod tests {
         assert_eq!(workspace_gap(view(), 0.01), 1); // never below one pixel
                                                     // 0.3 of 1366 = 409.8, ceiled like niri's physical ceil.
         assert_eq!(workspace_size(view(), 0.3).w, 410);
+    }
+
+    #[test]
+    fn closing_at_full_zoom_matches_the_desktop_coordinates() {
+        let view = Rect::new(-1366, 40, 1366, 728);
+        let tile = Rect::new(-1342, 56, 420, 650);
+        let at_three_quarters = workspace_rects(view, 3, 1.0, 0.75)[1];
+        let at_nine_tenths = workspace_rects(view, 3, 1.0, 0.9)[1];
+        assert!(at_nine_tenths.size.w > at_three_quarters.size.w);
+        let at_full_zoom = workspace_rects(view, 3, 1.0, 1.0)[1];
+        assert_eq!(at_full_zoom, view);
+        assert_eq!(zoom_tile(tile, at_full_zoom, view, 1.0), tile);
     }
 
     /// niri `Monitor::workspaces_render_geo` (`src/layout/monitor.rs:1467`): the

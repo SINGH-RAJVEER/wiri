@@ -702,7 +702,7 @@ pub fn should_skip_window(hwnd: HWND) -> bool {
     skip_reason(hwnd).is_some()
 }
 
-fn is_dwm_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_dwm_cloaked(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 
     let mut cloaked = 0u32;

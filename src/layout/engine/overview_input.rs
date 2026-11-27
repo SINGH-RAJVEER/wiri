@@ -1,48 +1,9 @@
 //! Overview commands act on the normal workspace model, never on thumbnail HWNDs.
-use super::{AppliedState, BackendHandle, TilingEngine};
+use super::{BackendHandle, TilingEngine};
 use crate::overlay::overview_pointer::DropTarget;
 use crate::utils::{OutputId, WindowId};
 
 impl TilingEngine {
-    pub(super) fn refresh_overview_sources(&mut self, output: OutputId, backend: &BackendHandle) {
-        let Some(sink) = self.thumbnail_overview.clone() else {
-            return;
-        };
-        // Only one session-local host is currently supported (the focused output).
-        if Some(output) != self.monitors.focused_id() {
-            return;
-        }
-        let mut sources: Vec<_> = self
-            .monitors
-            .get(&output)
-            .into_iter()
-            .flat_map(|m| m.workspaces.values())
-            .flat_map(|ws| &ws.columns)
-            .flat_map(|c| {
-                c.visible_tile_indices()
-                    .into_iter()
-                    .map(|i| c.tiles[i].window_id)
-            })
-            .collect();
-        sources.extend(
-            self.float_homes
-                .iter()
-                .filter(|(_, h)| h.output == output)
-                .map(|(id, _)| *id),
-        );
-        sink.retain_windows(&sources);
-        for wid in sources {
-            sink.register(wid, wid.as_isize());
-            if self.applied_state.get(&wid).is_none_or(|s| !s.visible) {
-                let _ = backend.show_window(wid.as_isize(), true);
-                self.applied_state
-                    .entry(wid)
-                    .or_insert_with(AppliedState::unset)
-                    .visible = true;
-            }
-        }
-    }
-
     pub(super) fn switch_workspace_in_overview(
         &mut self,
         workspace: i32,

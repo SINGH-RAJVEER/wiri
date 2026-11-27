@@ -129,13 +129,18 @@ impl TilingEngine {
         }
         outputs.sort_by_key(|o| o.as_u64());
         outputs.dedup();
+        let mut overview_moved = false;
         self.frame_in_progress = true;
         for output in outputs {
-            self.apply_layout_for_monitor(output, backend);
+            if self.overview_camera.output == Some(output) {
+                overview_moved = true;
+            } else {
+                self.apply_layout_for_monitor(output, backend);
+            }
         }
         self.frame_in_progress = false;
         self.tick_composited_transitions(delta_ms, backend);
-        self.tick_overview_camera(delta_ms, backend);
+        self.tick_overview_camera(delta_ms, overview_moved, backend);
         self.has_active_animations()
     }
 
