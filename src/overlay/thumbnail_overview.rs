@@ -244,10 +244,8 @@ fn hit_test(
 /// Clip to the monitor and convert screen -> host coordinates, cropping the
 /// source proportionally. Merely clipping rcDestination would squash previews.
 ///
-/// `clip` is an additional screen-space crop (the tile's workspace rectangle):
-/// niri renders each workspace's windows inside that workspace's own rectangle,
-/// so a column running past the edge is cut there and the crop still shows the
-/// right part of the window.
+/// `clip` limits the tile to its workspace row in screen space. The row spans
+/// the monitor's width, allowing the strip to extend past the workspace card.
 #[cfg(test)]
 fn thumbnail_geometry(
     dst: Rect,
@@ -1176,34 +1174,49 @@ mod tests {
 
     #[test]
     fn entire_thumbnail_has_uncropped_source() {
+        let bounds = context().bounds;
+        let row = crate::layout::overview_geometry::workspace_tile_clip(
+            context().workspaces[0].rect,
+            bounds,
+        );
         assert_eq!(
             thumbnail_geometry(
-                Rect::new(-1800, 100, 400, 200),
-                context().bounds,
+                Rect::new(-1920, 100, 400, 200),
+                bounds,
                 (800, 400),
-                None
+                Some(row)
             ),
-            Some((Rect::new(120, 100, 400, 200), Rect::new(0, 0, 800, 400)))
+            Some((Rect::new(0, 100, 400, 200), Rect::new(0, 0, 800, 400)))
         );
     }
-    /// niri keeps every workspace's windows inside that workspace's own rectangle,
-    /// so a column that runs past the edge is cropped there - and the DWM source
-    /// rectangle must be cropped proportionally, not squashed.
     #[test]
-    fn thumbnail_cropped_at_a_workspace_edge_keeps_a_proportional_source() {
+    fn thumbnail_cropped_at_a_row_and_monitor_edge_keeps_a_proportional_source() {
         let bounds = Rect::new(0, 0, 1366, 768);
-        // A 400 px wide thumbnail whose last 125 px stay inside the workspace.
-        let ws = Rect::new(342, 192, 683, 384);
-        let (dst, src) =
-            thumbnail_geometry(Rect::new(900, 192, 400, 384), bounds, (800, 768), Some(ws))
-                .expect("the overlapping part is visible");
-        assert_eq!(dst, Rect::new(900, 192, 125, 384));
-        // 125/400 of the source width is kept, from its left edge.
-        assert_eq!(src, Rect::new(0, 0, 250, 768));
-        // Nothing left inside the workspace: no thumbnail at all.
+        let card = Rect::new(342, 192, 683, 384);
+        let clip = crate::layout::overview_geometry::workspace_tile_clip(card, bounds);
+        let tile = Rect::new(1100, 160, 400, 384);
+        let (dst, src) = thumbnail_geometry(tile, bounds, (800, 768), Some(clip)).unwrap();
+        assert_eq!(dst, Rect::new(1100, 192, 266, 352));
+        assert_eq!(src, Rect::new(0, 64, 532, 704));
         assert_eq!(
-            thumbnail_geometry(Rect::new(1100, 192, 100, 100), bounds, (800, 768), Some(ws)),
+            thumbnail_destination(Rect::new(1100, 576, 100, 100), bounds, Some(clip)),
             None
+        );
+
+        let context = OverviewContext {
+            bounds,
+            workspaces: vec![OverviewWorkspace::new(1, card, true)],
+            focused: None,
+        };
+        let id = WindowId::new(1);
+        let visible = thumbnail_destination(tile, bounds, Some(clip)).unwrap();
+        assert_eq!(
+            hit_test(Some(&context), [(id, visible)], 1200, 250),
+            OverviewCommand::SelectWindow(id)
+        );
+        assert_eq!(
+            hit_test(Some(&context), [(id, visible)], 1200, 180),
+            OverviewCommand::Close
         );
     }
     #[test]

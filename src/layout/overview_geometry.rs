@@ -1,4 +1,4 @@
-//! niri's overview camera, as pure arithmetic.
+//! Overview camera geometry, including Wiri's fit for wide window strips.
 //!
 //! niri's overview is not a "fit everything on one screen" zoom: the desktop is an
 //! infinite grid (x: each workspace's endless strip of columns, y: the workspaces
@@ -23,11 +23,12 @@
 //!   switch, and empty workspaces are ordinary entries of that stack.
 //! * `src/layout/monitor.rs:1735-1745` `Monitor::render_workspaces`: each workspace is
 //!   relocated to its `workspaces_render_geo` rectangle and rescaled by the zoom, so
-//!   a window is drawn at `zoom * tile size`.
+//!   a window is drawn at `zoom * tile size`. The workspace clips its tiles vertically
+//!   and the monitor clips the strip horizontally.
 //!
 //! Windows cannot rescale a live HWND, so wiri draws the same rectangles out of
-//! DWM thumbnails and crops each one to its workspace rectangle, exactly like the
-//! monitor bounds crop already implemented in `overlay::thumbnail_overview`.
+//! DWM thumbnails. The settled overview fits each strip horizontally so its
+//! previews show the full width of each window.
 
 use crate::utils::{Point, Rect, Size};
 
@@ -188,10 +189,70 @@ pub fn zoom_tile(tile: Rect, workspace: Rect, view: Rect, zoom: f64) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// The visible part of a published thumbnail: the workspace crop first, so a
-/// column that scrolls past the workspace edge is cut there, at any zoom.
-pub fn visible_tile(tile: Rect, workspace: Rect) -> Option<Rect> {
-    intersect(tile, workspace)
+/// Limit the strip to the workspace's height and let it span the monitor width.
+pub fn workspace_tile_clip(workspace: Rect, bounds: Rect) -> Rect {
+    Rect::new(
+        bounds.loc.x,
+        workspace.loc.y,
+        bounds.size.w,
+        workspace.size.h,
+    )
+}
+
+pub(super) fn strip_span(rects: impl IntoIterator<Item = Rect>) -> Option<(i32, i32)> {
+    let mut rects = rects.into_iter();
+    let first = rects.next()?;
+    Some(
+        rects.fold((first.loc.x, first.right()), |(left, right), rect| {
+            (left.min(rect.loc.x), right.max(rect.right()))
+        }),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StripFit {
+    left: f64,
+    destination_left: f64,
+    scale: f64,
+}
+
+impl StripFit {
+    pub(super) fn new((left, right): (i32, i32), view: Rect, progress: f64) -> Self {
+        let left = f64::from(left);
+        let width = (f64::from(right) - left).max(1.0);
+        let fitted_width = width.min(f64::from(view.size.w).max(1.0));
+        let view_left = f64::from(view.loc.x);
+        let fitted_left = left.clamp(
+            view_left,
+            view_left + f64::from(view.size.w).max(1.0) - fitted_width,
+        );
+        Self {
+            left,
+            destination_left: left + (fitted_left - left) * progress,
+            scale: 1.0 + (fitted_width / width - 1.0) * progress,
+        }
+    }
+
+    pub(super) fn place(self, tile: Rect, row: Rect) -> Rect {
+        let x = |edge: i32| self.destination_left + (f64::from(edge) - self.left) * self.scale;
+        let center_y = f64::from(row.loc.y) + f64::from(row.size.h) / 2.0;
+        let y = |edge: i32| center_y + (f64::from(edge) - center_y) * self.scale;
+        let left = x(tile.loc.x).round() as i32;
+        let top = y(tile.loc.y).round() as i32;
+        let right = x(tile.right()).round() as i32;
+        let bottom = y(tile.bottom()).round() as i32;
+        Rect::new(
+            left,
+            top,
+            (right - left).max(1) as u32,
+            (bottom - top).max(1) as u32,
+        )
+    }
+}
+
+/// The visible part of a thumbnail inside its published clip.
+pub fn visible_tile(tile: Rect, clip: Rect) -> Option<Rect> {
+    intersect(tile, clip)
 }
 
 #[cfg(test)]
@@ -388,20 +449,16 @@ mod tests {
         );
     }
 
-    /// A thumbnail whose column runs past the workspace edge is cropped exactly
-    /// there (`Monitor::render_workspaces` crops to the workspace height and the
-    /// workspace's own render rect); a fully off-screen column is dropped.
     #[test]
-    fn a_column_past_the_workspace_edge_is_cropped_and_one_beyond_is_dropped() {
-        let ws = Rect::new(342, 192, 683, 384);
-        // Half inside the workspace's right edge.
-        let tile = Rect::new(900, 192, 400, 384);
-        let visible = visible_tile(tile, ws).expect("edge column is visible");
-        assert_eq!(visible, Rect::new(900, 192, 125, 384));
-        assert_eq!(visible.right(), ws.right());
-        // Not intersecting at all.
-        assert_eq!(visible_tile(Rect::new(1100, 192, 100, 100), ws), None);
-        assert_eq!(intersect(ws, Rect::new(0, 0, 10, 10)), None);
+    fn tile_clip_limits_the_strip_to_its_row_and_monitor_width() {
+        let bounds = Rect::new(-1366, 0, 1366, 768);
+        let workspace = workspace_rects(bounds, 1, 0.0, 0.5)[0];
+        let clip = workspace_tile_clip(workspace, bounds);
+        assert_eq!(clip, Rect::new(-1366, 192, 1366, 384));
+        assert_eq!(
+            intersect(Rect::new(-250, 140, 300, 200), clip),
+            Some(Rect::new(-250, 192, 250, 148))
+        );
     }
 
     /// `zoom_tile` is the fixture the live gate reads: a full-height tile becomes

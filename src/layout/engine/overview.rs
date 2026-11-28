@@ -359,14 +359,10 @@ impl TilingEngine {
     }
 
     /// The tiles of every workspace on `output` under the overview camera, as
-    /// `(window, full screen rect)` plus the workspace rectangle each tile must be
-    /// cropped to.
+    /// `(window, full screen rect)` plus the visible row bounds for each tile.
     ///
-    /// niri draws each workspace at `zoom *` its normal size through the
-    /// workspace's *own* horizontal camera and crops it to the workspace rect
-    /// (`Monitor::render_workspaces`, src/layout/monitor.rs:1735-1745), so a column
-    /// that is half past the edge is cut there and a fully scrolled-out one is not
-    /// drawn at all.
+    /// Each workspace starts with a scaled view of its normal horizontal camera.
+    /// As the overview opens, the strip shifts or scales to fit the monitor width.
     ///
     /// With the opt-in `layout { unified-grid }` on for this monitor every row is
     /// drawn through the monitor's *one* shared camera instead
@@ -396,6 +392,9 @@ impl TilingEngine {
         // insets inside it (C2), rather than inheriting the active workspace's view.
         let view = monitor.work_area;
         let zoom = self.overview_zoom();
+        let appearance = self.overview_options();
+        let target_zoom = overview_geometry::configured_zoom(appearance.zoom);
+        let fit_progress = ((1.0 - zoom) / (1.0 - target_zoom)).clamp(0.0, 1.0);
         // wiri `unified-grid`: one camera for every row of a unified monitor, so the
         // rows line up in x. `None` (mode off, the default) keeps niri's per-row camera.
         let monitor_camera = self
@@ -403,12 +402,16 @@ impl TilingEngine {
             .then(|| self.camera_offset(output));
         let workspaces =
             overview_workspace_stack(monitor, view, zoom, self.overview_camera.render_index);
+        let mut strips = Vec::with_capacity(workspaces.len());
         let mut tiles = std::collections::HashMap::new();
+        let can_preview =
+            |wid| !self.native_move_resize_active(wid) && !self.minimized.contains_key(&wid);
         for entry in &workspaces {
             let (id, workspace_rect) = (entry.id, entry.rect);
             let Some(ws) = monitor.workspaces.get(&id) else {
                 continue;
             };
+            let clip = overview_geometry::workspace_tile_clip(workspace_rect, monitor.bounds);
             // Each workspace lays out inside its own configured insets (C2), then the
             // camera transform places that inside the shared stack entry.
             let cfg = self.effective_config_for_workspace(output, id);
@@ -428,33 +431,60 @@ impl TilingEngine {
                 cfg,
                 1.0,
             );
-            let mut push = |wid: WindowId, rect: Rect, camera: i32| {
-                let panned = Rect::new(rect.loc.x - camera, rect.loc.y, rect.size.w, rect.size.h);
-                let screen = overview_geometry::zoom_tile(panned, workspace_rect, view, zoom);
-                if !self.native_move_resize_active(wid) && !self.minimized.contains_key(&wid) {
-                    tiles.insert(
-                        wid,
-                        OverviewTile {
-                            rect: screen,
-                            clip: workspace_rect,
-                        },
-                    );
-                }
-            };
-            for (wid, rect) in normal {
-                push(wid, rect, camera);
-            }
+            let project = |rect| overview_geometry::zoom_tile(rect, workspace_rect, view, zoom);
+            let strip: Vec<_> = normal
+                .into_iter()
+                .filter(|(wid, _)| can_preview(*wid))
+                .map(|(wid, mut rect)| {
+                    rect.loc.x -= camera;
+                    (wid, project(rect))
+                })
+                .collect();
+            strips.push((workspace_rect, clip, strip));
+
             // Floating windows are not part of the grid (`docs/design/unified-grid.md`):
             // their rects are already screen positions in their own workspace, so the
-            // shared camera never shifts them (and never shifts them with the mode off).
+            // fit of an off-screen float only depends on its own bounds.
             for (wid, rect) in self.float_homes.iter().filter_map(|(wid, home)| {
-                (home.output == output && home.workspace == id)
+                (home.output == output && home.workspace == id && can_preview(*wid))
                     .then(|| self.float_rect_of(*wid))
                     .flatten()
                     .map(|rect| (*wid, rect))
             }) {
-                push(wid, rect, 0);
+                let screen = project(rect);
+                let fit = overview_geometry::StripFit::new(
+                    (screen.loc.x, screen.right()),
+                    view,
+                    fit_progress,
+                );
+                let rect = fit.place(screen, workspace_rect);
+                tiles.insert(wid, OverviewTile { rect, clip });
             }
+        }
+        // Use a single horizontal transform in unified-grid mode to keep columns aligned.
+        let shared_span = monitor_camera.and_then(|_| {
+            overview_geometry::strip_span(
+                strips
+                    .iter()
+                    .flat_map(|(_, _, strip)| strip.iter().map(|(_, rect)| *rect)),
+            )
+        });
+        for (workspace, clip, strip) in strips {
+            let Some(span) = shared_span
+                .or_else(|| overview_geometry::strip_span(strip.iter().map(|(_, rect)| *rect)))
+            else {
+                continue;
+            };
+            let fit = overview_geometry::StripFit::new(span, view, fit_progress);
+            tiles.extend(strip.into_iter().map(|(wid, rect)| {
+                (
+                    wid,
+                    OverviewTile {
+                        rect: fit.place(rect, workspace),
+                        clip,
+                    },
+                )
+            }));
         }
         Some(OverviewFrame {
             context: OverviewContext {
@@ -463,7 +493,7 @@ impl TilingEngine {
                 focused: self.overview_camera.selected_float.or(monitor.focus_window),
             },
             tiles,
-            appearance: self.overview_options(),
+            appearance,
             zoom,
         })
     }
@@ -596,10 +626,10 @@ mod tests {
             scene.iter().find(|(wid, _)| *wid == id).unwrap().1,
             expected
         );
-        // The tile is cropped to its own workspace rectangle.
+        // The tile is cropped vertically to its workspace and horizontally to its monitor.
         assert_eq!(
             clips.iter().find(|(wid, _)| *wid == id).unwrap().1,
-            rects[1]
+            overview_geometry::workspace_tile_clip(rects[1], monitor.bounds)
         );
         // Prove the fixture distinguishes the old active-workspace rectangle.
         let wrong = engine.calculate_positions_at_zoom(
@@ -641,12 +671,9 @@ mod tests {
             .workspaces
             .insert(0, workspace);
         engine.overview = Some(OverviewState {
-            zoom: 0.5,
+            zoom: 1.0,
             workspace_offsets: Vec::new(),
         });
-        let (positions, clips) = engine.workspace_overview_scene(output);
-        let ws = clips.iter().find(|(w, _)| *w == id).unwrap().1;
-        let scaled = positions.iter().find(|(w, _)| *w == id).unwrap().1;
         let monitor = engine.monitors.get(&output).unwrap();
         let cfg = engine.effective_config_for_workspace(output, 0);
         let inset = TilingEngine::precise_tiling_area(monitor, cfg);
@@ -658,13 +685,24 @@ mod tests {
             cfg,
             1.0,
         );
-        let expected = overview_geometry::zoom_tile(normal[0].1, ws, view, 0.5);
-        assert_eq!(scaled, expected);
-        // 700 px of camera at half zoom is 350 px: the column is scrolled out of the
-        // workspace and therefore cropped away, not drawn inside it.
-        assert!(
-            overview_geometry::visible_tile(scaled, ws).is_none(),
-            "{scaled:?} should be left of {ws:?}"
+        let frame = engine.overview_frame(output).unwrap();
+        // At the end of the close animation, the preview lines up with the desktop.
+        assert_eq!(frame.tiles[&id].rect, normal[0].1);
+
+        overview_at_half(&mut engine);
+        let frame = engine.overview_frame(output).unwrap();
+        let tile = frame.tiles[&id];
+        assert_eq!(tile.rect.loc.x, view.loc.x);
+        assert_eq!(tile.rect.size.w, 150);
+        assert_eq!(
+            overview_geometry::intersect(tile.rect, tile.clip),
+            Some(tile.rect)
+        );
+        assert_eq!(
+            engine.monitors.get(&output).unwrap().workspaces[&0]
+                .scroll_offset
+                .x,
+            700
         );
     }
 
@@ -959,6 +997,34 @@ mod tests {
         });
     }
 
+    #[test]
+    fn overview_displays_columns_on_both_sides_of_the_workspace_card() {
+        let (mut engine, _, output) = grid_overview_engine(false);
+        overview_at_half(&mut engine);
+        let frame = engine.overview_frame(output).unwrap();
+        let card = frame.context.workspaces[0].rect;
+        let bounds = frame.context.bounds;
+        let mut visible = (1000..1004).map(|id| {
+            let tile = frame.tiles[&WindowId::new(id)];
+            let clip = overview_geometry::intersect(tile.clip, bounds).unwrap();
+            assert_eq!(
+                overview_geometry::intersect(tile.rect, clip),
+                Some(tile.rect)
+            );
+            tile.rect
+        });
+        let first = visible.next().unwrap();
+        assert!(first.loc.x < card.loc.x);
+        let mut previous = first;
+        for next in visible {
+            assert_eq!(next.loc.y, first.loc.y);
+            assert_eq!(next.loc.x - previous.right(), 8);
+            previous = next;
+        }
+        assert!(previous.loc.x >= card.right());
+        assert_eq!(previous.right(), bounds.right());
+    }
+
     /// The drawn x of every tile of the scene, keyed by window.
     fn scene_x(
         engine: &TilingEngine,
@@ -981,7 +1047,7 @@ mod tests {
         overview_at_half(&mut e);
         // The monitor's camera is the active row's offset; pin it to a known x.
         e.monitors.get_mut(&output).unwrap().active_workspace = 0;
-        e.set_camera_offset(output, 316);
+        e.set_camera_offset(output, 300);
         let x = scene_x(&e, output);
         // Columns 0 and 1 exist in every row (4, 2 and 3 columns).
         for (row0, row1, row2) in [(1000, 1100, 1200), (1001, 1101, 1201)] {
@@ -992,7 +1058,7 @@ mod tests {
         assert_eq!(x.len(), 9);
         // The camera really is the monitor's: panning it moves every row by the same x.
         let before = x[&WindowId::new(1200)];
-        e.set_camera_offset(output, 516);
+        e.set_camera_offset(output, 500);
         let after = scene_x(&e, output)[&WindowId::new(1200)];
         // 200 strip px at the half zoom.
         assert_eq!(before - after, 100);

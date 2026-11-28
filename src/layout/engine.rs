@@ -3060,7 +3060,7 @@ impl TilingEngine {
         // Compute positions.  Outside the overview this is the active workspace's
         // strip; in the overview it is niri's camera over every workspace of the
         // monitor in the hostless fallback. A real HWND cannot be cropped to its
-        // workspace rectangle, so the hostless path
+        // workspace row by the overview, so the hostless path
         // (tests and --headless only; the daemon always installs the host) places
         // the full rect where the live host would draw a cropped thumbnail.
         let positions: Vec<(WindowId, Rect)> = if overview_active {
@@ -9511,31 +9511,22 @@ mod tests {
         assert!(engine.overview_zoom() < 1.0);
 
         let oid = engine.focused_output().unwrap();
-        // The overview draws each workspace through niri's camera: the tiles are
-        // `zoom * tile size` and cropped to the workspace's own rectangle, so a
-        // strip wider than the screen is *panned*, not fitted (mon:1467, mon:1735).
+        // Ten fixed 500 px columns exceed the monitor width even at half zoom.
+        // The strip fits all of them and keeps their original order.
         let (positions, clips) = engine.workspace_overview_scene(oid);
         assert_eq!(positions.len(), 10);
         assert_eq!(clips.len(), 10);
-        let workspace = clips[0].1;
-        let visible = positions
-            .iter()
-            .filter(|(_, rect)| overview_geometry::visible_tile(*rect, workspace).is_some())
-            .count();
-        assert!(visible > 0, "the workspace shows its visible columns");
-        // Ten fixed 500 px columns cannot fit in one workspace at half zoom, so some
-        // columns are scrolled past the edge: the camera pans instead of fitting.
-        assert!(
-            visible < positions.len(),
-            "the strip is panned, not fitted ({visible}/{} visible)",
-            positions.len()
-        );
-        assert!(
-            positions
-                .iter()
-                .any(|(_, rect)| rect.right() > workspace.right()),
-            "the strip extends past the workspace edge"
-        );
+        let clip = clips[0].1;
+        let mut positions = positions;
+        positions.sort_by_key(|(id, _)| id.as_isize());
+        for (_, rect) in &positions {
+            assert_eq!(overview_geometry::visible_tile(*rect, clip), Some(*rect));
+            assert!(rect.size.w < 250);
+            assert_eq!(rect.loc.y, positions[0].1.loc.y);
+        }
+        assert!(positions
+            .windows(2)
+            .all(|pair| pair[0].1.right() < pair[1].1.loc.x));
     }
 
     #[test]
@@ -12133,12 +12124,9 @@ mod tests {
 
     #[test]
     fn test_calculate_positions_fixed_overview_zoom() {
-        // niri does not fit a Fixed-width strip into the view: the overview draws each
-        // workspace's OWN strip at `zoom` (src/layout/monitor.rs:1467) and crops it at
-        // that workspace's rectangle (src/layout/monitor.rs:1735), so a strip wider than
-        // the screen is panned and its far columns are off the workspace.
+        // A strip that fits within the monitor keeps the configured zoom.
         let mut engine = make_engine();
-        for i in 100..110 {
+        for i in 100..102 {
             let window = make_window(i, 500, 400);
             engine.add_window(window, &BackendHandle::default_for_test());
         }
@@ -12157,14 +12145,10 @@ mod tests {
             let workspace = monitor.workspace().unwrap();
             engine.calculate_positions_at_zoom(workspace, work_rect, 0, 1032, &engine.config, 1.0)
         };
-        assert_eq!(normal.len(), 10, "all 10 windows are laid out");
+        assert_eq!(normal.len(), 2);
         // ...and the camera only scales it: exactly `zoom` times the same tile.
-        let (positions, clips) = engine.workspace_overview_scene(oid);
-        assert_eq!(
-            positions.len(),
-            10,
-            "all 10 windows must be positioned in overview"
-        );
+        let (positions, _) = engine.workspace_overview_scene(oid);
+        assert_eq!(positions.len(), 2);
         let scaled = positions
             .iter()
             .find(|(wid, _)| *wid == normal[0].0)
@@ -12177,15 +12161,6 @@ mod tests {
             scaled.size.w,
             engine.overview_zoom(),
             normal[0].1.size.w
-        );
-        let workspace = clips[0].1;
-        // Ten 500 px columns cannot fit a workspace at half zoom, so part of the strip
-        // lies outside the workspace (and outside the work area) instead of being fitted.
-        assert!(
-            positions
-                .iter()
-                .any(|(_, rect)| rect.loc.x < work_rect.loc.x || rect.right() > workspace.right()),
-            "the strip extends past the visible area"
         );
     }
 

@@ -400,8 +400,9 @@ overview {
 }
 ```
 
-The overview is a camera over the real workspaces, drawn by a session-local window of live DWM
-previews; applications keep their size. The opening and closing spring is `animations {
+The overview draws live DWM previews in a horizontal strip for each workspace. Each strip
+fits the monitor width, scaling down when needed to show the full width of every preview.
+Applications keep their native size. The opening and closing spring is `animations {
 overview-open-close { ... } }` (it follows `off` and `slowdown`). The host is opaque (previews of
 other applications need that), so an alpha in `backdrop-color` or the shadow colour blends with
 black, not with your wallpaper. In the overview: click a window to focus it, drag it onto a

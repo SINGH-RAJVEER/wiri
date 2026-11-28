@@ -1,6 +1,5 @@
-# Lane OVERVIEW / H97: the overview is niri's fixed-zoom camera over the infinite 2D grid
-# (x = each workspace's own strip of columns, y = the workspaces stacked vertically), not a
-# "fit every column and every workspace on one screen" zoom.
+# Lane OVERVIEW / H97: workspaces stack vertically at the configured zoom. Each
+# workspace's horizontal strip fits the monitor so its windows show in full.
 #
 # niri source pinned in docs/parity/niri-gaps-layout-behaviour.md section 9:
 #  * compute_overview_zoom (src/layout/mod.rs:5034): zoom = clamp(overview{zoom}, 0.0001, 0.75),
@@ -9,8 +8,8 @@
 #    gap = 10% of the view height * zoom, the focused workspace centred, neighbours above and
 #    below, one entry per workspace (empty ones included), the whole stack a camera.
 #  * Monitor::render_workspaces (src/layout/monitor.rs:1735): every workspace relocated to its
-#    stack rectangle, rescaled by the zoom (so a tile is exactly zoom * its normal size) and
-#    cropped inside that workspace.
+#    stack rectangle and rescaled by the zoom. Wiri shifts or scales the row if
+#    its thumbnails extend past the monitor's sides.
 #
 # The parent harness owns the desktop mutex. This phase owns its daemon and its forms, only
 # reads the geometry the host publishes as window properties plus the typed `focused-window`
@@ -76,6 +75,16 @@ function H97Stack($h) {
         }
     }
     return $rows
+}
+function H97RowTiles($h, $row) {
+    for ($i = 0; $i -lt (H97Prop $h 'TileCount'); $i++) {
+        $y = H97Prop $h ("Tile{0}Y" -f $i)
+        if ($y -ge $row.y -and $y -lt ($row.y + $row.h)) {
+            $x = H97Prop $h ("Tile{0}X" -f $i)
+            $w = H97Prop $h ("Tile{0}W" -f $i)
+            [pscustomobject]@{ x = $x; right = $x + $w }
+        }
+    }
 }
 # Wait for the overview host, then until the camera zoom stops moving. Returns the samples of
 # (ms, height) changes so the p_ keys can report the animation's publish cadence.
@@ -162,7 +171,7 @@ try {
     $work = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     $h97Tile = 350
 
-    # ---- gate group A: fixed zoom from config, niri's stack geometry ----
+    # ---- gate group A: configured stack geometry and complete previews ----
     try {
         $normalRect = H97Rect $h97Forms[0]
         # One expression per element: `a, $b - $c, $d` parses as `a, ($b - ($c, $d))` in
@@ -176,17 +185,24 @@ try {
         $focusW = H97Prop $hostHwnd 'FocusW'; $focusH = H97Prop $hostHwnd 'FocusH'
         $h97Checks.stack = $rects
         $h97Checks.focus = @($focusW, $focusH)
-        # The configured `default-column-width { fixed 350 }` is drawn at exactly
-        # zoom*tile: 175 px at the default 0.5 (the old fit-everything camera used ~0.19
-        # for five stacked workspaces, i.e. 66 px).
+        # The configured zoom is the maximum tile scale. If the strip needs to
+        # shrink to fit, it spans the full work area.
         $expectedTile = [math]::Round($h97Tile * 0.5)
+        $rowTiles = @(H97RowTiles $hostHwnd $active)
+        $fillsWidth = (
+            (@($rowTiles | Where-Object { $_.x -eq $work.Left }).Count -gt 0) -and
+            (@($rowTiles | Where-Object { $_.right -eq $work.Right }).Count -gt 0))
+        $h97Checks.rowTiles = $rowTiles
         $h97Checks.expected = @($expectedTile, [math]::Ceiling($work.Height * 0.5))
         $summary.h97_thumbnails_are_the_configured_zoom = (
             ($hostHwnd -ne [IntPtr]::Zero) -and
             ($null -ne $active) -and
             ([math]::Abs($active.h - [math]::Ceiling($work.Height * 0.5)) -le 1) -and
-            ([math]::Abs($focusW - $expectedTile) -le 1) -and
-            ($focusW -gt 120))
+            ((H97Prop $hostHwnd 'ZoomMillionths') -eq 500000) -and
+            ($focusW -gt 0 -and $focusW -le ($expectedTile + 1)) -and
+            ($focusW -ge ($expectedTile - 1) -or $fillsWidth) -and
+            ($rowTiles.Count -ge 8) -and
+            (@($rowTiles | Where-Object { $_.x -lt $work.Left -or $_.right -gt $work.Right }).Count -eq 0))
         # niri centres the focused workspace in the view: (view.h - ws.h)/2 above it.
         $summary.h97_active_workspace_is_centred = (
             ($null -ne $active) -and
@@ -219,15 +235,14 @@ try {
             $h97Samples += [pscustomobject]@{ x = H97Prop $hostHwnd 'FocusX'; w = H97Prop $hostHwnd 'FocusW'; ws = (H97Active $hostHwnd).x }
         }
         $h97Checks.panX = @($h97Samples | ForEach-Object { $_.x })
-        # The camera moves inside a fixed workspace frame: the workspace rectangle never
-        # changes, the focused tile keeps the zoomed width, and its place inside the
-        # workspace changes on most steps (the strip is panned, not fitted).
+        # Focus moves from tile to tile in a fixed workspace frame. Fitting keeps
+        # the whole focused tile on screen at each step.
         $moved = 0; $previous = $h97Samples[0].x
         for ($i = 1; $i -lt $h97Samples.Count; $i++) { if ($h97Samples[$i].x -ne $previous) { $moved++ }; $previous = $h97Samples[$i].x }
         $summary.h97_focus_column_right_pans_camera = (
             ($hostHwnd -ne [IntPtr]::Zero) -and
             (@($h97Samples | Where-Object { $_.ws -ne $wsX }).Count -eq 0) -and
-            (@($h97Samples | Where-Object { [math]::Abs($_.w - [math]::Round($h97Tile * 0.5)) -gt 1 }).Count -eq 0) -and
+            (@($h97Samples | Where-Object { $_.w -le 0 -or $_.x -lt $work.Left -or ($_.x + $_.w) -gt $work.Right }).Count -eq 0) -and
             ($moved -ge 2))
         # Vertical: a workspace change moves the whole stack up by exactly one stride and
         # the camera follows the new focused workspace (niri's `workspace_render_idx`).
@@ -269,7 +284,8 @@ try {
             ($reloaded.rc -eq 0) -and
             ($hostHwnd -ne [IntPtr]::Zero) -and
             ([math]::Abs($active.h - [math]::Ceiling($work.Height * 0.3)) -le 1) -and
-            ([math]::Abs($focusW - [math]::Round($h97Tile * 0.3)) -le 1))
+            ((H97Prop $hostHwnd 'ZoomMillionths') -eq 300000) -and
+            ($focusW -gt 0 -and $focusW -le ([math]::Round($h97Tile * 0.3) + 1)))
         Shot 'h97-overview-zoom-03'
     } catch { $h97Checks.groupC = $_ | Out-String }
 
