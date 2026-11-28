@@ -426,9 +426,9 @@ empty `gestures {}` or either of those blocks turns the drag-capture approximati
 holding only `hot-corners` does not.
 
 On a Precision Touchpad, three-finger swipes navigate when Wiri is running. Swipe up to reveal
-the workspace below, or down to reveal the workspace above. Swipe left or right to step through
-windows in the active workspace, including stacked and floating windows. Navigation stops at the
-first and last windows.
+the workspace below, or down to reveal the workspace above. Swipe left for the next window or
+right for the previous window in the active workspace, including stacked and floating windows.
+Navigation stops at the first and last windows.
 
 Swipe up with four fingers to open Wiri's overview, or down to open the Start menu.
 With the default bindings, Win+Space toggles Start. A tap of Win alone has no effect.

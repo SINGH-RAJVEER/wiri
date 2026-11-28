@@ -105,7 +105,8 @@ impl Recognizer {
                 WorkspaceDirection::Previous
             })),
             3 if dx.abs() >= SWIPE_DISTANCE && dx.abs() >= dy.abs() * AXIS_DOMINANCE => {
-                Some(Swipe::Window { next: dx > 0.0 })
+                // Drag the current window left to bring the next one into view.
+                Some(Swipe::Window { next: dx < 0.0 })
             }
             4 if vertical => Some(if dy < 0.0 {
                 Swipe::Overview
@@ -614,8 +615,8 @@ mod tests {
     #[test]
     fn three_fingers_navigate_one_step_in_each_direction() {
         for (x, y, expected) in [
-            (60.0, 12.0, Swipe::Window { next: true }),
-            (-60.0, 12.0, Swipe::Window { next: false }),
+            (60.0, 12.0, Swipe::Window { next: false }),
+            (-60.0, 12.0, Swipe::Window { next: true }),
             (12.0, -60.0, Swipe::Workspace(WorkspaceDirection::Next)),
             (12.0, 60.0, Swipe::Workspace(WorkspaceDirection::Previous)),
         ] {
