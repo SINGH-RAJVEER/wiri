@@ -251,7 +251,7 @@ depth is limited to 8, a file that includes itself is an error, and the included
 | `mod-key "ctrl-alt"` | what `Mod` means in binds: `ctrl-alt` (default), `alt`, `ctrl`, `super`, `win-alt`, `ctrl-shift` |
 | `keyboard { repeat-delay N; repeat-rate N; numlock }` | `repeat-rate` also paces held-key binds |
 | `mouse { natural-scroll; scroll-speed N; acceleration N; sensitivity N; tap-to-click }` | wiri's own wheel binds; `scroll-factor N` is niri's name for `scroll-speed` |
-| `touchpad { off; }` | disable Wiri's Precision Touchpad gestures and restore Windows' three-finger swipes |
+| `touchpad { off; }` | disable Wiri's Precision Touchpad gestures and restore the Windows swipe settings it took over |
 | `focus-follows-mouse` / `warp-mouse-to-focus` / `focus-delay-ms N` | flags (or `true`/`false`) |
 | `workspace-auto-back-and-forth` | asking for the workspace you are on goes back to the previous one |
 | `touch { enable; tap-to-click; scroll-speed N }` | |
@@ -422,14 +422,15 @@ empty `gestures {}` or either of those blocks turns the drag-capture approximati
 holding only `hot-corners` does not.
 
 On a Precision Touchpad, three-finger swipes navigate when Wiri is running. Swipe up to reveal
-the workspace below, or down to reveal the workspace above. Swipe left or right to cycle backward
-or forward through windows in the active workspace, including stacked and floating windows. Wiri
-temporarily takes over Windows' three-finger swipes on supported Windows 11 builds and restores the
-previous setting on quit. On other builds, set **Three-finger gestures → Swipes** to **Nothing** in
-Windows Touchpad settings to let Wiri use those swipes.
+the workspace below, or down to reveal the workspace above. Swipe left or right to step through
+windows in the active workspace, including stacked and floating windows. Navigation stops at the
+first and last windows.
 
-If Windows' four-finger **Swipes** setting is **Nothing**, a four-finger swipe up opens Wiri's
-overview and a swipe down closes it.
+Swipe up with four fingers to open Wiri's overview, or down to open Windows Search. On supported
+Windows 11 builds, Wiri temporarily takes over three-finger swipes and four-finger vertical
+swipes, then restores the previous settings on quit. Four-finger horizontal swipes use their
+Windows assignments. On other builds, set the corresponding Windows touchpad swipe actions to
+**Nothing** to let Wiri handle them.
 
 ### Programs to start
 

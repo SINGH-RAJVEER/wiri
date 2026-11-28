@@ -13,15 +13,53 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
-const THREE: PCWSTR = w!("ThreeFingerSlideEnabled");
-const FOUR: PCWSTR = w!("FourFingerSlideEnabled");
-// Save the original before changing the live value, so a subsequent launch can
-// recover after an interrupted shutdown. Never store this in the user's config.
-const BACKUP: PCWSTR = w!("WiriOriginalThreeFingerSlideEnabled");
+const FOUR_FINGER_MODE: PCWSTR = w!("FourFingerSlideEnabled");
 // Wiri never backs up 0, which already means native swipes are off.
 const ABSENT: u32 = 0;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NativeSwipe {
+    ThreeFingers,
+    FourFingerUp,
+    FourFingerDown,
+}
+
+impl NativeSwipe {
+    pub(super) const ALL: [Self; 3] =
+        [Self::ThreeFingers, Self::FourFingerUp, Self::FourFingerDown];
+
+    fn registry_names(self) -> (PCWSTR, PCWSTR) {
+        match self {
+            Self::ThreeFingers => (
+                w!("ThreeFingerSlideEnabled"),
+                w!("WiriOriginalThreeFingerSlideEnabled"),
+            ),
+            Self::FourFingerUp => (w!("FourFingerUp"), w!("WiriOriginalFourFingerUp")),
+            Self::FourFingerDown => (w!("FourFingerDown"), w!("WiriOriginalFourFingerDown")),
+        }
+    }
+
+    fn cache_id(self) -> Result<u32> {
+        let build = crate::backend::osversion::windows_build();
+        match (build, self) {
+            (22000, Self::ThreeFingers) => Ok(0x10),
+            (22621..=26300, Self::ThreeFingers) => Ok(0x11),
+            (22621..=26300, Self::FourFingerUp) => Ok(0x20),
+            (22621..=26300, Self::FourFingerDown) => Ok(0x22),
+            _ => bail!("Explorer's {self:?} setting is unsupported on Windows build {build}"),
+        }
+    }
+
+    fn is_off(self, key: &TouchpadKey) -> Result<bool> {
+        Ok(
+            (!matches!(self, Self::ThreeFingers) && key.read(FOUR_FINGER_MODE)? == Some(0))
+                || key.read(self.registry_names().0)? == Some(0),
+        )
+    }
+}
+
 pub(super) struct SwipeOverride {
+    claimed: [bool; NativeSwipe::ALL.len()],
     _lock: SessionLock,
 }
 
@@ -30,17 +68,45 @@ impl SwipeOverride {
         let Some(lock) = SessionLock::acquire()? else {
             return Ok(None);
         };
-        if !dry_run() {
-            restore()?;
+        let Some(key) = TouchpadKey::open()? else {
+            return Ok(None);
+        };
+        let mut owner = Self {
+            claimed: [false; NativeSwipe::ALL.len()],
+            _lock: lock,
+        };
+        for swipe in NativeSwipe::ALL {
+            match claim(&key, swipe) {
+                Ok(claimed) => owner.claimed[swipe as usize] = claimed,
+                Err(error) => {
+                    tracing::warn!(?swipe, "Could not override Windows swipes: {error:#}")
+                }
+            }
         }
-        claim().map(|enabled| enabled.then_some(Self { _lock: lock }))
+        Ok(owner
+            .claimed
+            .iter()
+            .any(|&claimed| claimed)
+            .then_some(owner))
+    }
+
+    pub(super) fn claimed(&self, swipe: NativeSwipe) -> bool {
+        self.claimed[swipe as usize]
+    }
+
+    pub(super) fn allows(&self, swipe: NativeSwipe) -> bool {
+        self.claimed(swipe)
+            && TouchpadKey::open()
+                .ok()
+                .flatten()
+                .is_some_and(|key| swipe.is_off(&key).unwrap_or(false))
     }
 }
 
 impl Drop for SwipeOverride {
     fn drop(&mut self) {
         if let Err(error) = restore() {
-            tracing::warn!("Could not restore Windows three-finger swipes: {error:#}");
+            tracing::warn!("Could not restore Windows swipes: {error:#}");
         }
     }
 }
@@ -86,45 +152,38 @@ impl Drop for SessionLock {
     }
 }
 
-fn claim() -> Result<bool> {
-    let Some(key) = TouchpadKey::open()? else {
-        return Ok(false);
-    };
-    let original = key.read(THREE)?;
-    if original == Some(0) {
+fn claim(key: &TouchpadKey, swipe: NativeSwipe) -> Result<bool> {
+    if !dry_run() {
+        restore_swipe(key, swipe)?;
+    }
+    if swipe.is_off(key)? {
         return Ok(true);
     }
     if dry_run() {
         return Ok(false);
     }
+    let (name, backup) = swipe.registry_names();
+    let original = key.read(name)?;
+    let id = swipe.cache_id()?;
     let cache = ShellCache::connect()?;
-    let current = cache.get(cache.three)?;
+    let current = cache.get(id)?;
     ensure!(
         original.is_none_or(|value| value == current),
         "Explorer's swipe setting differs from the registry"
     );
-    key.write(BACKUP, original.unwrap_or(ABSENT))?;
-    let result = key.write(THREE, 0).and_then(|()| {
-        cache.refresh()?;
-        ensure!(
-            cache.get(cache.three)? == 0,
-            "Explorer kept its swipe setting"
-        );
+    // Save the original before changing the live setting, for crash recovery.
+    key.write(backup, original.unwrap_or(ABSENT))?;
+    let result = key.write(name, 0).and_then(|()| {
+        cache.refresh(id)?;
+        ensure!(cache.get(id)? == 0, "Explorer kept its swipe setting");
         Ok(true)
     });
     if result.is_err() {
-        restore_with(&key, &cache, original.unwrap_or(ABSENT))?;
+        restore_registry(key, name, original.unwrap_or(ABSENT))?;
+        cache.refresh(id)?;
+        key.remove(backup)?;
     }
     result
-}
-
-pub(super) fn swipes_off(four_fingers: bool) -> bool {
-    let name = if four_fingers { FOUR } else { THREE };
-    TouchpadKey::open()
-        .ok()
-        .flatten()
-        .and_then(|key| key.read(name).ok().flatten())
-        == Some(0)
 }
 
 fn restore() -> Result<()> {
@@ -134,28 +193,32 @@ fn restore() -> Result<()> {
     let Some(key) = TouchpadKey::open()? else {
         return Ok(());
     };
-    if let Some(original) = key.read(BACKUP)? {
+    let mut result = Ok(());
+    for swipe in NativeSwipe::ALL {
+        let restored = restore_swipe(&key, swipe).with_context(|| format!("restoring {swipe:?}"));
+        result = result.and(restored);
+    }
+    result
+}
+
+fn restore_swipe(key: &TouchpadKey, swipe: NativeSwipe) -> Result<()> {
+    let (name, backup) = swipe.registry_names();
+    if let Some(original) = key.read(backup)? {
         // Restore the registry even if Explorer is temporarily unavailable.
-        restore_registry(&key, original)?;
-        ShellCache::connect()?.refresh()?;
-        key.remove(BACKUP)?;
+        restore_registry(key, name, original)?;
+        ShellCache::connect()?.refresh(swipe.cache_id()?)?;
+        key.remove(backup)?;
     }
     Ok(())
 }
 
-fn restore_with(key: &TouchpadKey, cache: &ShellCache, original: u32) -> Result<()> {
-    restore_registry(key, original)?;
-    cache.refresh()?;
-    key.remove(BACKUP)
-}
-
-fn restore_registry(key: &TouchpadKey, original: u32) -> Result<()> {
+fn restore_registry(key: &TouchpadKey, name: PCWSTR, original: u32) -> Result<()> {
     // A user who chose a different gesture in Settings during the session wins.
-    if key.read(THREE)? == Some(0) {
+    if key.read(name)? == Some(0) {
         if original == ABSENT {
-            key.remove(THREE)?;
+            key.remove(name)?;
         } else {
-            key.write(THREE, original)?;
+            key.write(name, original)?;
         }
     }
     Ok(())
@@ -271,17 +334,11 @@ impl Drop for ComApartment {
 
 struct ShellCache {
     cache: ImmersiveSettingsCache,
-    three: u32,
     _apartment: ComApartment,
 }
 
 impl ShellCache {
     fn connect() -> Result<Self> {
-        let three = match crate::backend::osversion::windows_build() {
-            22000 => 0x10,
-            22621..=26300 => 0x11,
-            build => bail!("Explorer swipe settings are unsupported on Windows build {build}"),
-        };
         const SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
         const SERVICE: GUID = GUID::from_u128(0x53660488_8855_460B_A9AB_5CFC6B5012CA);
         unsafe {
@@ -293,7 +350,6 @@ impl ShellCache {
             let shell: IServiceProvider = CoCreateInstance(&SHELL, None, CLSCTX_ALL)?;
             Ok(Self {
                 cache: shell.QueryService(&SERVICE)?,
-                three,
                 _apartment: apartment,
             })
         }
@@ -305,8 +361,8 @@ impl ShellCache {
         Ok(value)
     }
 
-    fn refresh(&self) -> Result<()> {
-        unsafe { (self.cache.vtable().on_setting_changed)(self.cache.as_raw(), self.three).ok()? };
+    fn refresh(&self, id: u32) -> Result<()> {
+        unsafe { (self.cache.vtable().on_setting_changed)(self.cache.as_raw(), id).ok()? };
         Ok(())
     }
 }

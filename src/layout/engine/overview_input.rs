@@ -4,6 +4,13 @@ use crate::overlay::overview_pointer::DropTarget;
 use crate::utils::{OutputId, WindowId};
 
 impl TilingEngine {
+    /// Commit the native layout before giving focus to an external shell UI.
+    pub(crate) fn dismiss_overview(&mut self, backend: &BackendHandle) {
+        if self.is_overview() {
+            self.finish_overview_close(backend);
+        }
+    }
+
     pub(super) fn switch_workspace_in_overview(
         &mut self,
         workspace: i32,

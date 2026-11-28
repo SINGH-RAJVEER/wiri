@@ -289,7 +289,7 @@ impl TilingEngine {
         true
     }
 
-    /// Cycle the focused workspace's windows in column order, then floating windows.
+    /// Step through the focused workspace's windows in column order, then floating windows.
     pub(crate) fn focus_workspace_window(
         &mut self,
         next: bool,
@@ -310,7 +310,7 @@ impl TilingEngine {
                 self.float_location(window) == Some((monitor.output_id, monitor.active_workspace))
             })
             .collect();
-        // Focus can raise a float, so z-order is unsuitable for a stable cycle.
+        // Focus can raise a float, so z-order is unsuitable for stable navigation.
         floats.sort_unstable_by_key(|window| {
             (
                 self.float_rect_of(*window).map(|rect| rect.loc.x),
@@ -324,20 +324,18 @@ impl TilingEngine {
             .chain(floats)
             .filter(|window| !self.minimized.contains_key(window))
             .collect();
-        let Some(last) = windows.len().checked_sub(1) else {
-            return;
-        };
         let current = foreground
             .filter(|window| windows.contains(window))
             .or(workspace.active_float)
             .or(monitor.focus_window);
         let index = current.and_then(|window| windows.iter().position(|&id| id == window));
-        let target = if next {
-            windows[index.map_or(0, |index| (index + 1) % windows.len())]
-        } else {
-            windows[index.and_then(|index| index.checked_sub(1)).unwrap_or(last)]
+        let target = match (index, next) {
+            (Some(index), true) => windows.get(index + 1),
+            (Some(index), false) => index.checked_sub(1).and_then(|index| windows.get(index)),
+            (None, true) => windows.first(),
+            (None, false) => windows.last(),
         };
-        if Some(target) != current {
+        if let Some(&target) = target {
             self.focus_action_window(target, backend);
         }
     }
@@ -573,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_window_cycle_includes_stacked_and_floating_windows() {
+    fn workspace_window_navigation_includes_stacked_and_floating_windows_and_stops_at_edges() {
         let (mut engine, backend) = fixture();
         let output = engine.monitors.focused_id().unwrap();
         let monitor = engine.monitors.get_mut(&output).unwrap();
@@ -583,7 +581,7 @@ mod tests {
         engine.register_float(floating, output, workspace, Rect::new(50, 50, 300, 200));
         engine.focus_action_window(WindowId::new(100), &backend);
 
-        for (next, order) in [(true, [101, 102, 103, 100]), (false, [103, 102, 101, 100])] {
+        for (next, order) in [(true, [101, 102, 103, 103]), (false, [102, 101, 100, 100])] {
             for expected in order {
                 engine.focus_workspace_window(next, None, &backend);
                 let monitor = engine.monitors.focused().unwrap();

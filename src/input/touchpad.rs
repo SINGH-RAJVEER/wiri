@@ -10,10 +10,11 @@ use windows::core::w;
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod swipe_override;
-use swipe_override::SwipeOverride;
+use swipe_override::{NativeSwipe, SwipeOverride};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Contact {
@@ -25,7 +26,18 @@ pub struct Contact {
 enum Swipe {
     Workspace(WorkspaceDirection),
     Window { next: bool },
-    Overview { open: bool },
+    Overview,
+    Search,
+}
+
+impl Swipe {
+    fn native(self) -> NativeSwipe {
+        match self {
+            Self::Workspace(_) | Self::Window { .. } => NativeSwipe::ThreeFingers,
+            Self::Overview => NativeSwipe::FourFingerUp,
+            Self::Search => NativeSwipe::FourFingerDown,
+        }
+    }
 }
 
 const SWIPE_DISTANCE: f64 = 45.0;
@@ -96,7 +108,11 @@ impl Recognizer {
             3 if dx.abs() >= SWIPE_DISTANCE && dx.abs() >= dy.abs() * AXIS_DOMINANCE => {
                 Some(Swipe::Window { next: dx > 0.0 })
             }
-            4 if vertical => Some(Swipe::Overview { open: dy < 0.0 }),
+            4 if vertical => Some(if dy < 0.0 {
+                Swipe::Overview
+            } else {
+                Swipe::Search
+            }),
             _ => None,
         }
     }
@@ -385,29 +401,51 @@ fn refresh_override() {
     }
     match SwipeOverride::claim() {
         Ok(Some(swipe_override)) => {
+            for swipe in NativeSwipe::ALL {
+                if swipe_override.claimed(swipe) {
+                    tracing::info!(?swipe, "Wiri touchpad swipe enabled");
+                }
+            }
             SERVICE.with(|slot| {
                 if let Some(s) = slot.borrow_mut().as_mut() {
                     s.swipe_override = Some(swipe_override);
                 }
             });
-            tracing::info!("Wiri three-finger swipe navigation enabled");
         }
         Ok(None) => {}
         Err(error) => {
-            tracing::warn!("Could not override Windows three-finger swipes: {error:#}");
+            tracing::warn!("Could not override Windows swipes: {error:#}");
         }
     }
 }
 
 fn restore_swipes() {
     if let Err(error) = swipe_override::recover() {
-        tracing::warn!("Could not restore Windows three-finger swipes: {error:#}");
+        tracing::warn!("Could not restore Windows swipes: {error:#}");
     }
 }
 
-fn navigate_swipe(engine: &Arc<RwLock<TilingEngine>>, backend: &BackendHandle, swipe: Swipe) {
+fn perform_swipe(
+    engine: &RwLock<TilingEngine>,
+    backend: &BackendHandle,
+    swipe: Swipe,
+    open_search: impl FnOnce(),
+) {
     let _state_changed = crate::ipc::StateChangeGuard;
     let mut engine = engine.write();
+    match swipe {
+        Swipe::Overview => {
+            engine.enter_overview(backend);
+            return;
+        }
+        Swipe::Search => {
+            engine.dismiss_overview(backend);
+            drop(engine);
+            open_search();
+            return;
+        }
+        _ => {}
+    }
     if engine.is_overview() || engine.is_resize_mode() {
         return;
     }
@@ -418,26 +456,23 @@ fn navigate_swipe(engine: &Arc<RwLock<TilingEngine>>, backend: &BackendHandle, s
         Swipe::Window { next } => {
             engine.focus_workspace_window(next, target.map(|target| target.window), backend);
         }
-        Swipe::Overview { .. } => unreachable!(),
+        Swipe::Overview | Swipe::Search => unreachable!(),
     }
 }
-/// A completed four-finger swipe on the input pump: up opens (or reverses a closing)
-/// overview, down closes it. Closing while it is not open does nothing at all.
-fn overview_swipe(engine: &Arc<RwLock<TilingEngine>>, backend: &BackendHandle, open: bool) {
-    let changed = {
-        let mut engine = engine.write();
-        if open {
-            engine.enter_overview(backend);
-            true
-        } else if engine.is_overview() {
-            engine.exit_overview(backend);
-            true
-        } else {
-            false
-        }
+
+fn open_windows_search() {
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-search:"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
     };
-    if changed {
-        crate::ipc::notify_state_changed();
+    if result.0 as isize <= 32 {
+        tracing::warn!(code = result.0 as isize, "Could not open Windows Search");
     }
 }
 pub fn shutdown() {
@@ -558,17 +593,12 @@ unsafe fn receive(raw: HRAWINPUT) {
                         let service = SERVICE.with(|slot| {
                             let slot = slot.borrow();
                             let s = slot.as_ref()?;
-                            let four = matches!(swipe, Swipe::Overview { .. });
-                            let enabled = (four || s.swipe_override.is_some())
-                                && swipe_override::swipes_off(four);
+                            let enabled = s.swipe_override.as_ref()?.allows(swipe.native());
                             enabled.then(|| (s.engine.clone(), s.backend.clone()))
                         });
                         if let Some((engine, backend)) = service {
                             tracing::debug!(?swipe, "Precision touchpad swipe recognized");
-                            match swipe {
-                                Swipe::Overview { open } => overview_swipe(&engine, &backend, open),
-                                _ => navigate_swipe(&engine, &backend, swipe),
-                            }
+                            perform_swipe(&engine, &backend, swipe, open_windows_search);
                         }
                     }));
                 }
@@ -627,10 +657,10 @@ mod tests {
     }
 
     #[test]
-    fn four_fingers_cancel_navigation_and_vertical_travel_controls_overview() {
+    fn four_fingers_cancel_navigation_and_vertical_travel_opens_overview_or_search() {
         for (x, y, expected) in [
-            (0.0, -60.0, Some(Swipe::Overview { open: true })),
-            (0.0, 60.0, Some(Swipe::Overview { open: false })),
+            (0.0, -60.0, Some(Swipe::Overview)),
+            (0.0, 60.0, Some(Swipe::Search)),
             (60.0, 0.0, None),
         ] {
             let mut r = Recognizer::default();
@@ -654,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_swipe_opens_closes_and_ignores_close_when_not_open() {
+    fn overview_swipe_opens_and_search_swipe_dismisses_overview_before_launching_search() {
         use crate::layout::Monitor;
         use crate::overlay::MockThumbnailOverview;
         use crate::utils::{OutputId, Rect};
@@ -672,23 +702,26 @@ mod tests {
         let sink = MockThumbnailOverview::new();
         e.install_thumbnail_overview(sink.clone());
         e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
-        let engine = Arc::new(RwLock::new(e));
+        let engine = RwLock::new(e);
         let backend = BackendHandle::default_for_test();
-        overview_swipe(&engine, &backend, false);
+        let mut searches = 0;
+        let mut open_search = || {
+            assert!(!engine.read().is_overview());
+            searches += 1;
+        };
+        perform_swipe(&engine, &backend, Swipe::Search, &mut open_search);
         assert_eq!((sink.enter_calls(), sink.exit_calls()), (0, 0));
-        overview_swipe(&engine, &backend, true);
-        overview_swipe(&engine, &backend, true);
+        perform_swipe(&engine, &backend, Swipe::Overview, || unreachable!());
+        perform_swipe(&engine, &backend, Swipe::Overview, || unreachable!());
         assert_eq!(sink.enter_calls(), 1);
         engine
             .write()
             .tick_animations_with_backend(60_000, &backend);
         assert!(engine.read().is_overview());
-        overview_swipe(&engine, &backend, false);
-        engine
-            .write()
-            .tick_animations_with_backend(60_000, &backend);
+        perform_swipe(&engine, &backend, Swipe::Search, &mut open_search);
         assert!(!engine.read().is_overview());
         assert_eq!(sink.exit_calls(), 1);
+        assert_eq!(searches, 2);
     }
     #[test]
     fn serial_reports_assemble_before_recognition_and_abandon_incomplete_frame() {
