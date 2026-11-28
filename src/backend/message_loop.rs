@@ -34,6 +34,7 @@ const MOD_ALT: u32 = 0x0001;
 const MOD_CTRL: u32 = 0x0002;
 const MOD_SHIFT: u32 = 0x0004;
 const MOD_WIN: u32 = 0x0008;
+const WINDOWS_SEARCH_CHORD: (u32, u32) = (MOD_WIN, 0x20);
 
 // TODO(audit): per-monitor mod-key only takes effect when used in
 // monitor-scoped IPC actions (e.g. focus-monitor-by-prefix). Global hotkeys
@@ -85,6 +86,12 @@ fn bind_to_hotkey(
 /// [`resolve_terminal_action`]) so callers pick up the user's preferred terminal
 /// instead of always launching the same one.
 fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32, u32, Action)> {
+    // Win+Space is fixed to Search, so keep Overview reachable when Mod is Win.
+    let overview_prefix = if prefix == MOD_WIN {
+        crate::input::DEFAULT_MOD_KEY
+    } else {
+        prefix
+    };
     vec![
         (prefix, 0x25, Action::FocusColumnLeft),  // Left
         (prefix, 0x27, Action::FocusColumnRight), // Right
@@ -92,14 +99,23 @@ fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32
         (prefix, 0x28, Action::FocusDown),        // Down
         (shift_prefix, 0x25, Action::MoveColumnLeft),
         (shift_prefix, 0x27, Action::MoveColumnRight),
-        (prefix, 0x51, Action::CloseWindow),        // Q
-        (prefix, 0x0D, terminal),                   // Enter
-        (prefix, 0x46, Action::ToggleFullscreen),   // F
-        (prefix, 0x54, Action::ToggleFloating),     // T
-        (prefix, 0x48, Action::ScrollLeft),         // H
-        (prefix, 0x4C, Action::ScrollRight),        // L
-        (shift_prefix, 0x51, Action::Quit),         // Shift+Q
-        (prefix, 0x20, Action::OverviewToggle),     // Space
+        (prefix, 0x51, Action::CloseWindow),      // Q
+        (prefix, 0x0D, terminal),                 // Enter
+        (prefix, 0x46, Action::ToggleFullscreen), // F
+        (prefix, 0x54, Action::ToggleFloating),   // T
+        (prefix, 0x48, Action::ScrollLeft),       // H
+        (prefix, 0x4C, Action::ScrollRight),      // L
+        (shift_prefix, 0x51, Action::Quit),       // Shift+Q
+        (overview_prefix, 0x20, Action::OverviewToggle),
+        (
+            WINDOWS_SEARCH_CHORD.0,
+            WINDOWS_SEARCH_CHORD.1,
+            Action::Spawn(vec![
+                "rundll32.exe".into(),
+                "url.dll,FileProtocolHandler".into(),
+                "ms-search://search?query=".into(),
+            ]),
+        ),
         (prefix, 0x4F, Action::OverviewSelect),     // O
         (prefix, 0xDC, Action::ColumnToggleTabbed), // \
         (prefix, 0xDD, Action::TabNext),            // ]
@@ -195,6 +211,20 @@ fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32
     ]
 }
 
+fn default_bind_options(chord: (u32, u32), prefix: u32) -> BindOptions {
+    if chord == WINDOWS_SEARCH_CHORD {
+        return BindOptions {
+            no_repeat: true,
+            title: Some(Some("Windows Search".into())),
+            ..Default::default()
+        };
+    }
+    BindOptions {
+        overlay_uses_compositor_mod: chord.0 == prefix || chord.0 == (prefix | MOD_SHIFT),
+        ..Default::default()
+    }
+}
+
 /// Pure helper: merge `parsed_config` with `defaults` according to
 /// `extend_defaults`.  Returns the final (mods, vk, Action) table plus the
 /// number of (default, config) collisions overridden by the config side.
@@ -285,26 +315,6 @@ fn build_hotkey_list(
     };
     let default_count = defaults.len();
 
-    if config_binds.is_empty() && extend_defaults {
-        info!(
-            "Hotkeys: {} from defaults, 0 from config (0 overridden)",
-            default_count
-        );
-        let options = defaults
-            .iter()
-            .map(|(mods, vk, _)| {
-                (
-                    (*mods, *vk),
-                    BindOptions {
-                        overlay_uses_compositor_mod: true,
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        return (defaults, options);
-    }
-
     // Parse every config bind once.
     let mut parsed_config: Vec<(u32, u32, Action)> = Vec::with_capacity(config_binds.len());
     let mut options: HashMap<(u32, u32), BindOptions> = HashMap::new();
@@ -340,13 +350,12 @@ fn build_hotkey_list(
 
     let config_count = parsed_config.len();
     let (merged, overridden) = merge_hotkeys(defaults, parsed_config, extend_defaults);
-    // Remaining rows originate in the opt-in default keymap's Mod chords.
+    // Remaining rows originate in the opt-in default keymap.
     // Config rows, including explicit non-Mod replacements, already have entries.
     for (mods, vk, _) in &merged {
-        options.entry((*mods, *vk)).or_insert_with(|| BindOptions {
-            overlay_uses_compositor_mod: true,
-            ..Default::default()
-        });
+        options
+            .entry((*mods, *vk))
+            .or_insert_with(|| default_bind_options((*mods, *vk), prefix));
     }
     if extend_defaults {
         info!(
@@ -418,6 +427,7 @@ fn is_overview_escape_binding(mods: u32, vk: u32, action: &Action) -> bool {
 fn register_hotkeys(
     hwnd: HWND,
     hotkeys: &[(u32, u32, Action)],
+    hook_active: bool,
 ) -> (Vec<i32>, HashMap<i32, Action>) {
     let base_id = 32768i32;
     let mut registered_ids: Vec<i32> = Vec::new();
@@ -441,6 +451,11 @@ fn register_hotkeys(
                  Escape would be swallowed in every application)",
                 id, action,
             );
+            continue;
+        }
+        // Windows reserves Win+Space for input switching. The hook can consume it
+        // before the shell, even when an ordinary hotkey registration would fail.
+        if hook_active && (*mods, *vk) == WINDOWS_SEARCH_CHORD {
             continue;
         }
         if !keyboard::ENGINE.lock().fallback_allowed((*mods, *vk)) {
@@ -744,7 +759,7 @@ impl MessageLoop {
             keys.set_unified_grid_chord_ms(chord_ms);
         }
         keyboard::configure_latin_fallback();
-        let (mut registered_ids, _) = register_hotkeys(hwnd, &current_hotkeys);
+        let (mut registered_ids, _) = register_hotkeys(hwnd, &current_hotkeys, hook_active);
         // Snapshot mirror for `current_bindings()` queries from IPC.
         update_current_bindings_snapshot(
             &current_hotkeys,
@@ -815,7 +830,7 @@ impl MessageLoop {
                         .lock()
                         .set_unified_grid_chord_ms(engine.read().unified_grid_chord_ms());
                     keyboard::configure_latin_fallback();
-                    let (new_ids, _) = register_hotkeys(hwnd, &new_hotkeys);
+                    let (new_ids, _) = register_hotkeys(hwnd, &new_hotkeys, hook_active);
                     registered_ids = new_ids;
                     update_current_bindings_snapshot(
                         &new_hotkeys,
@@ -2219,6 +2234,45 @@ mod tests {
             let (hotkeys, options) = build_hotkey_list(&Arc::new(parking_lot::RwLock::new(engine)));
             assert!(hotkeys.is_empty(), "{source}");
             assert!(options.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn default_win_space_opens_search_without_taking_away_overview() {
+        for source in [
+            "binds { extend-defaults; }",
+            include_str!("../../resources/default_config.kdl"),
+        ] {
+            for mod_key in ["ctrl-alt", "super"] {
+                let mut config = crate::config::parse_kdl_config(source).unwrap();
+                config.input.mod_key = mod_key.into();
+                let mut engine =
+                    TilingEngine::new(crate::layout::LayoutConfig::from_config(&config));
+                engine.set_full_config(config);
+                let (hotkeys, options) =
+                    build_hotkey_list(&Arc::new(parking_lot::RwLock::new(engine)));
+                let (mods, vk) = WINDOWS_SEARCH_CHORD;
+                let search: Vec<_> = hotkeys
+                    .iter()
+                    .filter(|(m, v, _)| (*m, *v) == WINDOWS_SEARCH_CHORD)
+                    .collect();
+                assert_eq!(
+                    search,
+                    vec![&(
+                        mods,
+                        vk,
+                        Action::Spawn(vec![
+                            "rundll32.exe".into(),
+                            "url.dll,FileProtocolHandler".into(),
+                            "ms-search://search?query=".into(),
+                        ])
+                    )]
+                );
+                assert!(hotkeys.contains(&(MOD_CTRL | MOD_ALT, vk, Action::OverviewToggle)));
+                let search_options = &options[&WINDOWS_SEARCH_CHORD];
+                assert!(search_options.no_repeat);
+                assert!(!search_options.overlay_uses_compositor_mod);
+            }
         }
     }
 

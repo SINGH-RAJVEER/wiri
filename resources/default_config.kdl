@@ -264,12 +264,12 @@ binds {
     // NOTE: Ctrl+Alt+Tab is reserved by Windows for the system task switcher
     // (the accessibility cousin of Alt+Tab) — RegisterHotKey usually succeeds
     // but the OS still intercepts the chord, so the binding silently never
-    // fires.  The default below uses Mod+Space and Escape instead.
+    // fires. The built-in keymap uses Mod+Space for overview and Win+Space
+    // for Windows Search. When Mod is Win, Ctrl+Alt+Space opens overview.
     //
     // The bare Escape binding is state-gated: it only triggers an overview
     // toggle WHEN overview is active.  Outside overview, Escape stays
     // available for other applications.
-    Mod+Space  { toggle-overview; }
     Escape     { toggle-overview; }
     Mod+O      { overview-select; }
 

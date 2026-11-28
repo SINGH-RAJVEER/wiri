@@ -59,6 +59,7 @@ All bindings can be remapped in `config.kdl`.  The default modifier is
 | `Ctrl+Alt+H/L`       | Scroll the view left / right (vim-keys) |
 | `Ctrl+Alt+1..9`      | Switch to workspace N                   |
 | `Ctrl+Alt+Space`     | Toggle overview (zoom out)              |
+| `Win+Space`          | Open Windows Search                     |
 | ``Ctrl+Alt+` ``      | Focus the previous window               |
 | `Ctrl+Alt+F`         | Toggle fullscreen                       |
 | `Ctrl+Alt+T`         | Toggle floating                         |
@@ -67,6 +68,8 @@ All bindings can be remapped in `config.kdl`.  The default modifier is
 | `Ctrl+Alt+Shift+Q`   | Quit wiri                               |
 | `Alt + Left-drag`    | Interactive move                        |
 | `Alt + Right-drag`   | Interactive resize at the window edge   |
+
+When Mod is set to Win, `Ctrl+Alt+Space` still toggles overview.
 
 ## 5. Edit the config
 

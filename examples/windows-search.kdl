@@ -1,6 +1,0 @@
-// Copy this file next to config.kdl and add include "windows-search.kdl"
-// after the existing binds. Or copy the binding into your binds block.
-// The ms-search protocol opens the taskbar Search panel.
-binds {
-    Super+Space repeat=false hotkey-overlay-title="Windows Search" { spawn "rundll32.exe" "url.dll,FileProtocolHandler" "ms-search://search?query="; }
-}

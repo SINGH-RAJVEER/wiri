@@ -69,7 +69,7 @@ wiri reads its config from `%APPDATA%\wiri\config.kdl`. Edit the file and save, 
 
 ## Default key bindings
 
-All defaults use **Ctrl+Alt** as the modifier, and you can remap any of them in your config.
+The default Mod key is **Ctrl+Alt**, and you can remap any shortcut in your config.
 
 | Key combo | Action |
 | --- | --- |
@@ -79,6 +79,7 @@ All defaults use **Ctrl+Alt** as the modifier, and you can remap any of them in 
 | `Ctrl+Alt+H/L` | Scroll the view left / right (vim-keys) |
 | `Ctrl+Alt+1..9` | Switch to workspace N |
 | `Ctrl+Alt+Space` | Toggle overview (zoom out) |
+| `Win+Space` | Open Windows Search |
 | ``Ctrl+Alt+` `` | Focus the previous window |
 | `Ctrl+Alt+F` | Toggle fullscreen |
 | `Ctrl+Alt+T` | Toggle floating |
