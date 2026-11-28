@@ -9512,18 +9512,24 @@ mod tests {
 
         let oid = engine.focused_output().unwrap();
         // Ten fixed 500 px columns exceed the monitor width even at half zoom.
-        // The strip fits all of them and keeps their original order.
+        // The strip keeps the configured zoom and extends outside the monitor.
         let (positions, clips) = engine.workspace_overview_scene(oid);
         assert_eq!(positions.len(), 10);
         assert_eq!(clips.len(), 10);
         let clip = clips[0].1;
         let mut positions = positions;
         positions.sort_by_key(|(id, _)| id.as_isize());
+        let expected_width = (500.0 * engine.overview_zoom()).round() as u32;
         for (_, rect) in &positions {
-            assert_eq!(overview_geometry::visible_tile(*rect, clip), Some(*rect));
-            assert!(rect.size.w < 250);
+            assert!(rect.size.w.abs_diff(expected_width) <= 1);
             assert_eq!(rect.loc.y, positions[0].1.loc.y);
         }
+        assert!(positions
+            .iter()
+            .any(|(_, rect)| overview_geometry::visible_tile(*rect, clip).is_none()));
+        assert!(positions
+            .iter()
+            .any(|(_, rect)| overview_geometry::visible_tile(*rect, clip) == Some(*rect)));
         assert!(positions
             .windows(2)
             .all(|pair| pair[0].1.right() < pair[1].1.loc.x));

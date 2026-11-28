@@ -400,8 +400,9 @@ overview {
 }
 ```
 
-The overview draws live DWM previews in a horizontal strip for each workspace. Each strip
-fits the monitor width, scaling down when needed to show the full width of every preview.
+The overview draws live DWM previews in a horizontal strip for each workspace at the
+configured zoom. Short strips shift fully into view. Longer strips extend off screen
+and can be panned horizontally.
 Applications keep their native size. The opening and closing spring is `animations {
 overview-open-close { ... } }` (it follows `off` and `slowdown`). The host is opaque (previews of
 other applications need that), so an alpha in `backdrop-color` or the shadow colour blends with

@@ -362,7 +362,7 @@ impl TilingEngine {
     /// `(window, full screen rect)` plus the visible row bounds for each tile.
     ///
     /// Each workspace starts with a scaled view of its normal horizontal camera.
-    /// As the overview opens, the strip shifts or scales to fit the monitor width.
+    /// As the overview opens, the strip can shift to bring more tiles into view.
     ///
     /// With the opt-in `layout { unified-grid }` on for this monitor every row is
     /// drawn through the monitor's *one* shared camera instead
@@ -394,7 +394,7 @@ impl TilingEngine {
         let zoom = self.overview_zoom();
         let appearance = self.overview_options();
         let target_zoom = overview_geometry::configured_zoom(appearance.zoom);
-        let fit_progress = ((1.0 - zoom) / (1.0 - target_zoom)).clamp(0.0, 1.0);
+        let shift_progress = ((1.0 - zoom) / (1.0 - target_zoom)).clamp(0.0, 1.0);
         // wiri `unified-grid`: one camera for every row of a unified monitor, so the
         // rows line up in x. `None` (mode off, the default) keeps niri's per-row camera.
         let monitor_camera = self
@@ -440,50 +440,44 @@ impl TilingEngine {
                     (wid, project(rect))
                 })
                 .collect();
-            strips.push((workspace_rect, clip, strip));
+            strips.push((clip, strip));
 
             // Floating windows are not part of the grid (`docs/design/unified-grid.md`):
             // their rects are already screen positions in their own workspace, so the
-            // fit of an off-screen float only depends on its own bounds.
+            // shift of an off-screen float only depends on its own bounds.
             for (wid, rect) in self.float_homes.iter().filter_map(|(wid, home)| {
                 (home.output == output && home.workspace == id && can_preview(*wid))
                     .then(|| self.float_rect_of(*wid))
                     .flatten()
                     .map(|rect| (*wid, rect))
             }) {
-                let screen = project(rect);
-                let fit = overview_geometry::StripFit::new(
-                    (screen.loc.x, screen.right()),
+                let mut rect = project(rect);
+                rect.loc.x += overview_geometry::strip_shift(
+                    (rect.loc.x, rect.right()),
                     view,
-                    fit_progress,
+                    shift_progress,
                 );
-                let rect = fit.place(screen, workspace_rect);
                 tiles.insert(wid, OverviewTile { rect, clip });
             }
         }
-        // Use a single horizontal transform in unified-grid mode to keep columns aligned.
+        // Use a single horizontal shift in unified-grid mode to keep columns aligned.
         let shared_span = monitor_camera.and_then(|_| {
             overview_geometry::strip_span(
                 strips
                     .iter()
-                    .flat_map(|(_, _, strip)| strip.iter().map(|(_, rect)| *rect)),
+                    .flat_map(|(_, strip)| strip.iter().map(|(_, rect)| *rect)),
             )
         });
-        for (workspace, clip, strip) in strips {
+        for (clip, strip) in strips {
             let Some(span) = shared_span
                 .or_else(|| overview_geometry::strip_span(strip.iter().map(|(_, rect)| *rect)))
             else {
                 continue;
             };
-            let fit = overview_geometry::StripFit::new(span, view, fit_progress);
-            tiles.extend(strip.into_iter().map(|(wid, rect)| {
-                (
-                    wid,
-                    OverviewTile {
-                        rect: fit.place(rect, workspace),
-                        clip,
-                    },
-                )
+            let shift = overview_geometry::strip_shift(span, view, shift_progress);
+            tiles.extend(strip.into_iter().map(|(wid, mut rect)| {
+                rect.loc.x += shift;
+                (wid, OverviewTile { rect, clip })
             }));
         }
         Some(OverviewFrame {

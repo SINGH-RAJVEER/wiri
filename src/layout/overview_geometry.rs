@@ -1,4 +1,4 @@
-//! Overview camera geometry, including Wiri's fit for wide window strips.
+//! Overview camera geometry, including Wiri's horizontal strip placement.
 //!
 //! niri's overview is not a "fit everything on one screen" zoom: the desktop is an
 //! infinite grid (x: each workspace's endless strip of columns, y: the workspaces
@@ -27,8 +27,8 @@
 //!   and the monitor clips the strip horizontally.
 //!
 //! Windows cannot rescale a live HWND, so wiri draws the same rectangles out of
-//! DWM thumbnails. The settled overview fits each strip horizontally so its
-//! previews show the full width of each window.
+//! DWM thumbnails. Short strips can slide fully into view. Longer strips
+//! keep the configured zoom and can extend past the edges of the monitor.
 
 use crate::utils::{Point, Rect, Size};
 
@@ -209,45 +209,13 @@ pub(super) fn strip_span(rects: impl IntoIterator<Item = Rect>) -> Option<(i32, 
     )
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct StripFit {
-    left: f64,
-    destination_left: f64,
-    scale: f64,
-}
-
-impl StripFit {
-    pub(super) fn new((left, right): (i32, i32), view: Rect, progress: f64) -> Self {
-        let left = f64::from(left);
-        let width = (f64::from(right) - left).max(1.0);
-        let fitted_width = width.min(f64::from(view.size.w).max(1.0));
-        let view_left = f64::from(view.loc.x);
-        let fitted_left = left.clamp(
-            view_left,
-            view_left + f64::from(view.size.w).max(1.0) - fitted_width,
-        );
-        Self {
-            left,
-            destination_left: left + (fitted_left - left) * progress,
-            scale: 1.0 + (fitted_width / width - 1.0) * progress,
-        }
-    }
-
-    pub(super) fn place(self, tile: Rect, row: Rect) -> Rect {
-        let x = |edge: i32| self.destination_left + (f64::from(edge) - self.left) * self.scale;
-        let center_y = f64::from(row.loc.y) + f64::from(row.size.h) / 2.0;
-        let y = |edge: i32| center_y + (f64::from(edge) - center_y) * self.scale;
-        let left = x(tile.loc.x).round() as i32;
-        let top = y(tile.loc.y).round() as i32;
-        let right = x(tile.right()).round() as i32;
-        let bottom = y(tile.bottom()).round() as i32;
-        Rect::new(
-            left,
-            top,
-            (right - left).max(1) as u32,
-            (bottom - top).max(1) as u32,
-        )
-    }
+/// Keep as much of the strip in view as its fixed scale permits. A short strip
+/// can move within the view. A long strip can scroll so either end is visible.
+pub(super) fn strip_shift((left, right): (i32, i32), view: Rect, progress: f64) -> i32 {
+    let align_left = f64::from(view.loc.x) - f64::from(left);
+    let align_right = f64::from(view.right()) - f64::from(right);
+    let shift = 0.0_f64.clamp(align_left.min(align_right), align_left.max(align_right));
+    (shift * progress).round() as i32
 }
 
 /// The visible part of a thumbnail inside its published clip.
@@ -258,6 +226,16 @@ pub fn visible_tile(tile: Rect, clip: Rect) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_strips_shift_into_view_and_long_strips_can_pan() {
+        let view = Rect::new(-1000, 0, 1000, 760);
+        assert_eq!(strip_shift((-1100, -500), view, 1.0), 100);
+        assert_eq!(strip_shift((-1100, -500), view, 0.5), 50);
+        assert_eq!(strip_shift((-1100, 100), view, 1.0), 0);
+        assert_eq!(strip_shift((-850, 350), view, 1.0), -150);
+        assert_eq!(strip_shift((-1500, -300), view, 1.0), 300);
+    }
 
     #[test]
     fn adjacent_tiles_share_pixel_edges_at_fractional_zoom() {
