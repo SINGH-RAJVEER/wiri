@@ -369,6 +369,8 @@ pub enum BackendEvent {
         hwnd: isize,
         rect: Rect,
     },
+    /// A Wiri-issued resize needs a follow-up once the asynchronous placement settles.
+    WindowPlacementPending,
     WindowShown {
         hwnd: isize,
     },
@@ -622,6 +624,12 @@ pub enum RenderResult {
     Skipped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowPlacement {
+    visible: Rect,
+    frame: Rect,
+}
+
 #[derive(Debug)]
 pub struct Backend {
     windows: Arc<RwLock<HashMap<isize, WindowInfo>>>,
@@ -636,6 +644,7 @@ pub struct Backend {
     /// Tracks HWNDs whose position we just set ourselves so that the
     /// EVENT_OBJECT_LOCATIONCHANGE hook can skip the self-triggered event.
     self_applied: Arc<RwLock<HashMap<isize, std::time::Instant>>>,
+    placements: Arc<RwLock<HashMap<isize, WindowPlacement>>>,
 }
 
 impl Backend {
@@ -651,6 +660,7 @@ impl Backend {
             winevent_hook: None,
             cbt_hook: None,
             self_applied: Arc::new(RwLock::new(HashMap::new())),
+            placements: Arc::new(RwLock::new(HashMap::new())),
         };
 
         // Enumerate existing monitors
@@ -759,6 +769,7 @@ impl Backend {
             monitors: self.monitors.clone(),
             running: self.running.clone(),
             self_applied: self.self_applied.clone(),
+            placements: self.placements.clone(),
         }
     }
 
@@ -790,6 +801,7 @@ pub struct BackendHandle {
     /// Self-applied position tracker: hwnd → time of last wiri-issued SetWindowPos.
     /// Shared with the WinEvent hook thread to suppress spurious LOCATIONCHANGE events.
     self_applied: Arc<RwLock<HashMap<isize, std::time::Instant>>>,
+    placements: Arc<RwLock<HashMap<isize, WindowPlacement>>>,
 }
 
 impl BackendHandle {
@@ -807,6 +819,7 @@ impl BackendHandle {
             monitors: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(parking_lot::Mutex::new(false)),
             self_applied: Arc::new(RwLock::new(HashMap::new())),
+            placements: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -886,8 +899,53 @@ impl BackendHandle {
         // window edges land at `rect`, not the frame edges (which include the
         // ~11 px shadow on Windows 10/11).  Without this, configured inner
         // gaps between tiles get eaten by overlapping shadows.
-        let rect = expand_for_shadow_margin(hwnd_win, rect);
-        self.place_window_frame(hwnd, rect, flags)
+        let frame = expand_for_shadow_margin(hwnd_win, rect);
+        self.place_window_frame(hwnd, frame, flags)?;
+        let previous = self.placements.write().insert(
+            hwnd,
+            WindowPlacement {
+                visible: rect,
+                frame,
+            },
+        );
+        if previous.map(|p| p.frame.size) != Some(frame.size) {
+            self.send_event(BackendEvent::WindowPlacementPending);
+        }
+        Ok(())
+    }
+
+    /// Refresh compensation after an async placement. A correction is warranted
+    /// only when the app accepted the exact native frame Wiri submitted.
+    pub(crate) fn placement_needs_frame_correction(&self, hwnd: isize, target: Rect) -> bool {
+        if self.is_self_applied_recent(hwnd) {
+            return false;
+        }
+        self.refresh_placement_frame(hwnd, target, || {
+            fresh_window_frame(HWND(hwnd as *mut std::ffi::c_void))
+        })
+    }
+
+    fn refresh_placement_frame(
+        &self,
+        hwnd: isize,
+        target: Rect,
+        measure: impl FnOnce() -> Option<(Rect, [i32; 4])>,
+    ) -> bool {
+        let Some(placement) = self.placements.read().get(&hwnd).copied() else {
+            return false;
+        };
+        if placement.visible != target {
+            return false;
+        }
+        let Some((frame, margins)) = measure() else {
+            return false;
+        };
+        let placements = self.placements.read();
+        if placements.get(&hwnd) != Some(&placement) || frame != placement.frame {
+            return false;
+        }
+        SHADOW_MARGINS.lock().insert(hwnd, margins);
+        apply_shadow_margins(target, margins) != frame
     }
 
     /// Put the window's frame exactly on `rect`: no shadow-margin compensation.  For a
@@ -900,7 +958,9 @@ impl BackendHandle {
         rect: Rect,
         flags: SET_WINDOW_POS_FLAGS,
     ) -> Result<()> {
-        self.place_window_frame(hwnd, rect, flags)
+        self.place_window_frame(hwnd, rect, flags)?;
+        self.placements.write().remove(&hwnd);
+        Ok(())
     }
 
     /// `SetWindowPos` for the frame rectangle `rect`, with the fallbacks for stubborn windows.
@@ -1101,6 +1161,7 @@ impl BackendHandle {
 
     pub fn remove_window(&self, hwnd: isize) {
         self.windows.write().remove(&hwnd);
+        self.placements.write().remove(&hwnd);
         SHADOW_MARGINS.lock().remove(&hwnd);
     }
 
@@ -1732,6 +1793,10 @@ mod tests {
             shadow_margins_from(&rect(19, 26, 553, 413), &rect(0, 0, 0, 0)),
             None
         );
+        assert_eq!(
+            shadow_margins_from(&rect(0, 0, 23, 23), &rect(0, 0, 0, 0)),
+            None
+        );
         // Visible rect far outside the frame (mid-move disagreement).
         assert_eq!(
             shadow_margins_from(&rect(100, 100, 700, 500), &rect(10, 10, 600, 400)),
@@ -1749,6 +1814,63 @@ mod tests {
         let frame = rect(100, 100, 700, 500);
         let visible = rect(99, 100, 700, 500);
         assert_eq!(shadow_margins_from(&frame, &visible), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn settled_frame_refresh_retries_the_same_visible_target_with_corrected_margins() {
+        let backend = BackendHandle::default_for_test();
+        let hwnd = 0x5EED_0003;
+        let target = Rect::new(0, 0, 2560, 1600);
+        let stale = WindowPlacement {
+            visible: target,
+            frame: target,
+        };
+        backend.placements.write().insert(hwnd, stale);
+        assert!(!backend.refresh_placement_frame(hwnd, target, || None));
+
+        let margins = [7, 0, 7, 7];
+        assert!(backend.refresh_placement_frame(hwnd, target, || Some((stale.frame, margins))));
+        let frame = expand_for_shadow_margin(HWND(hwnd as *mut std::ffi::c_void), target);
+        assert_eq!(frame, Rect::new(-7, 0, 2574, 1607));
+
+        backend.placements.write().insert(
+            hwnd,
+            WindowPlacement {
+                visible: target,
+                frame,
+            },
+        );
+        assert!(!backend.refresh_placement_frame(hwnd, target, || Some((frame, margins))));
+        backend.remove_window(hwnd);
+    }
+
+    #[test]
+    fn settled_frame_refresh_leaves_app_selected_and_superseded_placements_alone() {
+        let backend = BackendHandle::default_for_test();
+        let hwnd = 0x5EED_0004;
+        let target = Rect::new(-1280, 0, 1280, 760);
+        backend.placements.write().insert(
+            hwnd,
+            WindowPlacement {
+                visible: target,
+                frame: target,
+            },
+        );
+        let margins = [7, 0, 7, 7];
+        let app_frame = Rect::new(-1280, 0, 1200, 700);
+        assert!(!backend.refresh_placement_frame(hwnd, target, || Some((app_frame, margins))));
+        assert!(!backend.refresh_placement_frame(hwnd, target, || {
+            backend.placements.write().insert(
+                hwnd,
+                WindowPlacement {
+                    visible: app_frame,
+                    frame: app_frame,
+                },
+            );
+            Some((target, margins))
+        }));
+        assert!(!SHADOW_MARGINS.lock().contains_key(&hwnd));
+        backend.remove_window(hwnd);
     }
 
     #[test]
@@ -2221,10 +2343,8 @@ fn expand_for_shadow_margin(hwnd: HWND, rect: Rect) -> Rect {
 
 /// The invisible border of `hwnd` as `[left, top, right, bottom]`: cached, or measured now.
 ///
-/// The invisible border of a window does not change while it is managed, but
-/// measuring it needs `GetWindowRect` and DWM's frame bounds to agree - and
-/// right after a (now asynchronous) move they briefly do not.  Measure once,
-/// while the window is at rest, and reuse the answer.
+/// Reuse the last measurement for placement and refresh it once asynchronous
+/// changes to the window or its frame settle.
 fn measured_shadow_margins(hwnd: HWND) -> Option<[i32; 4]> {
     let key = hwnd.0 as isize;
     if let Some(margins) = SHADOW_MARGINS.lock().get(&key).copied() {
@@ -2238,28 +2358,35 @@ fn measured_shadow_margins(hwnd: HWND) -> Option<[i32; 4]> {
 
 /// Read both native rectangles without consulting or publishing placement cache.
 fn fresh_shadow_margins(hwnd: HWND) -> Option<[i32; 4]> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    fresh_window_frame(hwnd).map(|(_, margins)| margins)
+}
 
+fn fresh_window_frame(hwnd: HWND) -> Option<(Rect, [i32; 4])> {
     let mut frame = RECT::default();
     let mut visible = RECT::default();
+    let mut after = RECT::default();
     unsafe {
-        if GetWindowRect(hwnd, &mut frame).is_err() {
-            return None;
-        }
-        let hr = DwmGetWindowAttribute(
+        GetWindowRect(hwnd, &mut frame).ok()?;
+        DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
             &mut visible as *mut _ as *mut _,
             std::mem::size_of::<RECT>() as u32,
-        );
-        if hr.is_err() {
-            return None;
-        }
+        )
+        .ok()?;
+        GetWindowRect(hwnd, &mut after).ok()?;
     }
-
-    shadow_margins_from(&frame, &visible)
+    if frame != after || frame.right <= frame.left || frame.bottom <= frame.top {
+        return None;
+    }
+    let margins = shadow_margins_from(&frame, &visible)?;
+    let frame = Rect::new(
+        frame.left,
+        frame.top,
+        (frame.right - frame.left) as u32,
+        (frame.bottom - frame.top) as u32,
+    );
+    Some((frame, margins))
 }
 
 /// How long to wait for a window to answer `WM_GETMINMAXINFO` (a window that has just been
@@ -2398,6 +2525,9 @@ fn shadow_margins_from(
     frame: &windows::Win32::Foundation::RECT,
     visible: &windows::Win32::Foundation::RECT,
 ) -> Option<[i32; 4]> {
+    if visible.right <= visible.left || visible.bottom <= visible.top {
+        return None;
+    }
     let raw = [
         visible.left - frame.left,
         visible.top - frame.top,

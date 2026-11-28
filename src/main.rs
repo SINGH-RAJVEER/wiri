@@ -634,8 +634,8 @@ async fn run() -> Result<()> {
     // deadline below.
     //
     // The same task runs the reconcile pass, which catches windows that missed CREATE/SHOW
-    // events (common with launchers) and reasserts workspace visibility if the shell
-    // re-shows a hidden inactive-workspace HWND behind wiri's back.  It used to run every
+    // events, re-hides inactive windows the shell showed, and checks frame margins after
+    // a resize. It used to run every
     // 750 ms forever; now window events arm it and it rests when several passes in a row
     // found nothing (see `wiri::backend::reconcile`), so a settled desktop has no timer.
     let handle_evt = handle.clone();
@@ -1503,6 +1503,7 @@ fn handle_backend_event(
         BackendEvent::WindowMoved { .. }
         | BackendEvent::ZOrderChanged
         | BackendEvent::WindowResized { .. }
+        | BackendEvent::WindowPlacementPending
         | BackendEvent::WindowMoveResizeStart { .. }
         | BackendEvent::CbtCreateWindow { .. }
         | BackendEvent::CbtDestroyWindow { .. }
@@ -1512,6 +1513,7 @@ fn handle_backend_event(
         _ => Some(wiri::ipc::StateChangeGuard),
     };
     match event {
+        BackendEvent::WindowPlacementPending => {}
         BackendEvent::SwitchEvent(edge) => {
             // Switch binds deliberately bypass keyboard inhibition/lock filtering.
             let command = engine
@@ -1857,10 +1859,10 @@ fn reconcile_visible_windows(
 
     refresh_native_bounds_batch(handle, engine);
     if !added_any {
-        // Re-hide any inactive-workspace windows that Windows re-shown outside
-        // wiri's model. try_write keeps this maintenance loop from blocking IPC
-        // or hotkey handlers.
+        // Recheck frame margins and re-hide inactive windows the shell showed.
+        // try_write keeps maintenance from blocking IPC or hotkey handlers.
         if let Some(mut eng) = engine.try_write() {
+            eng.reconcile_tiled_window_frames(handle);
             eng.apply_all(handle);
         }
     }

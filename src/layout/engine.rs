@@ -7405,6 +7405,27 @@ impl TilingEngine {
         !self.applied_state.is_empty()
     }
 
+    /// Retry settled tiled placements whose visible bounds used old or missing
+    /// invisible frame margins.
+    pub fn reconcile_tiled_window_frames(&mut self, backend: &BackendHandle) {
+        if self.is_overview() || self.transitions.preparing {
+            return;
+        }
+        for (&id, applied) in &mut self.applied_state {
+            if applied.visible
+                && applied.rect.size.w > 0
+                && applied.rect.size.h > 0
+                && !self.floating_windows.contains(&id)
+                && !self.minimized.contains_key(&id)
+                && !self.native_moves.contains_key(&id)
+                && !self.animating_rects.contains_key(&id)
+                && backend.placement_needs_frame_correction(id.as_isize(), applied.rect)
+            {
+                applied.rect = Rect::default();
+            }
+        }
+    }
+
     /// Re-apply layout to all monitors. Also syncs the urgent-window set from
     /// the WinEvent-driven registry in `backend::hooks` so window rules with
     /// `is-urgent` matchers see the freshest state on every pass.

@@ -2,7 +2,8 @@
 //!
 //! The pass (`reconcile_visible_windows` in `main.rs`) catches windows that never produced a
 //! usable CREATE/SHOW event (common with launchers, and a UWP window that is uncloaked
-//! without a SHOW) and re-hides an inactive-workspace window the shell showed again.  It used
+//! without a SHOW), re-hides inactive-workspace windows the shell showed again, and verifies
+//! frame compensation after asynchronous placement. It used
 //! to run on a fixed 750 ms interval for the whole life of the process: an `EnumWindows` over
 //! every top-level window, a window-info read for each visible one and an `apply_all`, 1.3
 //! times a second on an idle desktop.
@@ -11,8 +12,8 @@
 //! window events instead: an event schedules a pass one interval later, each pass that finds
 //! nothing to admit schedules the next one until [`QUIET_PASSES_TO_REST`] of them in a row
 //! did, and then the schedule rests with no deadline at all.  A window that needs a pass
-//! produces events (the shell raises SHOW/NAMECHANGE/FOREGROUND for it), and a late
-//! uncloak/title is covered by the follow-up passes of the preceding events.
+//! produces events (the shell raises SHOW/NAMECHANGE/FOREGROUND for it, and Wiri reports
+//! its own resizes). Follow-up passes cover late changes.
 
 use std::time::{Duration, Instant};
 
@@ -62,7 +63,7 @@ impl ReconcileSchedule {
     }
 }
 
-/// Whether `event` can mean that a window needs admitting or re-hiding, and so arms the
+/// Whether `event` can require admission, visibility repair or frame correction, and so arms the
 /// schedule.  The high-rate and purely informational events do not: a window that moves
 /// while it is dragged or animated, a z-order change, a title change that is not also a
 /// SHOW (NAMECHANGE sends both), urgency and the CBT notices.
@@ -75,6 +76,7 @@ pub fn event_arms_reconcile(event: &BackendEvent) -> bool {
             | BackendEvent::WindowHidden { .. }
             | BackendEvent::WindowMinimized { .. }
             | BackendEvent::WindowRestored { .. }
+            | BackendEvent::WindowPlacementPending
             | BackendEvent::ForegroundChanged { .. }
             | BackendEvent::MonitorConnected { .. }
             | BackendEvent::MonitorDisconnected { .. }
@@ -185,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn only_window_lifecycle_events_arm_the_schedule() {
+    fn window_lifecycle_and_wiri_placement_events_arm_the_schedule() {
         let rect = Rect::new(0, 0, 10, 10);
         let stamp = ForegroundStamp {
             uptime_ms: 1,
@@ -198,6 +200,7 @@ mod tests {
             BackendEvent::WindowHidden { hwnd: 1 },
             BackendEvent::WindowMinimized { hwnd: 1 },
             BackendEvent::WindowRestored { hwnd: 1 },
+            BackendEvent::WindowPlacementPending,
             BackendEvent::ForegroundChanged { hwnd: 1, stamp },
             BackendEvent::MonitorConnected { id: 1 },
             BackendEvent::MonitorDisconnected { id: 1 },
