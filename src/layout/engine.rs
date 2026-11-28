@@ -3773,6 +3773,11 @@ impl TilingEngine {
             return None;
         }
         let (output_id, workspace_id, column_idx) = self.locate_window(window_id)?;
+        if self.overview_camera.output == Some(output_id) {
+            // The desktop keeps its native foreground while the overview pans.
+            // Record the foreground above without moving the camera's selection.
+            return Some((column_idx, workspace_id));
+        }
         // A tiled window that the OS reports as the foreground one is the tiling layer.
         self.focus_layer = Some(FocusLayer::Tiling);
 

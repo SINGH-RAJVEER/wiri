@@ -345,49 +345,46 @@ impl TilingEngine {
         step: FocusStep,
         backend: &BackendHandle,
     ) -> Option<WindowId> {
+        use FocusStep::*;
         let output = self.monitors.focused_id()?;
-        let floating = self
-            .os_foreground
-            .filter(|w| self.floating_windows.contains(w))
-            .filter(|w| {
-                self.float_location(*w).map(|(o, ws)| (o, Some(ws)))
-                    == self
-                        .monitors
-                        .get(&output)
-                        .map(|m| (output, Some(m.active_workspace)))
-            });
-        let target = if let Some(current) = floating {
-            self.float_focus_target(current, step)
+        let workspace_direction = match step {
+            DownOrWorkspace => Some(WorkspaceDirection::Next),
+            UpOrWorkspace => Some(WorkspaceDirection::Previous),
+            _ => None,
+        };
+        let target = if workspace_direction.is_some() && self.overview_camera.output == Some(output)
+        {
+            None
         } else {
-            tile_target(self.monitors.get(&output)?, step)
+            let monitor = self.monitors.get(&output)?;
+            let floating = self
+                .os_foreground
+                .filter(|w| self.float_location(*w) == Some((output, monitor.active_workspace)));
+            if let Some(current) = floating {
+                self.float_focus_target(current, step)
+            } else {
+                tile_target(monitor, step)
+            }
         };
         if let Some(target) = target {
             self.focus_action_window(target, backend);
             return Some(target);
         }
-        use FocusStep::*;
-        match step {
-            DownOrWorkspace | UpOrWorkspace => {
-                let down = matches!(step, DownOrWorkspace);
-                self.focus_workspace_relative(
-                    if down {
-                        WorkspaceDirection::Next
-                    } else {
-                        WorkspaceDirection::Previous
-                    },
-                    backend,
-                );
+        if let Some(direction) = workspace_direction {
+            self.focus_workspace_relative(direction, backend);
+        } else {
+            match step {
+                LeftOrMonitor | RightOrMonitor | UpOrMonitor | DownOrMonitor => {
+                    let target = match step {
+                        LeftOrMonitor => super::monitor_actions::MonitorTarget::Left,
+                        RightOrMonitor => super::monitor_actions::MonitorTarget::Right,
+                        UpOrMonitor => super::monitor_actions::MonitorTarget::Up,
+                        _ => super::monitor_actions::MonitorTarget::Down,
+                    };
+                    self.focus_monitor_action(&target, backend);
+                }
+                _ => {}
             }
-            LeftOrMonitor | RightOrMonitor | UpOrMonitor | DownOrMonitor => {
-                let target = match step {
-                    LeftOrMonitor => super::monitor_actions::MonitorTarget::Left,
-                    RightOrMonitor => super::monitor_actions::MonitorTarget::Right,
-                    UpOrMonitor => super::monitor_actions::MonitorTarget::Up,
-                    _ => super::monitor_actions::MonitorTarget::Down,
-                };
-                self.focus_monitor_action(&target, backend);
-            }
-            _ => {}
         }
         self.monitors.focused().and_then(|m| m.focus_window)
     }

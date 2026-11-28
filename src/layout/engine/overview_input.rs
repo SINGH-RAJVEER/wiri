@@ -190,6 +190,27 @@ mod tests {
     }
 
     #[test]
+    fn overview_workspace_shortcuts_step_whole_rows_even_with_stacked_windows() {
+        use crate::input::FocusAction::{WindowOrWorkspaceDown, WindowOrWorkspaceUp};
+
+        let (mut e, output) = engine();
+        let backend = BackendHandle::default_for_test();
+        let monitor = e.monitors.get_mut(&output).unwrap();
+        monitor.workspaces.get_mut(&0).unwrap().columns[0].add_tile(Tile::new(WindowId::new(5)));
+        monitor.workspaces.get_mut(&1).unwrap().columns[0].add_tile(Tile::new(WindowId::new(6)));
+        monitor.switch_workspace(1);
+        monitor.set_focus(WindowId::new(6));
+        monitor.switch_workspace(0);
+        monitor.set_focus(WindowId::new(1));
+        e.enter_overview(&backend);
+
+        for (action, expected) in [(WindowOrWorkspaceDown, 1), (WindowOrWorkspaceUp, 0)] {
+            e.focus_layout_action(&action, &backend);
+            assert_eq!(e.monitors.get(&output).unwrap().active_workspace, expected);
+        }
+    }
+
+    #[test]
     fn enter_over_a_preview_and_clicking_it_accept_the_same_window_immediately() {
         for keyboard in [true, false] {
             let (mut e, output) = engine();

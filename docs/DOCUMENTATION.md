@@ -408,7 +408,9 @@ overview-open-close { ... } }` (it follows `off` and `slowdown`). The host is op
 other applications need that), so an alpha in `backdrop-color` or the shadow colour blends with
 black, not with your wallpaper. In the overview: click a window to focus it, drag it onto a
 workspace or into the gap above, between or below workspaces, use the wheel to change workspace,
-and drag with the right button to scroll the view. Press Enter to open the window or workspace
+and drag with the right button to scroll the view. The `focus-window-or-workspace-up` and
+`focus-window-or-workspace-down` bindings move between workspace rows in Overview.
+Press Enter to open the window or workspace
 under the pointer. With the pointer in a gap or off the overview, Enter confirms the selected
 workspace. These selections switch immediately. On a touchscreen, the primary finger pans
 and resting on a window picks it up. All normal binds keep working.

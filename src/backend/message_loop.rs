@@ -2006,24 +2006,24 @@ mod tests {
         assert!(!engine.read().has_active_animations());
     }
 
-    #[test]
-    fn overview_enter_accepts_the_selected_workspace_during_a_pan() {
+    fn overview_with_foreground_window(
+        hwnd: isize,
+        backend: &BackendHandle,
+    ) -> (TilingEngine, Arc<crate::overlay::MockThumbnailOverview>) {
         use crate::backend::{WindowInfo, WindowState};
         use crate::overlay::MockThumbnailOverview;
         use crate::utils::{OutputId, Rect};
 
-        let output = OutputId::from_name("overview-enter");
-        let backend = BackendHandle::default_for_test();
+        let output = OutputId::from_name("overview-foreground");
         let mut e = TilingEngine::new(Default::default());
         e.register_monitor(
             output,
             Rect::new(0, 0, 1366, 768),
             Rect::new(0, 0, 1366, 728),
         );
-        let old_foreground = -1000;
         e.add_window(
             WindowInfo {
-                hwnd: old_foreground,
+                hwnd,
                 title: "Old foreground".into(),
                 class_name: "TestWindow".into(),
                 process_id: 1,
@@ -2031,15 +2031,21 @@ mod tests {
                 state: WindowState::Normal,
                 is_visible: true,
             },
-            &backend,
+            backend,
         );
-        assert!(e
-            .managed_window_for(old_foreground, old_foreground)
-            .is_some());
+        assert!(e.managed_window_for(hwnd, hwnd).is_some());
         let sink = MockThumbnailOverview::new();
         e.install_thumbnail_overview(sink.clone());
         e.update_animation_settings(true, 200, Default::default());
         e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
+        (e, sink)
+    }
+
+    #[test]
+    fn overview_enter_accepts_the_selected_workspace_during_a_pan() {
+        let backend = BackendHandle::default_for_test();
+        let old_foreground = -1000;
+        let (mut e, sink) = overview_with_foreground_window(old_foreground, &backend);
 
         let mut keys = keyboard::KeyboardEngine::default();
         keys.set_overview_state(e.overview_input_state());
@@ -2068,6 +2074,37 @@ mod tests {
         assert!(!e.is_overview());
         assert!(!e.has_active_animations());
         assert_eq!(sink.exit_calls(), 1);
+    }
+
+    #[test]
+    fn overview_workspace_shortcuts_keep_stepping_past_the_native_foreground_workspace() {
+        let backend = BackendHandle::default_for_test();
+        let foreground = -1001;
+        let (mut e, _) = overview_with_foreground_window(foreground, &backend);
+        let monitor = e.monitors_mut().focused_mut().unwrap();
+        let extra = monitor.next_workspace_id();
+        monitor.insert_workspace(extra, crate::layout::Workspace::new());
+        let workspaces = monitor.workspace_ids();
+        e.enter_overview(&backend);
+
+        let engine = Arc::new(parking_lot::RwLock::new(e));
+        let quit_tx = Arc::new(Mutex::new(None));
+        for (action, expected) in [
+            (Action::FocusWorkspaceNext, workspaces[1]),
+            (Action::FocusWorkspaceNext, extra),
+            (Action::FocusWorkspacePrevious, workspaces[1]),
+            (Action::FocusWorkspacePrevious, workspaces[0]),
+        ] {
+            perform_action_on(&action, &engine, &backend, &quit_tx, Some(foreground));
+            assert_eq!(
+                engine.read().monitors().focused().unwrap().active_workspace,
+                expected
+            );
+            // A native notification for the desktop behind the host can arrive mid-pan.
+            let mut e = engine.write();
+            e.sync_os_foreground(WindowId::new(foreground), &backend);
+            assert_eq!(e.monitors().focused().unwrap().active_workspace, expected);
+        }
     }
 
     #[test]
