@@ -30,6 +30,7 @@ pub enum SystemAction {
     /// one) on or off for this session, and tell the event stream.
     ToggleTouchpad,
     ToggleWindowsSearch,
+    ToggleStartMenu,
 }
 
 pub fn parse(name: &str, args: &[String]) -> Option<Option<SystemAction>> {
@@ -94,6 +95,8 @@ pub fn parse(name: &str, args: &[String]) -> Option<Option<SystemAction>> {
         "toggle-touchpad" => None,
         "toggle-windows-search" if args.is_empty() => Some(ToggleWindowsSearch),
         "toggle-windows-search" => None,
+        "toggle-start-menu" if args.is_empty() => Some(ToggleStartMenu),
+        "toggle-start-menu" => None,
         _ => return None,
     };
     Some(action)
@@ -116,6 +119,7 @@ pub fn wire_args(
         "Suspend" => ("suspend", &[]),
         "ToggleTouchpad" => ("toggle-touchpad", &[]),
         "ToggleWindowsSearch" => ("toggle-windows-search", &[]),
+        "ToggleStartMenu" => ("toggle-start-menu", &[]),
         _ => return None,
     };
     Some((|| {
@@ -349,6 +353,10 @@ pub(crate) fn execute(
         }
         SystemAction::ToggleTouchpad => toggle_touchpad(engine, backend),
         SystemAction::ToggleWindowsSearch => super::windows_search::toggle(backend),
+        SystemAction::ToggleStartMenu => {
+            engine.write().dismiss_overview(backend);
+            super::windows_start::toggle()
+        }
         SystemAction::Quit { .. } => Err("quit requires the shutdown sender".into()),
     }
 }

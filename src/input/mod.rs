@@ -26,6 +26,7 @@ pub mod touch;
 pub mod touchpad;
 pub mod touchpen;
 mod windows_search;
+mod windows_start;
 
 pub use grab::{ColumnReorderGrab, MoveGrab, ResizeEdge, ResizeGrab, COLUMN_REORDER_HIT_ZONE_PX};
 pub use hotkey::{HotkeyBinding, HotkeyId};
@@ -489,6 +490,7 @@ const UNIT_NIRI_ACTIONS: &[&str] = &[
     "maximize-column",
     "maximize-window-to-edges",
     "show-hotkey-overlay",
+    "toggle-start-menu",
     "toggle-windows-search",
 ];
 

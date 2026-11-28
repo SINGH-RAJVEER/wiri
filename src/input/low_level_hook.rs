@@ -434,6 +434,11 @@ unsafe extern "system" fn keyboard_hook_callback(
     };
     crate::overlay::compositor::input_activity();
     let vk = kb.vkCode;
+    if !pressed && super::keyboard::modifier(vk) == super::MOD_WIN {
+        // Mask Start before forwarding the release. Windows still receives the
+        // modifier edges, including for native shortcuts such as Win+L.
+        mask_shell_menu();
+    }
     {
         use std::sync::atomic::Ordering;
         let slot = (vk & 255) as usize;

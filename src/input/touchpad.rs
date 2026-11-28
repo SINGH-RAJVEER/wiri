@@ -26,7 +26,7 @@ enum Swipe {
     Workspace(WorkspaceDirection),
     Window { next: bool },
     Overview,
-    Search,
+    Start,
 }
 
 impl Swipe {
@@ -34,7 +34,7 @@ impl Swipe {
         match self {
             Self::Workspace(_) | Self::Window { .. } => NativeSwipe::ThreeFingers,
             Self::Overview => NativeSwipe::FourFingerUp,
-            Self::Search => NativeSwipe::FourFingerDown,
+            Self::Start => NativeSwipe::FourFingerDown,
         }
     }
 }
@@ -110,7 +110,7 @@ impl Recognizer {
             4 if vertical => Some(if dy < 0.0 {
                 Swipe::Overview
             } else {
-                Swipe::Search
+                Swipe::Start
             }),
             _ => None,
         }
@@ -131,8 +131,11 @@ impl Assembly {
             self.expected = count;
             self.contacts.clear();
         }
-        self.contacts.extend(contacts);
-        if self.contacts.len() >= self.expected {
+        // The last report in a frame can have more slots than the count
+        // announces. Padding must not be mistaken for extra fingers.
+        let remaining = self.expected - self.contacts.len();
+        self.contacts.extend(contacts.into_iter().take(remaining));
+        if self.contacts.len() == self.expected {
             self.scan = None;
             Some(std::mem::take(&mut self.contacts))
         } else {
@@ -428,7 +431,7 @@ fn perform_swipe(
     engine: &RwLock<TilingEngine>,
     backend: &BackendHandle,
     swipe: Swipe,
-    open_search: impl FnOnce(),
+    open_start: impl FnOnce(),
 ) {
     let _state_changed = crate::ipc::StateChangeGuard;
     let mut engine = engine.write();
@@ -437,10 +440,10 @@ fn perform_swipe(
             engine.enter_overview(backend);
             return;
         }
-        Swipe::Search => {
+        Swipe::Start => {
             engine.dismiss_overview(backend);
             drop(engine);
-            open_search();
+            open_start();
             return;
         }
         _ => {}
@@ -455,12 +458,12 @@ fn perform_swipe(
         Swipe::Window { next } => {
             engine.focus_workspace_window(next, target.map(|target| target.window), backend);
         }
-        Swipe::Overview | Swipe::Search => unreachable!(),
+        Swipe::Overview | Swipe::Start => unreachable!(),
     }
 }
 
-fn open_windows_search() {
-    if let Err(error) = super::windows_search::open() {
+fn open_start_menu() {
+    if let Err(error) = super::windows_start::open() {
         tracing::warn!("{error}");
     }
 }
@@ -587,7 +590,7 @@ unsafe fn receive(raw: HRAWINPUT) {
                         });
                         if let Some((engine, backend)) = service {
                             tracing::debug!(?swipe, "Precision touchpad swipe recognized");
-                            perform_swipe(&engine, &backend, swipe, open_windows_search);
+                            perform_swipe(&engine, &backend, swipe, open_start_menu);
                         }
                     }));
                 }
@@ -646,10 +649,10 @@ mod tests {
     }
 
     #[test]
-    fn four_fingers_cancel_navigation_and_vertical_travel_opens_overview_or_search() {
+    fn four_fingers_cancel_navigation_and_vertical_travel_opens_overview_or_start() {
         for (x, y, expected) in [
             (0.0, -60.0, Some(Swipe::Overview)),
-            (0.0, 60.0, Some(Swipe::Search)),
+            (0.0, 60.0, Some(Swipe::Start)),
             (60.0, 0.0, None),
         ] {
             let mut r = Recognizer::default();
@@ -673,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_swipe_opens_and_search_swipe_dismisses_overview_before_launching_search() {
+    fn overview_swipe_opens_and_start_swipe_dismisses_overview_before_opening_start() {
         use crate::layout::Monitor;
         use crate::overlay::MockThumbnailOverview;
         use crate::utils::{OutputId, Rect};
@@ -693,12 +696,12 @@ mod tests {
         e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
         let engine = RwLock::new(e);
         let backend = BackendHandle::default_for_test();
-        let mut searches = 0;
-        let mut open_search = || {
+        let mut start_opens = 0;
+        let mut open_start = || {
             assert!(!engine.read().is_overview());
-            searches += 1;
+            start_opens += 1;
         };
-        perform_swipe(&engine, &backend, Swipe::Search, &mut open_search);
+        perform_swipe(&engine, &backend, Swipe::Start, &mut open_start);
         assert_eq!((sink.enter_calls(), sink.exit_calls()), (0, 0));
         perform_swipe(&engine, &backend, Swipe::Overview, || unreachable!());
         perform_swipe(&engine, &backend, Swipe::Overview, || unreachable!());
@@ -707,10 +710,10 @@ mod tests {
             .write()
             .tick_animations_with_backend(60_000, &backend);
         assert!(engine.read().is_overview());
-        perform_swipe(&engine, &backend, Swipe::Search, &mut open_search);
+        perform_swipe(&engine, &backend, Swipe::Start, &mut open_start);
         assert!(!engine.read().is_overview());
         assert_eq!(sink.exit_calls(), 1);
-        assert_eq!(searches, 2);
+        assert_eq!(start_opens, 2);
     }
     #[test]
     fn serial_reports_assemble_before_recognition_and_abandon_incomplete_frame() {
@@ -720,5 +723,18 @@ mod tests {
         assert!(a.push(2, 3, frame(0.0, 0.0, 1)).is_none());
         assert_eq!(a.push(3, 1, frame(0.0, 0.0, 1)).unwrap().len(), 1);
         assert!(a.push(4, 0, vec![]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn padding_in_a_hybrid_report_does_not_cancel_a_four_finger_swipe() {
+        let mut assembly = Assembly::default();
+        let mut recognizer = Recognizer::default();
+        for (scan, y) in [(1, 100.0), (2, 40.0)] {
+            let contacts = frame(0.0, y, 6);
+            assert!(assembly.push(scan, 4, contacts[..3].to_vec()).is_none());
+            let frame = assembly.push(scan, 0, contacts[3..].to_vec()).unwrap();
+            assert_eq!(recognizer.frame(&frame), None);
+        }
+        assert_eq!(recognizer.frame(&[]), Some(Swipe::Overview));
     }
 }

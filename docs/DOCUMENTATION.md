@@ -430,8 +430,9 @@ the workspace below, or down to reveal the workspace above. Swipe left or right 
 windows in the active workspace, including stacked and floating windows. Navigation stops at the
 first and last windows.
 
-Swipe up with four fingers to open Wiri's overview, or down to open Windows Search. On supported
-Windows 11 builds, Wiri temporarily takes over three-finger swipes and four-finger vertical
+Swipe up with four fingers to open Wiri's overview, or down to open the Start menu.
+With the default bindings, Win+Space toggles Start. A tap of Win alone has no effect.
+On supported Windows 11 builds, Wiri temporarily takes over three-finger swipes and four-finger vertical
 swipes, then restores the previous settings on quit. Four-finger horizontal swipes use their
 Windows assignments. On other builds, set the corresponding Windows touchpad swipe actions to
 **Nothing** to let Wiri handle them.

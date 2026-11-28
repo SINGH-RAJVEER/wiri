@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
-const FOUR_FINGER_MODE: PCWSTR = w!("FourFingerSlideEnabled");
+const CUSTOM_SWIPE_MODE: u32 = 0xffff;
 // Wiri never backs up 0, which already means native swipes are off.
 const ABSENT: u32 = 0;
 
@@ -28,11 +28,45 @@ impl NativeSwipe {
     pub(super) const ALL: [Self; 3] =
         [Self::ThreeFingers, Self::FourFingerUp, Self::FourFingerDown];
 
-    fn registry_names(self) -> (PCWSTR, PCWSTR) {
+    fn is_off(self, key: &TouchpadKey) -> Result<bool> {
+        let direction = match self {
+            Self::ThreeFingers => return Setting::ThreeFingers.is_overridden(key),
+            Self::FourFingerUp => Setting::FourFingerUp,
+            Self::FourFingerDown => Setting::FourFingerDown,
+        };
+        Ok(match key.read(Setting::FourFingerMode.names().0)? {
+            Some(0) => true,
+            Some(CUSTOM_SWIPE_MODE) => direction.is_overridden(key)?,
+            _ => false,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Setting {
+    ThreeFingers,
+    FourFingerMode,
+    FourFingerUp,
+    FourFingerDown,
+}
+
+impl Setting {
+    // Restore the preset before undoing the direction overrides.
+    const FOUR_FINGER: [Self; 3] = [
+        Self::FourFingerMode,
+        Self::FourFingerUp,
+        Self::FourFingerDown,
+    ];
+
+    fn names(self) -> (PCWSTR, PCWSTR) {
         match self {
             Self::ThreeFingers => (
                 w!("ThreeFingerSlideEnabled"),
                 w!("WiriOriginalThreeFingerSlideEnabled"),
+            ),
+            Self::FourFingerMode => (
+                w!("FourFingerSlideEnabled"),
+                w!("WiriOriginalFourFingerSlideEnabled"),
             ),
             Self::FourFingerUp => (w!("FourFingerUp"), w!("WiriOriginalFourFingerUp")),
             Self::FourFingerDown => (w!("FourFingerDown"), w!("WiriOriginalFourFingerDown")),
@@ -44,17 +78,22 @@ impl NativeSwipe {
         match (build, self) {
             (22000, Self::ThreeFingers) => Ok(0x10),
             (22621..=26300, Self::ThreeFingers) => Ok(0x11),
+            (22621..=26300, Self::FourFingerMode) => Ok(0x12),
             (22621..=26300, Self::FourFingerUp) => Ok(0x20),
             (22621..=26300, Self::FourFingerDown) => Ok(0x22),
             _ => bail!("Explorer's {self:?} setting is unsupported on Windows build {build}"),
         }
     }
 
-    fn is_off(self, key: &TouchpadKey) -> Result<bool> {
-        Ok(
-            (!matches!(self, Self::ThreeFingers) && key.read(FOUR_FINGER_MODE)? == Some(0))
-                || key.read(self.registry_names().0)? == Some(0),
-        )
+    fn override_value(self) -> u32 {
+        match self {
+            Self::FourFingerMode => CUSTOM_SWIPE_MODE,
+            _ => 0,
+        }
+    }
+
+    fn is_overridden(self, key: &TouchpadKey) -> Result<bool> {
+        Ok(key.read(self.names().0)? == Some(self.override_value()))
     }
 }
 
@@ -75,12 +114,19 @@ impl SwipeOverride {
             claimed: [false; NativeSwipe::ALL.len()],
             _lock: lock,
         };
-        for swipe in NativeSwipe::ALL {
-            match claim(&key, swipe) {
-                Ok(claimed) => owner.claimed[swipe as usize] = claimed,
-                Err(error) => {
-                    tracing::warn!(?swipe, "Could not override Windows swipes: {error:#}")
-                }
+        match claim_three_fingers(&key) {
+            Ok(claimed) => owner.claimed[NativeSwipe::ThreeFingers as usize] = claimed,
+            Err(error) => {
+                tracing::warn!("Could not override Windows three-finger swipes: {error:#}")
+            }
+        }
+        match claim_four_fingers(&key) {
+            Ok(claimed) => {
+                owner.claimed[NativeSwipe::FourFingerUp as usize] = claimed;
+                owner.claimed[NativeSwipe::FourFingerDown as usize] = claimed;
+            }
+            Err(error) => {
+                tracing::warn!("Could not override Windows four-finger swipes: {error:#}")
             }
         }
         Ok(owner
@@ -152,34 +198,75 @@ impl Drop for SessionLock {
     }
 }
 
-fn claim(key: &TouchpadKey, swipe: NativeSwipe) -> Result<bool> {
+fn claim_three_fingers(key: &TouchpadKey) -> Result<bool> {
+    let setting = Setting::ThreeFingers;
     if !dry_run() {
-        restore_swipe(key, swipe)?;
+        restore_settings(key, [setting])?;
     }
-    if swipe.is_off(key)? {
+    if setting.is_overridden(key)? {
         return Ok(true);
     }
     if dry_run() {
         return Ok(false);
     }
-    let (name, backup) = swipe.registry_names();
-    let original = key.read(name)?;
-    let id = swipe.cache_id()?;
+    claim_setting(key, &ShellCache::connect()?, setting)?;
+    Ok(true)
+}
+
+fn claim_four_fingers(key: &TouchpadKey) -> Result<bool> {
+    if dry_run() {
+        return Ok(
+            NativeSwipe::FourFingerUp.is_off(key)? && NativeSwipe::FourFingerDown.is_off(key)?
+        );
+    }
+    restore_settings(key, Setting::FOUR_FINGER)?;
+    if key.read(Setting::FourFingerMode.names().0)? == Some(0) {
+        return Ok(true);
+    }
+    // Presets can override the direction assignments. Stage both vertical
+    // assignments before switching Explorer to its per-direction custom mode.
     let cache = ShellCache::connect()?;
+    let result = (|| {
+        for setting in [
+            Setting::FourFingerUp,
+            Setting::FourFingerDown,
+            Setting::FourFingerMode,
+        ] {
+            claim_setting(key, &cache, setting)?;
+        }
+        Ok(true)
+    })();
+    if result.is_err() {
+        restore_settings(key, Setting::FOUR_FINGER).context("undoing the four-finger override")?;
+    }
+    result
+}
+
+fn claim_setting(key: &TouchpadKey, cache: &ShellCache, setting: Setting) -> Result<()> {
+    let (name, backup) = setting.names();
+    let original = key.read(name)?;
+    let id = setting.cache_id()?;
     let current = cache.get(id)?;
     ensure!(
         original.is_none_or(|value| value == current),
-        "Explorer's swipe setting differs from the registry"
+        "Explorer's {setting:?} differs from the registry"
     );
+    let value = setting.override_value();
+    if original == Some(value) {
+        return Ok(());
+    }
     // Save the original before changing the live setting, for crash recovery.
     key.write(backup, original.unwrap_or(ABSENT))?;
-    let result = key.write(name, 0).and_then(|()| {
+    let result = key.write(name, value).and_then(|()| {
         cache.refresh(id)?;
-        ensure!(cache.get(id)? == 0, "Explorer kept its swipe setting");
-        Ok(true)
+        ensure!(
+            cache.get(id)? == value,
+            "Explorer kept its {setting:?} setting"
+        );
+        Ok(())
     });
     if result.is_err() {
-        restore_registry(key, name, original.unwrap_or(ABSENT))?;
+        restore_registry(key, setting, original.unwrap_or(ABSENT))?;
         cache.refresh(id)?;
         key.remove(backup)?;
     }
@@ -193,28 +280,39 @@ fn restore() -> Result<()> {
     let Some(key) = TouchpadKey::open()? else {
         return Ok(());
     };
+    restore_settings(
+        &key,
+        [Setting::ThreeFingers]
+            .into_iter()
+            .chain(Setting::FOUR_FINGER),
+    )
+}
+
+fn restore_settings(key: &TouchpadKey, settings: impl IntoIterator<Item = Setting>) -> Result<()> {
     let mut result = Ok(());
-    for swipe in NativeSwipe::ALL {
-        let restored = restore_swipe(&key, swipe).with_context(|| format!("restoring {swipe:?}"));
+    for setting in settings {
+        let restored =
+            restore_setting(key, setting).with_context(|| format!("restoring {setting:?}"));
         result = result.and(restored);
     }
     result
 }
 
-fn restore_swipe(key: &TouchpadKey, swipe: NativeSwipe) -> Result<()> {
-    let (name, backup) = swipe.registry_names();
+fn restore_setting(key: &TouchpadKey, setting: Setting) -> Result<()> {
+    let (_, backup) = setting.names();
     if let Some(original) = key.read(backup)? {
         // Restore the registry even if Explorer is temporarily unavailable.
-        restore_registry(key, name, original)?;
-        ShellCache::connect()?.refresh(swipe.cache_id()?)?;
+        restore_registry(key, setting, original)?;
+        ShellCache::connect()?.refresh(setting.cache_id()?)?;
         key.remove(backup)?;
     }
     Ok(())
 }
 
-fn restore_registry(key: &TouchpadKey, name: PCWSTR, original: u32) -> Result<()> {
+fn restore_registry(key: &TouchpadKey, setting: Setting, original: u32) -> Result<()> {
     // A user who chose a different gesture in Settings during the session wins.
-    if key.read(name)? == Some(0) {
+    if setting.is_overridden(key)? {
+        let (name, _) = setting.names();
         if original == ABSENT {
             key.remove(name)?;
         } else {

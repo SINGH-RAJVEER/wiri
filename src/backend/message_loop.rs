@@ -35,7 +35,7 @@ const MOD_ALT: u32 = 0x0001;
 const MOD_CTRL: u32 = 0x0002;
 const MOD_SHIFT: u32 = 0x0004;
 const MOD_WIN: u32 = 0x0008;
-const WINDOWS_SEARCH_CHORD: (u32, u32) = (MOD_WIN, 0x20);
+const WIN_SPACE_CHORD: (u32, u32) = (MOD_WIN, 0x20);
 
 // TODO(audit): per-monitor mod-key only takes effect when used in
 // monitor-scoped IPC actions (e.g. focus-monitor-by-prefix). Global hotkeys
@@ -87,7 +87,7 @@ fn bind_to_hotkey(
 /// [`resolve_terminal_action`]) so callers pick up the user's preferred terminal
 /// instead of always launching the same one.
 fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32, u32, Action)> {
-    // Win+Space is fixed to Search, so keep Overview reachable when Mod is Win.
+    // Keep Overview reachable when Mod is Win and Win+Space toggles Start.
     let overview_prefix = if prefix == MOD_WIN {
         crate::input::DEFAULT_MOD_KEY
     } else {
@@ -109,9 +109,9 @@ fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32
         (shift_prefix, 0x51, Action::Quit),       // Shift+Q
         (overview_prefix, 0x20, Action::OverviewToggle),
         (
-            WINDOWS_SEARCH_CHORD.0,
-            WINDOWS_SEARCH_CHORD.1,
-            Action::System(SystemAction::ToggleWindowsSearch),
+            WIN_SPACE_CHORD.0,
+            WIN_SPACE_CHORD.1,
+            Action::System(SystemAction::ToggleStartMenu),
         ),
         (prefix, 0x4F, Action::OverviewSelect),     // O
         (prefix, 0xDC, Action::ColumnToggleTabbed), // \
@@ -209,10 +209,10 @@ fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32
 }
 
 fn default_bind_options(chord: (u32, u32), prefix: u32) -> BindOptions {
-    if chord == WINDOWS_SEARCH_CHORD {
+    if chord == WIN_SPACE_CHORD {
         return BindOptions {
             no_repeat: true,
-            title: Some(Some("Windows Search".into())),
+            title: Some(Some("Start menu".into())),
             ..Default::default()
         };
     }
@@ -452,7 +452,7 @@ fn register_hotkeys(
         }
         // Windows reserves Win+Space for input switching. The hook can consume it
         // before the shell, even when an ordinary hotkey registration would fail.
-        if hook_active && (*mods, *vk) == WINDOWS_SEARCH_CHORD {
+        if hook_active && (*mods, *vk) == WIN_SPACE_CHORD {
             continue;
         }
         if !keyboard::ENGINE.lock().fallback_allowed((*mods, *vk)) {
@@ -2348,7 +2348,7 @@ mod tests {
     }
 
     #[test]
-    fn default_win_space_toggles_search_without_taking_away_overview() {
+    fn default_win_space_toggles_start_and_keeps_overview_reachable() {
         for source in [
             "binds { extend-defaults; }",
             include_str!("../../resources/default_config.kdl"),
@@ -2361,20 +2361,20 @@ mod tests {
                 engine.set_full_config(config);
                 let (hotkeys, options) =
                     build_hotkey_list(&Arc::new(parking_lot::RwLock::new(engine)));
-                let (_, vk) = WINDOWS_SEARCH_CHORD;
-                let mut search = hotkeys
+                let (_, vk) = WIN_SPACE_CHORD;
+                let mut start = hotkeys
                     .iter()
-                    .filter(|(m, v, _)| (*m, *v) == WINDOWS_SEARCH_CHORD)
+                    .filter(|(m, v, _)| (*m, *v) == WIN_SPACE_CHORD)
                     .map(|(_, _, action)| action);
                 assert_eq!(
-                    search.next(),
-                    Some(&Action::System(SystemAction::ToggleWindowsSearch))
+                    start.next(),
+                    Some(&Action::System(SystemAction::ToggleStartMenu))
                 );
-                assert!(search.next().is_none());
+                assert!(start.next().is_none());
                 assert!(hotkeys.contains(&(MOD_CTRL | MOD_ALT, vk, Action::OverviewToggle)));
-                let search_options = &options[&WINDOWS_SEARCH_CHORD];
-                assert!(search_options.no_repeat);
-                assert!(!search_options.overlay_uses_compositor_mod);
+                let start_options = &options[&WIN_SPACE_CHORD];
+                assert!(start_options.no_repeat);
+                assert!(!start_options.overlay_uses_compositor_mod);
             }
         }
     }
