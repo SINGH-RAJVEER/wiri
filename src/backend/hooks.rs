@@ -306,6 +306,7 @@ unsafe extern "system" fn winevent_proc(
             // (CREATE missed it — e.g. raced with the hook install, or it was
             // created hidden and only now made visible), insert it fresh.
             let hwnd_isize = hwnd.0 as isize;
+            super::hidden::acknowledge_show(hwnd_isize);
             let mut info = WindowInfo::new(hwnd);
             info.is_visible = true;
             backend.update_window(hwnd_isize, info);

@@ -96,6 +96,7 @@ fn seed_contents(engine: &mut TilingEngine, output: OutputId, workspace: i32) ->
             workspace,
             slot: before_minimize.slot_of(minimized),
             was_fullscreen: true,
+            hidden_by_app: false,
         },
     );
     [tiled, floating, minimized]

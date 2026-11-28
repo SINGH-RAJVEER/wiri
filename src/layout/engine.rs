@@ -145,7 +145,7 @@ struct FloatHome {
     height_preset_list: Vec<crate::config::types::SizeSpec>,
 }
 
-/// A window the user minimized: out of the layout until it comes back, so that the
+/// A window that was minimized or hid itself: out of the layout until it comes back, so that the
 /// others close the gap it would leave.
 #[derive(Debug, Clone)]
 struct MinimizedWindow {
@@ -156,6 +156,8 @@ struct MinimizedWindow {
     slot: Option<crate::layout::workspace::WindowSlot>,
     /// It was fullscreen when it was minimized.
     was_fullscreen: bool,
+    /// The app removed native visibility, as when closing to the notification area.
+    hidden_by_app: bool,
 }
 
 /// A monitor that was unplugged, kept until it comes back so that its windows go back to it.
@@ -2406,7 +2408,46 @@ impl TilingEngine {
     /// remembered for [`Self::restore_window`].  A floating window keeps its float
     /// state and is just left alone until it comes back.
     pub fn minimize_window(&mut self, window_id: WindowId, backend: &BackendHandle) {
-        if !self.tiled_windows.contains_key(&window_id) || self.minimized.contains_key(&window_id) {
+        self.suspend_window(window_id, backend, false);
+    }
+
+    /// Resolve queued hide/show notices against the current HWND state.
+    pub fn sync_app_window_visibility(
+        &mut self,
+        window_id: WindowId,
+        backend: &BackendHandle,
+    ) -> bool {
+        if self.shut_down || !self.tiled_windows.contains_key(&window_id) {
+            return false;
+        }
+        let hwnd = window_id.as_isize();
+        if self.is_hidden_by_app(window_id) {
+            self.restore_window(window_id, backend);
+            !self.is_hidden_by_app(window_id)
+        } else if backend.is_window_hidden_by_app(hwnd) {
+            // If Wiri had cloaked this window, the app's hide now keeps it out of view.
+            crate::backend::hidden::note_hidden(hwnd, false, true);
+            crate::backend::cloak::uncloak(hwnd);
+            self.transitions.cancel_close(window_id);
+            self.native_clips.remove(window_id);
+            self.suspend_window(window_id, backend, true);
+            self.is_hidden_by_app(window_id)
+        } else {
+            false
+        }
+    }
+
+    fn suspend_window(
+        &mut self,
+        window_id: WindowId,
+        backend: &BackendHandle,
+        hidden_by_app: bool,
+    ) {
+        if !self.tiled_windows.contains_key(&window_id) {
+            return;
+        }
+        if let Some(suspended) = self.minimized.get_mut(&window_id) {
+            suspended.hidden_by_app |= hidden_by_app;
             return;
         }
         crate::input::low_level_hook::cancel_window_grab(window_id);
@@ -2430,6 +2471,7 @@ impl TilingEngine {
                     workspace,
                     slot: None,
                     was_fullscreen,
+                    hidden_by_app,
                 },
             );
             info!("Floating window {:?} minimized", window_id);
@@ -2468,6 +2510,7 @@ impl TilingEngine {
                 workspace,
                 slot: Some(slot),
                 was_fullscreen,
+                hidden_by_app,
             },
         );
         self.applied_state.remove(&window_id);
@@ -2488,6 +2531,9 @@ impl TilingEngine {
     /// (they asked for it, and a window hidden at once on an inactive workspace would
     /// look like the restore did nothing).  The restored window takes the focus.
     pub fn restore_window(&mut self, window_id: WindowId, backend: &BackendHandle) {
+        if self.is_hidden_by_app(window_id) && !backend.is_window_shown(window_id.as_isize()) {
+            return;
+        }
         let Some(minimized) = self.minimized.remove(&window_id) else {
             return;
         };
@@ -2501,13 +2547,20 @@ impl TilingEngine {
             workspace,
             slot,
             was_fullscreen,
+            hidden_by_app,
         } = minimized;
 
         let Some(slot) = slot else {
             // A floating window comes back where it floated, on top of the float stack.
-            self.touch_float(window_id);
-            if let Some((float_output, _)) = self.float_location(window_id) {
-                self.apply_layout_for_monitor(float_output, backend);
+            if let Some((float_output, workspace)) = self.float_location(window_id) {
+                let active = self.monitors.get(&float_output).map(|m| m.active_workspace);
+                if let Some(active) = active.filter(|&active| hidden_by_app && active != workspace)
+                {
+                    self.float_move_to_workspace(window_id, active, backend);
+                } else {
+                    self.touch_float(window_id);
+                    self.apply_layout_for_monitor(float_output, backend);
+                }
                 self.raise_floats(float_output);
             }
             if was_fullscreen {
@@ -3633,10 +3686,11 @@ impl TilingEngine {
 
         // Item 3: ensure sticky windows are always visible on this monitor.
         // Sticky windows are not part of any workspace column, so the regular
-        // tile loop never shows them.  We call show_window unconditionally;
-        // the backend ignores the call when the window is already visible.
+        // tile loop never shows them.
         for &sticky_wid in &self.sticky_windows {
-            let _ = backend.show_window(sticky_wid.as_isize(), true);
+            if !self.is_hidden_by_app(sticky_wid) {
+                let _ = backend.show_window(sticky_wid.as_isize(), true);
+            }
         }
 
         // Include cache-hit placements: an observed resize or DPI change can alter the
@@ -3679,7 +3733,7 @@ impl TilingEngine {
     /// focus target, from the layout pass.  A refusal (foreground lock) is
     /// logged once here and never retried until the focus target changes again.
     fn activate_now(&mut self, wid: WindowId, backend: &BackendHandle) {
-        if self.activation_suppressed {
+        if self.activation_suppressed || self.is_hidden_by_app(wid) {
             return;
         }
         self.remember_action_focus(wid);
@@ -5523,7 +5577,7 @@ impl TilingEngine {
     /// when that is not the active one) and bring it to the top of the float stack.
     /// `false` when `window_id` is not a floating window.
     pub fn focus_float(&mut self, window_id: WindowId, backend: &BackendHandle) -> bool {
-        if !self.floating_windows.contains(&window_id) {
+        if !self.floating_windows.contains(&window_id) || self.is_hidden_by_app(window_id) {
             return false;
         }
         if let Some((output, workspace)) = self.float_location(window_id) {
@@ -5689,7 +5743,7 @@ impl TilingEngine {
             self.prepare_close_transition(target.window);
         }
         self.close_window(hwnd);
-        // The window leaves the layout when its destroy event arrives.
+        // The window leaves the layout once the app destroys or hides it.
     }
 
     /// Close the window the engine's own state points at.
@@ -6029,17 +6083,15 @@ impl TilingEngine {
     fn restore_window_style(&mut self, hwnd: isize) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER,
         };
 
         let hwnd_win = HWND(hwnd as *mut std::ffi::c_void);
         let window_id = WindowId::new(hwnd);
 
         if let Some(&saved_style) = self.saved_styles.get(&window_id) {
-            unsafe {
-                SetWindowLongW(hwnd_win, GWL_STYLE, saved_style as i32);
-            }
+            Self::restore_frame_style(hwnd_win, saved_style);
         }
         if let Some(&saved_ex_style) = self.saved_ex_styles.get(&window_id) {
             unsafe {
@@ -6065,6 +6117,21 @@ impl TilingEngine {
         }
         // The frame is back: its invisible border has to be measured again.
         self.invalidate_native_bounds(window_id);
+    }
+
+    fn restore_frame_style(hwnd: windows::Win32::Foundation::HWND, saved_style: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_VISIBLE,
+        };
+        // Visibility may have changed since the frame style was saved.
+        unsafe {
+            let visible = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0;
+            SetWindowLongW(
+                hwnd,
+                GWL_STYLE,
+                ((saved_style & !WS_VISIBLE.0) | visible) as i32,
+            );
+        }
     }
 
     /// Get all monitors (mutable)
@@ -6093,9 +6160,15 @@ impl TilingEngine {
         self.floating_windows.contains(&window_id)
     }
 
-    /// The user minimized this window; it is in no column until it is restored.
+    /// The window is out of the layout until it is restored.
     pub fn is_minimized(&self, window_id: WindowId) -> bool {
         self.minimized.contains_key(&window_id)
+    }
+
+    fn is_hidden_by_app(&self, window_id: WindowId) -> bool {
+        self.minimized
+            .get(&window_id)
+            .is_some_and(|window| window.hidden_by_app)
     }
 
     /// The workspace id (not the user's number) a minimized window comes back to.
@@ -8563,7 +8636,7 @@ impl TilingEngine {
         use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
         use windows::Win32::UI::Controls::MARGINS;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, SWP_FRAMECHANGED,
+            SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, SWP_FRAMECHANGED,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         };
 
@@ -8593,26 +8666,11 @@ impl TilingEngine {
             crate::backend::taskbar::mark_fullscreen(window_id.as_isize(), false);
         }
 
-        // Show every window wiri hid (inactive workspaces, the fullscreen
-        // cover-up, parked columns are merely moved).  Before this a quit with
-        // another workspace active left those windows hidden for good.
-        let mut shown: HashSet<isize> = HashSet::new();
-        for window_id in self.tiled_windows.keys() {
-            let _ = backend.show_window(window_id.as_isize(), true);
-            shown.insert(window_id.as_isize());
-        }
-        for hidden in crate::backend::hidden::snapshot() {
-            if shown.insert(hidden.hwnd) {
-                let _ = backend.show_window(hidden.hwnd, true);
-            }
-        }
-        crate::backend::hidden::restore_all_hidden();
-
         // Restore styles first (un-strips frames if strip_frame was enabled)
         for (window_id, &orig_style) in &self.saved_styles {
             let hwnd = HWND(window_id.as_isize() as *mut std::ffi::c_void);
+            Self::restore_frame_style(hwnd, orig_style);
             unsafe {
-                SetWindowLongW(hwnd, GWL_STYLE, orig_style as i32);
                 if let Some(&orig_ex) = self.saved_ex_styles.get(window_id) {
                     SetWindowLongW(hwnd, GWL_EXSTYLE, orig_ex as i32);
                 }
@@ -8656,6 +8714,7 @@ impl TilingEngine {
             }
             let _ = backend.restore_window_rect(window_id.as_isize(), target);
         }
+        crate::backend::hidden::restore_all_hidden();
         // Everything is back where it was: nothing is left to remember for the next run.
         crate::backend::hidden::clear_originals();
     }
@@ -11348,6 +11407,81 @@ mod tests {
                 .visible,
             "the layout placed it again"
         );
+    }
+
+    #[test]
+    fn test_app_hidden_window_leaves_the_layout_until_it_shows_itself() {
+        use windows::core::w;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongW, ShowWindow, GWL_STYLE, SW_HIDE,
+            SW_SHOWNA, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        struct TestWindow {
+            hwnd: HWND,
+        }
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.hwnd) };
+            }
+        }
+
+        let monitor_rect = Rect::new(-24_000, -20_000, 1920, 1080);
+        let native = TestWindow {
+            hwnd: unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("Wiri tray close test"),
+                    WS_POPUP | WS_CAPTION,
+                    monitor_rect.loc.x,
+                    monitor_rect.loc.y,
+                    800,
+                    600,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            },
+        };
+        let hwnd = native.hwnd.0 as isize;
+        let id = WindowId::new(hwnd);
+        let output = OutputId::from_name("TrayCloseTestMonitor");
+        let backend = BackendHandle::default_for_test();
+        let mut engine = TilingEngine::new(LayoutConfig::default());
+        engine.activation_suppressed = true;
+        engine.register_monitor(output, monitor_rect, monitor_rect);
+        let _ = unsafe { ShowWindow(native.hwnd, SW_SHOWNA) };
+        let original_style = unsafe { GetWindowLongW(native.hwnd, GWL_STYLE) } as u32;
+        engine.add_window(
+            make_window(101, monitor_rect.loc.x, monitor_rect.loc.y),
+            &backend,
+        );
+        engine.add_window(WindowInfo::new(native.hwnd), &backend);
+        engine.saved_styles.insert(id, original_style);
+        assert_eq!(column_windows(&engine, output), vec![vec![101], vec![hwnd]]);
+
+        let _ = unsafe { ShowWindow(native.hwnd, SW_HIDE) };
+        backend.show_window(hwnd, true).unwrap();
+        assert!(backend.is_window_hidden_by_app(hwnd));
+        assert!(engine.sync_app_window_visibility(id, &backend));
+        assert_eq!(column_windows(&engine, output), vec![vec![101]]);
+        engine.restore_window(id, &backend);
+        engine.apply_all(&backend);
+        assert!(engine.is_hidden_by_app(id));
+        assert!(backend.is_window_hidden_by_app(hwnd));
+
+        let _ = unsafe { ShowWindow(native.hwnd, SW_SHOWNA) };
+        assert!(engine.sync_app_window_visibility(id, &backend));
+        assert_eq!(column_windows(&engine, output), vec![vec![101], vec![hwnd]]);
+        assert!(!engine.sync_app_window_visibility(id, &backend));
+
+        let _ = unsafe { ShowWindow(native.hwnd, SW_HIDE) };
+        engine.restore_all(&backend);
+        assert!(backend.is_window_hidden_by_app(hwnd));
     }
 
     #[test]

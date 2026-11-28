@@ -1120,21 +1120,29 @@ impl BackendHandle {
     /// cloaked is hidden the plain way.  Showing undoes whichever was done.
     pub fn show_window(&self, hwnd: isize, show: bool) -> Result<()> {
         let hwnd_win = HWND(hwnd as *mut std::ffi::c_void);
+        let visible = unsafe { IsWindowVisible(hwnd_win).as_bool() };
+        // Leave a window's own hide in place, even if layout runs before the
+        // WinEvent arrives. This also keeps it out of crash recovery.
+        if !visible && !hidden::owns_native_hide(hwnd) {
+            return Ok(());
+        }
         let composited = crate::overlay::compositor::preserve_cloak(hwnd, show);
         if show {
+            let needs_native_show = hidden::request_show(hwnd, composited);
             if !composited {
-                hidden::note_hidden(hwnd, false, false);
                 // A no-op unless this run cloaked the window.
                 cloak::uncloak(hwnd);
             }
-            unsafe {
-                let _ = ShowWindowAsync(hwnd_win, SW_SHOWNA);
+            if needs_native_show {
+                unsafe {
+                    let _ = ShowWindowAsync(hwnd_win, SW_SHOWNA);
+                }
             }
             return Ok(());
         }
         // Record the hide first: if wiri dies right after the call, the next
         // start still knows this window must be shown again (and uncloaked).
-        if cloak::wanted() {
+        if visible && cloak::wanted() {
             hidden::note_hidden(hwnd, true, true);
             if cloak::cloak(hwnd) {
                 return Ok(());
@@ -1147,6 +1155,17 @@ impl BackendHandle {
             let _ = ShowWindowAsync(hwnd_win, SW_HIDE);
         }
         Ok(())
+    }
+
+    pub(crate) fn is_window_hidden_by_app(&self, hwnd: isize) -> bool {
+        let native = HWND(hwnd as *mut std::ffi::c_void);
+        (unsafe { !IsWindowVisible(native).as_bool() && IsWindow(native).as_bool() })
+            && !hidden::owns_native_hide(hwnd)
+    }
+
+    pub(crate) fn is_window_shown(&self, hwnd: isize) -> bool {
+        let native = HWND(hwnd as *mut std::ffi::c_void);
+        unsafe { IsWindowVisible(native).as_bool() && !IsIconic(native).as_bool() }
     }
 
     pub fn send_event(&self, event: BackendEvent) {

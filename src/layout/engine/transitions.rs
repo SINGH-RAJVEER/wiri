@@ -39,6 +39,9 @@ impl Transitions {
     pub fn retained(&self, wid: WindowId) -> bool {
         self.retained.contains(&wid)
     }
+    pub(super) fn cancel_close(&mut self, wid: WindowId) {
+        self.closing.remove(&wid);
+    }
     pub fn workspace_active(&self, output: OutputId) -> bool {
         self.preparing
             || self

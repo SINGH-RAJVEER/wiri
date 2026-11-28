@@ -495,20 +495,14 @@ impl TilingEngine {
     fn restore_tab_sizing_style(&mut self, hwnd: isize) {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-            SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, WS_VISIBLE,
+            SetWindowLongW, SetWindowPos, GWL_EXSTYLE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         };
         let window_id = WindowId::new(hwnd);
         let native = HWND(hwnd as *mut std::ffi::c_void);
         unsafe {
             if let Some(&saved) = self.saved_styles.get(&window_id) {
-                let visible = GetWindowLongW(native, GWL_STYLE) as u32 & WS_VISIBLE.0;
-                SetWindowLongW(
-                    native,
-                    GWL_STYLE,
-                    ((saved & !WS_VISIBLE.0) | visible) as i32,
-                );
+                Self::restore_frame_style(native, saved);
             }
             if let Some(&saved) = self.saved_ex_styles.get(&window_id) {
                 SetWindowLongW(native, GWL_EXSTYLE, saved as i32);

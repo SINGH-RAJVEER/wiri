@@ -1544,17 +1544,17 @@ fn handle_backend_event(
             engine.write().remove_window(WindowId::new(hwnd), handle);
             engine.write().apply_all(handle);
         }
-        BackendEvent::WindowShown { hwnd } => {
-            // Idempotent: only add+broadcast if this window is not already
-            // tracked by the tiling engine. EVENT_OBJECT_SHOW fires on every
-            // un-minimize, every workspace re-show, and on every NAMECHANGE
-            // (we re-emit Shown from there to retry classification of windows
-            // that had an empty title at CREATE time). Without this guard we
-            // would add the same HWND to a new column every time.
-            add_window_if_tileable(hwnd, "via show/namechange", handle, engine, ipc_server);
-        }
-        BackendEvent::WindowHidden { hwnd } => {
-            debug!("Window {} hidden", hwnd);
+        BackendEvent::WindowShown { hwnd } | BackendEvent::WindowHidden { hwnd } => {
+            {
+                let mut eng = engine.write();
+                if eng.sync_app_window_visibility(WindowId::new(hwnd), handle) {
+                    eng.apply_all(handle);
+                }
+            }
+            if matches!(event, BackendEvent::WindowShown { .. }) {
+                // Also retry windows that appeared before their titles were set.
+                add_window_if_tileable(hwnd, "via show/namechange", handle, engine, ipc_server);
+            }
         }
         BackendEvent::WindowMinimized { hwnd } => {
             // The strip closes the gap the window would leave.
@@ -1859,11 +1859,20 @@ fn reconcile_visible_windows(
 
     refresh_native_bounds_batch(handle, engine);
     if !added_any {
-        // Recheck frame margins and re-hide inactive windows the shell showed.
-        // try_write keeps maintenance from blocking IPC or hotkey handlers.
-        if let Some(mut eng) = engine.try_write() {
+        // Repair visibility after missed notices and after Windows re-shows an
+        // inactive window. Avoid blocking IPC or hotkey handlers.
+        let changed = engine.try_write().is_some_and(|mut eng| {
+            let managed: Vec<_> = eng.tiled_windows().keys().copied().collect();
+            let mut changed = false;
+            for id in managed {
+                changed |= eng.sync_app_window_visibility(id, handle);
+            }
             eng.reconcile_tiled_window_frames(handle);
             eng.apply_all(handle);
+            changed
+        });
+        if changed {
+            wiri::ipc::notify_state_changed();
         }
     }
     added_any

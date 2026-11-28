@@ -163,6 +163,8 @@ pub fn select_originals(
 /// persistence is on, the file that mirrors them.
 struct Registry {
     windows: Vec<HiddenWindow>,
+    /// Plain hides awaiting their asynchronous show event.
+    showing: Vec<isize>,
     /// Where every window wiri manages was before it first moved it.
     originals: Vec<OriginalWindow>,
     /// What the previous run recorded: a window it knew gets that rectangle back as its
@@ -178,6 +180,7 @@ impl Registry {
     const fn new() -> Self {
         Self {
             windows: Vec::new(),
+            showing: Vec::new(),
             originals: Vec::new(),
             seeds: Vec::new(),
             path: None,
@@ -201,6 +204,7 @@ impl Registry {
 
     /// Forget `hwnd`.  Returns true when the set changed.
     fn remove(&mut self, hwnd: isize) -> bool {
+        self.showing.retain(|&pending| pending != hwnd);
         let before = self.windows.len();
         self.windows.retain(|w| w.hwnd != hwnd);
         self.windows.len() != before
@@ -327,18 +331,19 @@ pub fn enable_persistence(path: PathBuf) {
     REGISTRY.lock().path = Some(path);
 }
 
-/// Note that wiri hid (`hidden = true`) or showed (`false`) `hwnd`; `cloaked` says that the
-/// window is hidden by cloaking, not by `SW_HIDE`.
+/// Record or release the given hide method for a window.
 pub fn note_hidden(hwnd: isize, hidden: bool, cloaked: bool) {
     let mut registry = REGISTRY.lock();
-    // The layout pass re-hides inactive-workspace windows every few hundred
-    // milliseconds; a window that is already recorded needs no Win32 lookup.
-    if hidden
-        && registry
-            .windows
-            .iter()
-            .any(|w| w.hwnd == hwnd && w.cloaked == cloaked)
-    {
+    let already_recorded = registry
+        .windows
+        .iter()
+        .any(|w| w.hwnd == hwnd && w.cloaked == cloaked);
+    if hidden {
+        registry.showing.retain(|&pending| pending != hwnd);
+    }
+    // An existing hide needs no Win32 lookup. A cloak release can overlap
+    // with a new workspace hide, which still needs its own recovery record.
+    if hidden == already_recorded {
         return;
     }
     let changed = if hidden {
@@ -360,6 +365,45 @@ pub fn note_hidden(hwnd: isize, hidden: bool, cloaked: bool) {
         registry.remove(hwnd)
     };
     if changed {
+        registry.persist();
+    }
+}
+
+/// A shell cloak leaves WS_VISIBLE set. Only a plain hide accounts for an
+/// invisible native window.
+pub(super) fn owns_native_hide(hwnd: isize) -> bool {
+    REGISTRY
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.hwnd == hwnd && !w.cloaked)
+}
+
+/// Keep a plain hide recorded until Windows processes the queued show. A late
+/// HIDE event can arrive while the window still has its previous visibility.
+pub(super) fn request_show(hwnd: isize, preserve_cloak: bool) -> bool {
+    let mut registry = REGISTRY.lock();
+    if registry
+        .windows
+        .iter()
+        .any(|w| w.hwnd == hwnd && !w.cloaked)
+    {
+        if registry.showing.contains(&hwnd) {
+            return false;
+        }
+        registry.showing.push(hwnd);
+        true
+    } else {
+        if !preserve_cloak && registry.remove(hwnd) {
+            registry.persist();
+        }
+        false
+    }
+}
+
+pub(super) fn acknowledge_show(hwnd: isize) {
+    let mut registry = REGISTRY.lock();
+    if registry.showing.contains(&hwnd) && registry.remove(hwnd) {
         registry.persist();
     }
 }
@@ -398,11 +442,6 @@ pub fn clear_originals() {
     }
 }
 
-/// The windows wiri currently has hidden.
-pub fn snapshot() -> Vec<HiddenWindow> {
-    REGISTRY.lock().windows.clone()
-}
-
 /// Look `hwnd` up in Windows.  `None` when it is not a window any more.
 pub fn probe_window(hwnd: isize) -> Option<WindowProbe> {
     use windows::Win32::Foundation::HWND;
@@ -434,6 +473,7 @@ fn show_again(hwnd: isize, cloaked: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWNA};
     if cloaked {
         super::cloak::uncloak_forced(hwnd);
+        return;
     }
     unsafe {
         let _ = ShowWindowAsync(HWND(hwnd as *mut std::ffi::c_void), SW_SHOWNA);
@@ -505,6 +545,7 @@ pub fn restore_from_file(path: &Path) -> usize {
 pub fn restore_all_hidden() -> usize {
     let windows = {
         let mut registry = REGISTRY.lock();
+        registry.showing.clear();
         let windows = std::mem::take(&mut registry.windows);
         registry.persist();
         windows
