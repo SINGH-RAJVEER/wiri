@@ -88,9 +88,10 @@ impl Recognizer {
         let vertical = dy.abs() >= SWIPE_DISTANCE && dy.abs() >= dx.abs() * AXIS_DOMINANCE;
         match self.last.len() {
             3 if vertical => Some(Swipe::Workspace(if dy < 0.0 {
-                WorkspaceDirection::Previous
-            } else {
+                // Drag the current workspace up to bring the one below into view.
                 WorkspaceDirection::Next
+            } else {
+                WorkspaceDirection::Previous
             })),
             3 if dx.abs() >= SWIPE_DISTANCE && dx.abs() >= dy.abs() * AXIS_DOMINANCE => {
                 Some(Swipe::Window { next: dx > 0.0 })
@@ -593,8 +594,8 @@ mod tests {
         for (x, y, expected) in [
             (60.0, 12.0, Swipe::Window { next: true }),
             (-60.0, 12.0, Swipe::Window { next: false }),
-            (12.0, 60.0, Swipe::Workspace(WorkspaceDirection::Next)),
-            (12.0, -60.0, Swipe::Workspace(WorkspaceDirection::Previous)),
+            (12.0, -60.0, Swipe::Workspace(WorkspaceDirection::Next)),
+            (12.0, 60.0, Swipe::Workspace(WorkspaceDirection::Previous)),
         ] {
             let mut r = Recognizer::default();
             for _ in 0..2 {

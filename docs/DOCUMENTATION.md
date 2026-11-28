@@ -419,12 +419,12 @@ block may carry its own `hot-corners {}`, which replaces the global one for that
 empty `gestures {}` or either of those blocks turns the drag-capture approximation on, a block
 holding only `hot-corners` does not.
 
-On a Precision Touchpad, three-finger swipes navigate when Wiri is running. Swipe up or down to
-switch to the workspace above or below. Swipe left or right to cycle backward or forward through
-windows in the active workspace, including stacked and floating windows. Wiri temporarily takes over
-Windows' three-finger swipes on supported Windows 11 builds and restores the previous setting on
-quit. On other builds, set **Three-finger gestures → Swipes** to **Nothing** in Windows Touchpad
-settings to let Wiri use those swipes.
+On a Precision Touchpad, three-finger swipes navigate when Wiri is running. Swipe up to reveal
+the workspace below, or down to reveal the workspace above. Swipe left or right to cycle backward
+or forward through windows in the active workspace, including stacked and floating windows. Wiri
+temporarily takes over Windows' three-finger swipes on supported Windows 11 builds and restores the
+previous setting on quit. On other builds, set **Three-finger gestures → Swipes** to **Nothing** in
+Windows Touchpad settings to let Wiri use those swipes.
 
 If Windows' four-finger **Swipes** setting is **Nothing**, a four-finger swipe up opens Wiri's
 overview and a swipe down closes it.
