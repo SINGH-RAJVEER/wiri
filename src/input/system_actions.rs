@@ -29,6 +29,7 @@ pub enum SystemAction {
     /// niri `toggle-touchpad`: turn wiri's touchpad handling (and the OS state where there is
     /// one) on or off for this session, and tell the event stream.
     ToggleTouchpad,
+    ToggleWindowsSearch,
 }
 
 pub fn parse(name: &str, args: &[String]) -> Option<Option<SystemAction>> {
@@ -91,6 +92,8 @@ pub fn parse(name: &str, args: &[String]) -> Option<Option<SystemAction>> {
         "power-off-monitors" | "power-on-monitors" | "suspend" => None,
         "toggle-touchpad" if args.is_empty() => Some(ToggleTouchpad),
         "toggle-touchpad" => None,
+        "toggle-windows-search" if args.is_empty() => Some(ToggleWindowsSearch),
+        "toggle-windows-search" => None,
         _ => return None,
     };
     Some(action)
@@ -112,6 +115,7 @@ pub fn wire_args(
         "PowerOnMonitors" => ("power-on-monitors", &[]),
         "Suspend" => ("suspend", &[]),
         "ToggleTouchpad" => ("toggle-touchpad", &[]),
+        "ToggleWindowsSearch" => ("toggle-windows-search", &[]),
         _ => return None,
     };
     Some((|| {
@@ -344,6 +348,7 @@ pub(crate) fn execute(
             request_power(action)
         }
         SystemAction::ToggleTouchpad => toggle_touchpad(engine, backend),
+        SystemAction::ToggleWindowsSearch => super::windows_search::toggle(backend),
         SystemAction::Quit { .. } => Err("quit requires the shutdown sender".into()),
     }
 }

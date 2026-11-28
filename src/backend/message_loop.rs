@@ -20,6 +20,7 @@ use super::BackendHandle;
 #[cfg(test)]
 use crate::input::keyboard::bind_may_fire;
 use crate::input::keyboard::{self, BindOptions};
+use crate::input::system_actions::SystemAction;
 use crate::input::{Action, SizeChange};
 use crate::layout::{FocusLayer, ScrollDirection, TilingEngine};
 use crate::utils::WindowId;
@@ -110,11 +111,7 @@ fn default_hotkeys(prefix: u32, shift_prefix: u32, terminal: Action) -> Vec<(u32
         (
             WINDOWS_SEARCH_CHORD.0,
             WINDOWS_SEARCH_CHORD.1,
-            Action::Spawn(vec![
-                "rundll32.exe".into(),
-                "url.dll,FileProtocolHandler".into(),
-                "ms-search://search?query=".into(),
-            ]),
+            Action::System(SystemAction::ToggleWindowsSearch),
         ),
         (prefix, 0x4F, Action::OverviewSelect),     // O
         (prefix, 0xDC, Action::ColumnToggleTabbed), // \
@@ -2238,7 +2235,7 @@ mod tests {
     }
 
     #[test]
-    fn default_win_space_opens_search_without_taking_away_overview() {
+    fn default_win_space_toggles_search_without_taking_away_overview() {
         for source in [
             "binds { extend-defaults; }",
             include_str!("../../resources/default_config.kdl"),
@@ -2251,23 +2248,16 @@ mod tests {
                 engine.set_full_config(config);
                 let (hotkeys, options) =
                     build_hotkey_list(&Arc::new(parking_lot::RwLock::new(engine)));
-                let (mods, vk) = WINDOWS_SEARCH_CHORD;
-                let search: Vec<_> = hotkeys
+                let (_, vk) = WINDOWS_SEARCH_CHORD;
+                let mut search = hotkeys
                     .iter()
                     .filter(|(m, v, _)| (*m, *v) == WINDOWS_SEARCH_CHORD)
-                    .collect();
+                    .map(|(_, _, action)| action);
                 assert_eq!(
-                    search,
-                    vec![&(
-                        mods,
-                        vk,
-                        Action::Spawn(vec![
-                            "rundll32.exe".into(),
-                            "url.dll,FileProtocolHandler".into(),
-                            "ms-search://search?query=".into(),
-                        ])
-                    )]
+                    search.next(),
+                    Some(&Action::System(SystemAction::ToggleWindowsSearch))
                 );
+                assert!(search.next().is_none());
                 assert!(hotkeys.contains(&(MOD_CTRL | MOD_ALT, vk, Action::OverviewToggle)));
                 let search_options = &options[&WINDOWS_SEARCH_CHORD];
                 assert!(search_options.no_repeat);

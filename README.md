@@ -79,7 +79,7 @@ The default Mod key is **Ctrl+Alt**, and you can remap any shortcut in your conf
 | `Ctrl+Alt+H/L` | Scroll the view left / right (vim-keys) |
 | `Ctrl+Alt+1..9` | Switch to workspace N |
 | `Ctrl+Alt+Space` | Toggle overview (zoom out) |
-| `Win+Space` | Open Windows Search |
+| `Win+Space` | Open or close Windows Search |
 | ``Ctrl+Alt+` `` | Focus the previous window |
 | `Ctrl+Alt+F` | Toggle fullscreen |
 | `Ctrl+Alt+T` | Toggle floating |

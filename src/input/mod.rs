@@ -25,6 +25,7 @@ pub mod system_actions;
 pub mod touch;
 pub mod touchpad;
 pub mod touchpen;
+mod windows_search;
 
 pub use grab::{ColumnReorderGrab, MoveGrab, ResizeEdge, ResizeGrab, COLUMN_REORDER_HIT_ZONE_PX};
 pub use hotkey::{HotkeyBinding, HotkeyId};
@@ -488,6 +489,7 @@ const UNIT_NIRI_ACTIONS: &[&str] = &[
     "maximize-column",
     "maximize-window-to-edges",
     "show-hotkey-overlay",
+    "toggle-windows-search",
 ];
 
 /// Parse an action name string (from config/IPC) into an Action.

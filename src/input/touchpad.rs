@@ -10,7 +10,6 @@ use windows::core::w;
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod swipe_override;
@@ -461,18 +460,8 @@ fn perform_swipe(
 }
 
 fn open_windows_search() {
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("ms-search:"),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize <= 32 {
-        tracing::warn!(code = result.0 as isize, "Could not open Windows Search");
+    if let Err(error) = super::windows_search::open() {
+        tracing::warn!("{error}");
     }
 }
 pub fn shutdown() {
