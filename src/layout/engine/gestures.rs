@@ -122,7 +122,7 @@ impl TilingEngine {
         self.gesture_workspace_offset = None;
     }
 
-    fn gesture_apply(&mut self, output: OutputId, backend: &BackendHandle) {
+    fn apply_workspace_gesture(&mut self, output: OutputId, backend: &BackendHandle) {
         // Input events, not a timer, pace direct manipulation. Do not ease each HWND
         // behind the finger or let a preceding 16 ms configure swallow the final point.
         if let Some(ws) = self
@@ -158,7 +158,7 @@ impl TilingEngine {
         if let Some(ws) = m.workspace_mut() {
             ws.scroll_offset.x = value.round() as i32;
         }
-        self.gesture_apply(output, backend);
+        self.apply_scroll_frame(output, backend, false);
     }
     pub(crate) fn gesture_workspace_update(
         &mut self,
@@ -170,7 +170,7 @@ impl TilingEngine {
             return;
         }
         self.gesture_workspace_offset = Some((output, value));
-        self.gesture_apply(output, backend);
+        self.apply_workspace_gesture(output, backend);
     }
     pub(crate) fn gesture_view_end(
         &mut self,
@@ -218,8 +218,8 @@ impl TilingEngine {
         {
             ws.scroll_offset.x = value.round() as i32;
         }
-        self.gesture_apply(output, backend);
-        if let Some(id) = id {
+        self.apply_scroll_frame(output, backend, false);
+        if let Some(id) = id.filter(|&id| self.scroll_focus_ready(output, id)) {
             self.activate_now(id, backend);
         }
     }
@@ -256,7 +256,7 @@ impl TilingEngine {
             velocity,
             self.motion.workspace_kind(),
         );
-        self.gesture_apply(output, backend);
+        self.apply_workspace_gesture(output, backend);
     }
 
     /// Positive deltas reveal later columns. DnD uses niri's wider, bounded end
@@ -289,7 +289,7 @@ impl TilingEngine {
                 .round() as i32;
         }
         self.animation.cancel(&AnimationTarget::ScrollX(output));
-        self.gesture_apply(output, backend);
+        self.apply_scroll_frame(output, backend, false);
     }
 }
 

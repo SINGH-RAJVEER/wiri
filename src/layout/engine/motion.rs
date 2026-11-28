@@ -113,9 +113,9 @@ impl TilingEngine {
                     {
                         ws.scroll_offset.x = value.round() as i32;
                     }
-                    outputs.push(output);
+                    outputs.push((output, true));
                 }
-                AnimationTarget::WorkspaceX(output) => outputs.push(output),
+                AnimationTarget::WorkspaceX(output) => outputs.push((output, false)),
                 AnimationTarget::Opacity(wid) => {
                     if let Some(info) = self.tiled_windows.get(&wid) {
                         self.apply_window_opacity(
@@ -127,21 +127,36 @@ impl TilingEngine {
                 _ => {}
             }
         }
-        outputs.sort_by_key(|o| o.as_u64());
-        outputs.dedup();
+        outputs.extend(self.pending_viewport_outputs().map(|output| (output, true)));
+        // Process a diagonal camera update once, with horizontal placement enabled.
+        outputs.sort_by_key(|(output, horizontal)| (output.as_u64(), !horizontal));
+        outputs.dedup_by_key(|(output, _)| *output);
         let mut overview_moved = false;
         self.frame_in_progress = true;
-        for output in outputs {
+        for (output, horizontal) in outputs {
             if self.overview_camera.output == Some(output) {
                 overview_moved = true;
             } else {
-                self.apply_layout_for_monitor(output, backend);
+                self.apply_monitor_layout(output, backend, true, horizontal);
             }
         }
         self.frame_in_progress = false;
         self.tick_composited_transitions(delta_ms, backend);
+        self.settle_overview_scroll_sources();
         self.tick_overview_camera(delta_ms, overview_moved, backend);
         self.has_active_animations()
+    }
+
+    pub(super) fn apply_scroll_frame(
+        &mut self,
+        output: OutputId,
+        backend: &BackendHandle,
+        activate_focus: bool,
+    ) {
+        let previous = self.frame_in_progress;
+        self.frame_in_progress = true;
+        self.apply_monitor_layout(output, backend, activate_focus, true);
+        self.frame_in_progress = previous;
     }
 
     /// Camera movements animate the scroll offset, not each column independently.
@@ -155,7 +170,8 @@ impl TilingEngine {
             self.animation.cancel(&key);
             return;
         }
-        if from == target {
+        let pending = self.animation.get_target(&key);
+        if from == target && pending.is_none() {
             return;
         }
         if let Some(ws) = self
@@ -165,8 +181,10 @@ impl TilingEngine {
         {
             ws.scroll_offset.x = from;
         }
-        self.animation
-            .animate_with_kind(key, from as f64, target as f64, kind);
+        if pending != Some(target as f64) {
+            self.animation
+                .animate_with_kind(key, from as f64, target as f64, kind);
+        }
     }
 }
 

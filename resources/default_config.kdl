@@ -134,9 +134,17 @@ layout {
 // Animations
 // ───────────────────────────────────────────────────────────────────────────
 animations {
-    off                         // `on` to animate; performance-conscious default
-    duration 200                // ms
-    easing "ease-out-cubic"     // none | linear | ease-in | ease-out | ease-in-out | cubic-out
+    horizontal-view-movement {
+        duration-ms 200
+        curve "ease-out-cubic"
+    }
+    workspace-switch { off; }
+    window-movement { off; }
+    window-resize { off; }
+    window-open { off; }
+    window-close { off; }
+    overview-open-close { off; }
+    recent-windows-close { off; }
 }
 
 // ───────────────────────────────────────────────────────────────────────────

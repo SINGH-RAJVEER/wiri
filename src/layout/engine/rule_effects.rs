@@ -1,6 +1,6 @@
 //! Event-driven hookups for sparse appearance rules. No timers or separate resources.
 use super::{BackendHandle, TilingEngine};
-use crate::utils::{OutputId, Rect, WindowId};
+use crate::utils::{OutputId, WindowId};
 
 impl TilingEngine {
     pub(super) fn rule_border_inset(&self, window: WindowId, cfg: &super::LayoutConfig) -> i32 {
@@ -15,18 +15,12 @@ impl TilingEngine {
         self.rule_state.get(&window)?.resolved.effects.dwm_radius()
     }
 
-    /// Reconcile an opt-in clip against the HWND's observed physical frame.
-    /// Removing the request must restore even when no live rectangle is readable.
-    pub(super) fn sync_native_clip(&mut self, window: WindowId) {
+    pub(super) fn native_corner_request(&self, window: WindowId) -> Option<[f32; 4]> {
         let corners = self.rule_state.get(&window).and_then(|state| {
             let effects = &state.resolved.effects;
             (effects.clip_to_geometry == Some(true))
                 .then_some(effects.geometry_corner_radius.unwrap_or([0.0; 4]))
-        });
-        let Some(corners) = corners else {
-            self.native_clips.sync(window, Rect::default(), None);
-            return;
-        };
+        })?;
         let output = self
             .locate_window(window)
             .map(|(output, _, _)| output)
@@ -34,13 +28,25 @@ impl TilingEngine {
         let scale = output
             .and_then(|output| self.monitors.get(&output))
             .map_or(1.0, |monitor| monitor.scale_factor as f32);
+        Some(corners.map(|r| r * scale))
+    }
+
+    /// Reconcile the corner rule unless shared-edge placement owns the crop.
+    pub(super) fn sync_native_clip(&mut self, window: WindowId) {
+        if !self.shared_scroll.contains_key(&window) {
+            self.sync_rule_clip(window);
+        }
+    }
+
+    pub(super) fn sync_rule_clip(&mut self, window: WindowId) -> bool {
+        let Some(corners) = self.native_corner_request(window) else {
+            return self.native_clips.remove(window);
+        };
         // live_window_rect prefers DWM's extended (visible) frame bounds.
         // ClipState also rechecks DWM/native measurements, rejecting a native
         // fallback of a different size or an asynchronously pending target.
-        if let Some(visible) = Self::live_window_rect(window) {
-            self.native_clips
-                .sync(window, visible, Some(corners.map(|r| r * scale)));
-        }
+        Self::live_window_rect(window)
+            .is_some_and(|visible| self.native_clips.sync(window, visible, Some(corners)))
     }
 
     pub(super) fn refresh_rule_effects(&mut self, window: WindowId, backend: &BackendHandle) {

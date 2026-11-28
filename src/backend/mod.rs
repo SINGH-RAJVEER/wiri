@@ -881,13 +881,23 @@ impl BackendHandle {
         rect: Rect,
         flags: SET_WINDOW_POS_FLAGS,
     ) -> Result<()> {
+        self.set_window_position_with_move_preference(hwnd, rect, flags, false)
+    }
+
+    fn set_window_position_with_move_preference(
+        &self,
+        hwnd: isize,
+        rect: Rect,
+        flags: SET_WINDOW_POS_FLAGS,
+        prefer_move_only: bool,
+    ) -> Result<()> {
         let hwnd_win = HWND(hwnd as *mut std::ffi::c_void);
         // Compensate for the invisible DWM shadow margin so the *visible*
         // window edges land at `rect`, not the frame edges (which include the
         // ~11 px shadow on Windows 10/11).  Without this, configured inner
         // gaps between tiles get eaten by overlapping shadows.
         let rect = expand_for_shadow_margin(hwnd_win, rect);
-        self.place_window_frame(hwnd, rect, flags)
+        self.place_window_frame(hwnd, rect, flags, prefer_move_only)
     }
 
     /// Put the window's frame exactly on `rect`: no shadow-margin compensation.  For a
@@ -900,7 +910,39 @@ impl BackendHandle {
         rect: Rect,
         flags: SET_WINDOW_POS_FLAGS,
     ) -> Result<()> {
-        self.place_window_frame(hwnd, rect, flags)
+        self.place_window_frame(hwnd, rect, flags, false)
+    }
+
+    pub(crate) fn scroll_window_frame(&self, hwnd: isize, visible: Rect) -> Rect {
+        expand_for_shadow_margin(HWND(hwnd as *mut std::ffi::c_void), visible)
+    }
+
+    /// Queue one guarded frame. The viewport driver observes the native rectangle
+    /// before sending another frame, so report submission without a sync fallback.
+    pub(crate) fn submit_scroll_window_frame(
+        &self,
+        hwnd: isize,
+        frame: Rect,
+        resize: bool,
+    ) -> Result<()> {
+        self.mark_self_applied(hwnd);
+        let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        let size_flags = if resize { SWP_NOCOPYBITS } else { SWP_NOSIZE };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                frame.loc.x,
+                frame.loc.y,
+                frame.size.w as i32,
+                frame.size.h as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS | size_flags,
+            )?;
+        }
+        if resize {
+            request_redraw(hwnd);
+        }
+        Ok(())
     }
 
     /// `SetWindowPos` for the frame rectangle `rect`, with the fallbacks for stubborn windows.
@@ -909,6 +951,7 @@ impl BackendHandle {
         hwnd: isize,
         rect: Rect,
         flags: SET_WINDOW_POS_FLAGS,
+        prefer_move_only: bool,
     ) -> Result<()> {
         let hwnd_win = HWND(hwnd as *mut std::ffi::c_void);
 
@@ -917,6 +960,30 @@ impl BackendHandle {
         // an unmarked echo of a fullscreen window moved with its slot reads as the application
         // leaving fullscreen.
         self.mark_self_applied(hwnd);
+
+        if prefer_move_only {
+            // The preceding resize may still be pending or may have been rejected.
+            // Only use the move-only path when the current native frame agrees.
+            let mut observed = RECT::default();
+            let moved = unsafe {
+                GetWindowRect(hwnd_win, &mut observed).is_ok()
+                    && observed.right - observed.left == rect.size.w as i32
+                    && observed.bottom - observed.top == rect.size.h as i32
+                    && SetWindowPos(
+                        hwnd_win,
+                        HWND_TOP,
+                        rect.loc.x,
+                        rect.loc.y,
+                        0,
+                        0,
+                        flags | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+                    )
+                    .is_ok()
+            };
+            if moved {
+                return Ok(());
+            }
+        }
 
         // SWP_NOCOPYBITS forces a full repaint of the client area instead of
         // bit-blitting old content — fixes black-content rendering on
@@ -986,11 +1053,7 @@ impl BackendHandle {
         Err(anyhow::anyhow!("Failed to position window {}", hwnd))
     }
 
-    /// Position multiple windows atomically in a single render frame.
-    ///
-    /// Uses `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos` under
-    /// the hood. Failures for individual windows are logged but do not abort the
-    /// whole batch. Returns the number of windows successfully deferred.
+    /// Submit a group of window placements and return the number accepted.
     pub fn set_window_positions_batched(
         &self,
         positions: &[(isize, Rect, SET_WINDOW_POS_FLAGS)],
@@ -999,28 +1062,30 @@ impl BackendHandle {
             .len()
     }
 
-    /// Batched positioning with per-HWND success reporting.
-    ///
-    /// `BeginDeferWindowPos` is still used for smooth multi-window updates, but
-    /// callers that need circuit-breaker behavior can distinguish windows that
-    /// actually made it into the committed batch from those that rejected the
-    /// move/resize request.
+    /// Submit window placements and return the HWNDs whose requests were accepted.
     pub fn set_window_positions_batched_with_results(
         &self,
         positions: &[(isize, Rect, SET_WINDOW_POS_FLAGS)],
     ) -> HashSet<isize> {
-        let n = positions.len();
-        let mut applied = HashSet::new();
-        if n == 0 {
-            return applied;
-        }
+        self.submit_window_positions(
+            positions
+                .iter()
+                .map(|&(hwnd, rect, flags)| (hwnd, rect, flags, false)),
+        )
+    }
 
+    /// The last item requests a move without resize or forced redraw when the
+    /// window is already the requested size.
+    pub(crate) fn submit_window_positions(
+        &self,
+        positions: impl Iterator<Item = (isize, Rect, SET_WINDOW_POS_FLAGS, bool)>,
+    ) -> HashSet<isize> {
         #[cfg(test)]
         {
             // Unit tests use fabricated HWNDs with BackendHandle::default_for_test().
             // Treat batch attempts as successful there so engine state-machine tests
             // are not coupled to live Win32 windows.
-            applied.extend(positions.iter().map(|(hwnd, _, _)| *hwnd));
+            positions.map(|(hwnd, _, _, _)| hwnd).collect()
         }
 
         #[cfg(not(test))]
@@ -1031,17 +1096,22 @@ impl BackendHandle {
             // hung application then stalled the whole layout pass while the engine
             // lock was held.  SWP_ASYNCWINDOWPOS (valid for SetWindowPos only -
             // DeferWindowPos rejects it) posts each move to the window's own thread.
-            for (hwnd, rect, flags) in positions {
-                match self.set_window_position(*hwnd, *rect, *flags) {
+            let mut applied = HashSet::new();
+            for (hwnd, rect, flags, prefer_move_only) in positions {
+                match self.set_window_position_with_move_preference(
+                    hwnd,
+                    rect,
+                    flags,
+                    prefer_move_only,
+                ) {
                     Ok(()) => {
-                        applied.insert(*hwnd);
+                        applied.insert(hwnd);
                     }
                     Err(e) => debug!("SetWindowPos failed for hwnd={}: {}", hwnd, e),
                 }
             }
+            applied
         }
-
-        applied
     }
 
     /// Show or hide a window without ever blocking on it and without stealing

@@ -11,6 +11,7 @@ impl TilingEngine {
             .or_else(|| self.applied_state.get(&id).map(|s| s.rect))
             .or_else(|| self.tiled_windows.get(&id).map(|w| w.bounds));
         if let Some(rect) = rect {
+            self.release_scroll_viewport(id);
             self.native_moves.insert(id, rect);
             // A queued frame must not take the window back from the native modal loop.
             self.animating_rects.remove(&id);
