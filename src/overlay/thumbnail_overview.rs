@@ -11,7 +11,7 @@
 
 use crate::config::overview_config::OverviewConfig;
 use crate::layout::overview_geometry::intersect;
-use crate::utils::{Rect, WindowId};
+use crate::utils::{Point, Rect, WindowId};
 #[path = "overview_appearance.rs"]
 mod appearance;
 use parking_lot::Mutex;
@@ -100,6 +100,9 @@ pub struct OverviewWindowState {
 pub trait ThumbnailOverviewSink: Send + Sync {
     fn enter(&self, frame: OverviewFrame);
     fn update(&self, frame: OverviewFrame);
+    fn selection_at(&self, _point: Point) -> Option<OverviewCommand> {
+        None
+    }
     /// Asynchronous: safe while holding the engine lock.
     fn exit(&self);
     fn exit_after_layout(&self, _changes: Vec<OverviewWindowState>) {
@@ -190,6 +193,16 @@ impl ThumbnailOverviewSink for MockThumbnailOverview {
             state.replace_frame(Some(frame));
         }
     }
+    #[cfg(any(target_os = "windows", test))]
+    fn selection_at(&self, point: Point) -> Option<OverviewCommand> {
+        let state = self.inner.lock();
+        let frame = state.frame.as_ref()?;
+        let tiles = frame.tiles.iter().filter_map(|(&id, tile)| {
+            thumbnail_destination(tile.rect, frame.context.bounds, Some(tile.clip))
+                .map(|rect| (id, rect))
+        });
+        Some(hit_test(Some(&frame.context), tiles, point.x, point.y))
+    }
     fn exit(&self) {
         let mut state = self.inner.lock();
         state.exit_calls += 1;
@@ -217,26 +230,27 @@ fn hit_test(
     x: i32,
     y: i32,
 ) -> OverviewCommand {
+    if context.is_some_and(|ctx| !contains(ctx.bounds, x, y)) {
+        return OverviewCommand::Close;
+    }
+    let focused = context.and_then(|ctx| ctx.focused);
+    let mut first_hit = None;
+    for (id, rect) in tiles {
+        if contains(rect, x, y) {
+            // The focused tile is visually on top when rectangles overlap.
+            if focused.is_none() || focused == Some(id) {
+                return OverviewCommand::SelectWindow(id);
+            }
+            first_hit.get_or_insert(id);
+        }
+    }
+    if let Some(id) = first_hit {
+        return OverviewCommand::SelectWindow(id);
+    }
     if let Some(context) = context {
-        if !contains(context.bounds, x, y) {
-            return OverviewCommand::Close;
-        }
-        // Focused tile is visually on top when a layout supplies overlapping rects.
-        let tiles: Vec<_> = tiles.into_iter().collect();
-        if let Some((id, _)) = tiles
-            .iter()
-            .find(|(id, r)| Some(*id) == context.focused && contains(*r, x, y))
-        {
-            return OverviewCommand::SelectWindow(*id);
-        }
-        if let Some((id, _)) = tiles.iter().find(|(_, r)| contains(*r, x, y)) {
-            return OverviewCommand::SelectWindow(*id);
-        }
         if let Some(ws) = context.workspaces.iter().find(|w| contains(w.rect, x, y)) {
             return OverviewCommand::SelectWorkspace(ws.id);
         }
-    } else if let Some((id, _)) = tiles.into_iter().find(|(_, r)| contains(*r, x, y)) {
-        return OverviewCommand::SelectWindow(id);
     }
     OverviewCommand::Close
 }
@@ -353,8 +367,15 @@ mod win {
     const FOCUS: u32 = 0x00ff_c878;
     const HOVER: u32 = 0x00aa_aaa0;
 
+    #[derive(Default)]
+    struct HitTargets {
+        scene: Option<Arc<OverviewFrame>>,
+        tiles: Vec<(WindowId, Rect)>,
+    }
+
     struct Session {
         scene: Mutex<Arc<OverviewFrame>>,
+        hit_targets: Mutex<HitTargets>,
         hwnd: AtomicIsize,
         queued: AtomicBool,
         closed: AtomicBool,
@@ -375,6 +396,16 @@ mod win {
         fn close(&self) {
             self.closed.store(true, Ordering::Release);
             self.wake();
+        }
+        fn selection_at(&self, point: Point) -> Option<OverviewCommand> {
+            let targets = self.hit_targets.lock();
+            let scene = targets.scene.as_ref()?;
+            Some(hit_test(
+                Some(&scene.context),
+                targets.tiles.iter().copied(),
+                point.x,
+                point.y,
+            ))
         }
         fn command(&self, command: OverviewCommand) {
             if self.closed.load(Ordering::Acquire) || self.handoff.lock().is_some() {
@@ -411,6 +442,7 @@ mod win {
             self.exit();
             let session = Arc::new(Session {
                 scene: Mutex::new(Arc::new(frame)),
+                hit_targets: Mutex::new(HitTargets::default()),
                 hwnd: AtomicIsize::new(0),
                 queued: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
@@ -432,6 +464,9 @@ mod win {
                 *session.scene.lock() = Arc::new(frame);
                 session.wake();
             }
+        }
+        fn selection_at(&self, point: Point) -> Option<OverviewCommand> {
+            self.session.lock().as_ref()?.selection_at(point)
         }
         fn exit(&self) {
             if let Some(session) = self.session.lock().take() {
@@ -469,6 +504,7 @@ mod win {
         scene: Arc<OverviewFrame>,
         bounds: Rect,
         thumbnails: HashMap<WindowId, Thumbnail>,
+        hit_tiles: Vec<(WindowId, Rect)>,
         hovered: Option<WindowId>,
         background: Vec<u32>,
         pointer: crate::overlay::overview_pointer::Pointer,
@@ -487,17 +523,6 @@ mod win {
         }
     }
     impl Host {
-        fn tiles(&self) -> impl Iterator<Item = (WindowId, Rect)> + '_ {
-            self.scene.tiles.iter().filter_map(|(id, t)| {
-                // Do not select dead/failed DWM sources.
-                if !self.thumbnails.contains_key(id) {
-                    return None;
-                }
-                let (rect, clip) = self.tile_geometry(*id, t);
-                Some((*id, thumbnail_destination(rect, self.bounds, clip)?))
-            })
-        }
-
         fn tile_geometry(&self, id: WindowId, tile: &OverviewTile) -> (Rect, Option<Rect>) {
             let rect = self.pointer.dragged_rect(id, tile.rect);
             (rect, (rect == tile.rect).then_some(tile.clip))
@@ -526,7 +551,11 @@ mod win {
                 }
                 keep
             });
+            self.hit_tiles.clear();
             for (&id, tile) in &self.scene.tiles {
+                if self.session.closed.load(Ordering::Acquire) {
+                    return;
+                }
                 let (rect, clip) = self.tile_geometry(id, tile);
                 let visible = thumbnail_destination(rect, bounds, clip);
                 let thumbnail = match self.thumbnails.entry(id) {
@@ -546,28 +575,45 @@ mod win {
                     let size: SIZE = DwmQueryThumbnailSourceSize(thumbnail.handle).ok()?;
                     source_crop(rect, bounds, visible, (size.cx, size.cy))
                 });
-                if thumbnail.geometry == geometry {
-                    continue;
+                if thumbnail.geometry != geometry {
+                    let mut props = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_VISIBLE,
+                        fVisible: BOOL(0),
+                        ..Default::default()
+                    };
+                    if let Some((dst, src)) = geometry {
+                        props.dwFlags |= DWM_TNP_RECTDESTINATION
+                            | DWM_TNP_RECTSOURCE
+                            | DWM_TNP_OPACITY
+                            | DWM_TNP_SOURCECLIENTAREAONLY;
+                        props.rcDestination = native_rect(dst);
+                        props.rcSource = native_rect(src);
+                        props.opacity = 255;
+                        props.fVisible = BOOL(1);
+                        props.fSourceClientAreaOnly = BOOL(0);
+                    }
+                    if DwmUpdateThumbnailProperties(thumbnail.handle, &props).is_ok() {
+                        thumbnail.geometry = geometry;
+                    }
                 }
-                let mut props = DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_VISIBLE,
-                    fVisible: BOOL(0),
-                    ..Default::default()
-                };
-                if let Some((dst, src)) = geometry {
-                    props.dwFlags |= DWM_TNP_RECTDESTINATION
-                        | DWM_TNP_RECTSOURCE
-                        | DWM_TNP_OPACITY
-                        | DWM_TNP_SOURCECLIENTAREAONLY;
-                    props.rcDestination = native_rect(dst);
-                    props.rcSource = native_rect(src);
-                    props.opacity = 255;
-                    props.fVisible = BOOL(1);
-                    props.fSourceClientAreaOnly = BOOL(0);
+                if let Some((dst, _)) = thumbnail.geometry {
+                    let rect = Rect::new(
+                        bounds.loc.x + dst.loc.x,
+                        bounds.loc.y + dst.loc.y,
+                        dst.size.w,
+                        dst.size.h,
+                    );
+                    self.hit_tiles.push((id, rect));
                 }
-                if DwmUpdateThumbnailProperties(thumbnail.handle, &props).is_ok() {
-                    thumbnail.geometry = geometry;
-                }
+            }
+            {
+                // Enter and clicks resolve against the same applied DWM geometry.
+                let mut targets = self.session.hit_targets.lock();
+                targets.scene = Some(self.scene.clone());
+                std::mem::swap(&mut targets.tiles, &mut self.hit_tiles);
+            }
+            if self.session.closed.load(Ordering::Acquire) {
+                return;
             }
             // Session-local properties let the live harness assert real DWM
             // registrations and focus geometry, rather than trusting screenshots.
@@ -643,7 +689,7 @@ mod win {
                 property(hwnd, &format!("{prefix}W"), rect.size.w as isize);
                 property(hwnd, &format!("{prefix}H"), rect.size.h as isize);
             }
-            if background_changed {
+            if background_changed && !self.session.closed.load(Ordering::Acquire) {
                 self.background = appearance::background(
                     self.bounds,
                     self.scene.context.workspaces.iter().map(|ws| ws.rect),
@@ -731,6 +777,10 @@ mod win {
         }
         let previous_bounds = (*ptr).bounds;
         (*ptr).update(hwnd);
+        if session.closed.load(Ordering::Acquire) {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
         let bounds = (*ptr).bounds;
         if bounds == previous_bounds {
             return;
@@ -878,6 +928,7 @@ mod win {
             scene,
             bounds,
             thumbnails: HashMap::new(),
+            hit_tiles: Vec::new(),
             hovered: None,
             background: Vec::new(),
             pointer: Default::default(),
@@ -946,7 +997,10 @@ mod win {
                 let x = (l.0 as u16 as i16 as i32) + (*ptr).bounds.loc.x;
                 let y = ((l.0 >> 16) as u16 as i16 as i32) + (*ptr).bounds.loc.y;
                 let scene = (&(*ptr).scene).as_ref();
-                let hit = hit_test(Some(&scene.context), (*ptr).tiles(), x, y);
+                let hit = (*ptr)
+                    .session
+                    .selection_at(Point::new(x, y))
+                    .unwrap_or(OverviewCommand::Close);
                 let mut command = None;
                 match msg {
                     WM_LBUTTONDOWN => {
@@ -969,12 +1023,15 @@ mod win {
                         SetCapture(hwnd);
                     }
                     WM_LBUTTONUP => {
+                        let was_dragging = (*ptr).pointer.dragging_window().is_some();
                         command = (*ptr).pointer.release(Some(&scene.context), x, y);
                         (*ptr).dwell_target = None;
                         let _ = KillTimer(hwnd, DRAG_DWELL);
                         stop_long_press(&mut *ptr, hwnd);
                         let _ = ReleaseCapture();
-                        (*ptr).update(hwnd);
+                        if was_dragging {
+                            (*ptr).update(hwnd);
+                        }
                     }
                     WM_RBUTTONDOWN => {
                         (*ptr).pointer.right_press(x);

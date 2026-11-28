@@ -1,5 +1,7 @@
 //! Hook callbacks only enqueue work. All actions and drag work run on the existing hotkey
 //! message thread; no worker per event, extra input thread, or idle wake-up is needed.
+use crate::overlay::thumbnail_overview::OverviewCommand;
+use crate::utils::Point;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,6 +13,8 @@ use super::Action;
 pub const WM_INPUT_WORK: u32 = WM_USER + 305;
 pub enum Work {
     Action(Action),
+    OverviewAccept(Point),
+    OverviewSelection(OverviewCommand),
     /// A `unified-grid` arrow chord: the two arrow presses were merged into one diagonal
     /// action, so the engine continues from the state the first arrow started on.
     ChordedAction(Action),
@@ -49,6 +53,12 @@ pub fn send_recent(input: super::recent::RecentInput) -> bool {
 }
 pub fn send(action: Action) -> bool {
     enqueue(Work::Action(action))
+}
+pub fn send_overview_accept(point: Point) -> bool {
+    enqueue(Work::OverviewAccept(point))
+}
+pub fn send_overview_selection(command: OverviewCommand) -> bool {
+    enqueue(Work::OverviewSelection(command))
 }
 /// Queue the second half of a `unified-grid` arrow chord.
 pub fn send_chorded(action: Action) -> bool {

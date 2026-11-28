@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info};
 
@@ -806,6 +807,8 @@ pub struct TilingEngine {
     /// See `OverviewState` for the per-workspace Y-offset layout.
     overview: Option<OverviewState>,
     overview_camera: overview::OverviewCamera,
+    /// Lets the keyboard hook gate Enter without taking the engine lock.
+    overview_input_open: Arc<AtomicBool>,
     /// Counts of consecutive `set_window_position` failures per window.
     /// After `MAX_POSITION_FAILURES` attempts the window is auto-floated and
     /// removed from the tile layout so it stops thrashing the Win32 API.
@@ -987,6 +990,7 @@ impl TilingEngine {
             animation: crate::layout::AnimationManager::disabled(),
             overview: None,
             overview_camera: overview::OverviewCamera::default(),
+            overview_input_open: Arc::new(AtomicBool::new(false)),
             failed_position: HashMap::new(),
             last_activated: None,
             os_foreground: None,
@@ -6462,6 +6466,7 @@ impl TilingEngine {
             zoom,
             workspace_offsets,
         });
+        self.overview_input_open.store(true, Ordering::Relaxed);
         crate::a11y::announce_overview(true);
 
         // Banner: show on the focused monitor.  No-op when the global
@@ -6490,19 +6495,22 @@ impl TilingEngine {
         if self.begin_overview_close() {
             return;
         }
-        self.finish_overview_close(backend);
+        self.finish_overview_close(backend, overview::Handoff::WaitForLayout);
     }
 
-    fn finish_overview_close(&mut self, backend: &BackendHandle) {
+    fn finish_overview_close(&mut self, backend: &BackendHandle, handoff: overview::Handoff) {
         if self.overview.take().is_none() {
             return;
         }
+        self.overview_input_open.store(false, Ordering::Relaxed);
         let camera = std::mem::take(&mut self.overview_camera);
         let focused_output = self.monitors.focused_id();
         info!("Exiting overview mode");
         crate::overlay::overview_banner::global_hide();
 
         if let Some(output) = camera.output {
+            // One recovery-file write for the visibility changes across all workspaces.
+            let _hidden_windows = crate::backend::hidden::batch();
             let selected_float = camera.selected_float.filter(|wid| {
                 self.float_location(*wid).is_some() && !self.minimized.contains_key(wid)
             });
@@ -6518,11 +6526,12 @@ impl TilingEngine {
             if let Some(wid) = focus {
                 self.remember_action_focus(wid);
             }
-            let previous = self.overview_native_state(output);
+            let previous = (handoff == overview::Handoff::WaitForLayout
+                && self.thumbnail_overview.is_some())
+            .then(|| self.overview_native_state(output));
 
-            // Stage the ordinary layout under the opaque host. Its closing zoom
-            // has already animated the view, so commit the real HWND geometry
-            // in one layout pass with movement animations and activation deferred.
+            // Stage the ordinary layout in one pass under the opaque host, with
+            // movement animations disabled and activation deferred until handoff.
             let was_preparing = self.transitions.preparing;
             self.transitions.preparing = true;
             self.maintain_empty_workspace(output);
@@ -6546,13 +6555,17 @@ impl TilingEngine {
             self.transitions.preparing = was_preparing;
 
             if let Some(sink) = &self.thumbnail_overview {
-                let changes = self
-                    .overview_native_state(output)
-                    .into_iter()
-                    .filter(|(id, state)| previous.get(id) != Some(state))
-                    .map(|(_, state)| state)
-                    .collect();
-                sink.exit_after_layout(changes);
+                if let Some(previous) = previous {
+                    let changes = self
+                        .overview_native_state(output)
+                        .into_iter()
+                        .filter(|(id, state)| previous.get(id) != Some(state))
+                        .map(|(_, state)| state)
+                        .collect();
+                    sink.exit_after_layout(changes);
+                } else {
+                    sink.exit();
+                }
             }
             if let Some(wid) = selected_float {
                 self.focus_float(wid, backend);
@@ -6573,6 +6586,10 @@ impl TilingEngine {
     /// Check if overview mode is active
     pub fn is_overview(&self) -> bool {
         self.overview.is_some()
+    }
+
+    pub(crate) fn overview_input_state(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.overview_input_open)
     }
 
     /// Get the current overview zoom level (1.0 = normal, <1.0 = zoomed out).
@@ -6662,14 +6679,13 @@ impl TilingEngine {
             .and_then(|m| m.focus_window)
     }
 
-    /// Select the focused window in overview mode and exit overview
+    /// Accept the selected workspace and commit its desktop layout immediately.
     pub fn overview_select(&mut self, backend: &BackendHandle) -> Option<WindowId> {
-        let focused_output = self.monitors.focused_id()?;
-        let focused_wid = self
-            .monitors
-            .get(&focused_output)
-            .and_then(|m| m.focus_window);
-        self.exit_overview(backend);
+        if !self.is_overview() {
+            return None;
+        }
+        let focused_wid = self.monitors.focused().and_then(|m| m.focus_window);
+        self.finish_overview_close(backend, overview::Handoff::Immediate);
         focused_wid
     }
 

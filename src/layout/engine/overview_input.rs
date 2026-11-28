@@ -7,7 +7,7 @@ impl TilingEngine {
     /// Commit the native layout before giving focus to an external shell UI.
     pub(crate) fn dismiss_overview(&mut self, backend: &BackendHandle) {
         if self.is_overview() {
-            self.finish_overview_close(backend);
+            self.finish_overview_close(backend, super::overview::Handoff::WaitForLayout);
         }
     }
 
@@ -22,6 +22,13 @@ impl TilingEngine {
         let Some(output) = self.monitors.focused_id() else {
             return true;
         };
+        self.select_overview_workspace(output, workspace);
+        // Do not hide sources or slide real application HWNDs under the camera.
+        self.apply_layout_for_monitor(output, backend);
+        true
+    }
+
+    pub(super) fn select_overview_workspace(&mut self, output: OutputId, workspace: i32) {
         if self.unified_grid_for(output) {
             // wiri `unified-grid`: a row change inside the zoomed-out view is the same
             // vertical move as in the normal view, so it carries the monitor's one camera
@@ -31,9 +38,6 @@ impl TilingEngine {
         } else if let Some(m) = self.monitors.get_mut(&output) {
             m.switch_workspace(workspace);
         }
-        // Do not hide sources or slide real application HWNDs under the camera.
-        self.apply_layout_for_monitor(output, backend);
-        true
     }
 
     pub(super) fn overview_scroll_view(&mut self, delta: i32, backend: &BackendHandle) {
@@ -183,6 +187,41 @@ mod tests {
         assert_eq!(e.locate_window(WindowId::new(1)).unwrap().1, 1);
         assert_eq!(e.monitors.get(&o).unwrap().active_workspace, 1);
         assert!(e.is_overview());
+    }
+
+    #[test]
+    fn enter_over_a_preview_and_clicking_it_accept_the_same_window_immediately() {
+        for keyboard in [true, false] {
+            let (mut e, output) = engine();
+            let backend = BackendHandle::default_for_test();
+            let sink = MockThumbnailOverview::new();
+            e.install_thumbnail_overview(sink.clone());
+            e.set_animation_notifier(std::sync::Arc::new(tokio::sync::Notify::new()));
+            e.enter_overview(&backend);
+            e.tick_animations_with_backend(60_000, &backend);
+
+            let target = WindowId::new(4);
+            let preview = crate::layout::overview_geometry::intersect(
+                sink.last_dst_rect(target).unwrap(),
+                sink.last_clip(target).unwrap(),
+            )
+            .unwrap();
+            if keyboard {
+                e.overview_select_at(preview.loc, &backend);
+            } else {
+                e.overview_command(
+                    crate::overlay::thumbnail_overview::OverviewCommand::SelectWindow(target),
+                    &backend,
+                );
+            }
+
+            let monitor = e.monitors.get(&output).unwrap();
+            assert_eq!(monitor.active_workspace, 1);
+            assert_eq!(monitor.focus_window, Some(target));
+            assert!(!e.is_overview());
+            assert!(!e.has_active_animations());
+            assert_eq!(sink.exit_calls(), 1);
+        }
     }
     /// The visible 0-based place of the workspace `window` is on.
     fn place_of(e: &TilingEngine, o: OutputId, window: isize) -> usize {

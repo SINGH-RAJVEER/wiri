@@ -403,13 +403,15 @@ overview {
 The overview draws live DWM previews in a horizontal strip for each workspace at the
 configured zoom. Short strips shift fully into view. Longer strips extend off screen
 and can be panned horizontally.
-Applications keep their native size. The opening and closing spring is `animations {
+Applications keep their native size. The overview spring is `animations {
 overview-open-close { ... } }` (it follows `off` and `slowdown`). The host is opaque (previews of
 other applications need that), so an alpha in `backdrop-color` or the shadow colour blends with
 black, not with your wallpaper. In the overview: click a window to focus it, drag it onto a
 workspace or into the gap above, between or below workspaces, use the wheel to change workspace,
-drag with the right button to scroll the view; with a touchscreen the primary finger pans and
-resting on a window picks it up. All normal binds keep working.
+and drag with the right button to scroll the view. Press Enter to open the window or workspace
+under the pointer. With the pointer in a gap or off the overview, Enter confirms the selected
+workspace. These selections switch immediately. On a touchscreen, the primary finger pans
+and resting on a window picks it up. All normal binds keep working.
 
 ### `gestures {}`
 

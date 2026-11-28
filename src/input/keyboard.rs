@@ -3,10 +3,13 @@
 //! inhibition, or releasing its modifiers first. Unbound downs are never captured later.
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use super::Action;
+
+pub(super) const VK_RETURN: u32 = 0x0D;
 
 #[derive(Debug, Clone)]
 pub struct BindOptions {
@@ -129,6 +132,8 @@ pub struct KeyboardEngine {
     down: [bool; 256],
     // Snapshot on the first down: release binds don't depend on modifiers still held.
     captured: HashMap<u32, ((u32, u32), Binding)>,
+    overview_open: Option<Arc<AtomicBool>>,
+    overview_enter_down: bool,
     inhibited: bool,
     /// niri's Latin-key fallback, consulted only when the observed key names no bind.
     latin: Option<std::sync::Arc<dyn super::keylayout::LatinFallback>>,
@@ -144,6 +149,8 @@ impl Default for KeyboardEngine {
             bindings: HashMap::new(),
             down: [false; 256],
             captured: HashMap::new(),
+            overview_open: None,
+            overview_enter_down: false,
             inhibited: false,
             latin: None,
             chord: None,
@@ -152,6 +159,11 @@ impl Default for KeyboardEngine {
     }
 }
 impl KeyboardEngine {
+    pub(crate) fn set_overview_state(&mut self, open: Arc<AtomicBool>) {
+        self.overview_open = Some(open);
+        self.overview_enter_down = false;
+    }
+
     /// Install (or clear) the Latin-key fallback.  Called at startup and on every hotkey
     /// reload; never per keystroke.
     pub fn set_latin_fallback(
@@ -277,6 +289,10 @@ impl KeyboardEngine {
             return false;
         };
         *slot = pressed;
+        if vk == VK_RETURN && self.overview_enter_down {
+            self.overview_enter_down = pressed;
+            return true;
+        }
         if pressed {
             self.captured.contains_key(&vk)
         } else {
@@ -307,6 +323,30 @@ impl KeyboardEngine {
         *slot = pressed;
         if modifier(vk) != 0 {
             return Decision::default();
+        }
+        if vk == VK_RETURN {
+            if self.overview_enter_down {
+                self.overview_enter_down = pressed;
+                return Decision {
+                    consume: true,
+                    ..Default::default()
+                };
+            }
+            if pressed
+                && !repeat
+                && self.modifiers() == 0
+                && self
+                    .overview_open
+                    .as_ref()
+                    .is_some_and(|open| open.load(Ordering::Relaxed))
+            {
+                self.overview_enter_down = true;
+                return Decision {
+                    consume: true,
+                    action: Some(Action::OverviewSelect),
+                    ..Default::default()
+                };
+            }
         }
         if !pressed {
             if let Some((key, mut b)) = self.captured.remove(&vk) {
@@ -806,6 +846,37 @@ mod tests {
         assert!(!e.event(0x1B, true, t).consume);
         assert!(!e.event(0x1B, false, t).consume);
     }
+
+    #[test]
+    fn overview_enter_owns_only_a_fresh_unmodified_press_through_release() {
+        let mut e = KeyboardEngine::default();
+        let overview_open = Arc::new(AtomicBool::new(false));
+        e.set_overview_state(overview_open.clone());
+        e.configure(&[(MOD_CTRL, VK_RETURN, Action::Refresh)], &HashMap::new());
+        let t = Instant::now();
+
+        assert!(!e.event(VK_RETURN, true, t).consume);
+        overview_open.store(true, Ordering::Relaxed);
+        assert!(!e.event(VK_RETURN, true, t).consume);
+        assert!(!e.event(VK_RETURN, false, t).consume);
+
+        e.event(0xA2, true, t);
+        assert_eq!(e.event(VK_RETURN, true, t).action, Some(Action::Refresh));
+        e.event(VK_RETURN, false, t);
+        e.event(0xA2, false, t);
+
+        let press = e.event(VK_RETURN, true, t);
+        assert!(press.consume);
+        assert_eq!(press.action, Some(Action::OverviewSelect));
+        overview_open.store(false, Ordering::Relaxed);
+        let repeat = e.event(VK_RETURN, true, t);
+        assert!(repeat.consume);
+        assert!(repeat.action.is_none());
+        assert!(e.modal_event(VK_RETURN, false));
+        assert!(!e.event(VK_RETURN, true, t).consume);
+        assert!(!e.event(VK_RETURN, false, t).consume);
+    }
+
     #[test]
     fn fallback_obeys_cooldown_and_never_fires_release_bind() {
         let t = Instant::now();

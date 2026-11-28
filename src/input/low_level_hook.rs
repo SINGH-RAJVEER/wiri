@@ -508,6 +508,16 @@ unsafe extern "system" fn keyboard_hook_callback(
     if let Some(action) = decision.action {
         if decision.chorded {
             crate::input::dispatch::send_chorded(action);
+        } else if vk == super::keyboard::VK_RETURN
+            && mods == 0
+            && action == super::Action::OverviewSelect
+        {
+            let mut cursor = POINT::default();
+            if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor).is_ok() {
+                crate::input::dispatch::send_overview_accept(Point::new(cursor.x, cursor.y));
+            } else {
+                crate::input::dispatch::send(action);
+            }
         } else {
             crate::input::dispatch::send(action);
         }

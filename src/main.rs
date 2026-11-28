@@ -432,7 +432,15 @@ async fn run() -> Result<()> {
         let weak_engine = Arc::downgrade(&engine);
         let overview_backend = backend.handle();
         overview_host.set_handler(Arc::new(move |command| {
-            if let Some(engine) = weak_engine.upgrade() {
+            use wiri::overlay::thumbnail_overview::OverviewCommand;
+            if matches!(
+                command,
+                OverviewCommand::SelectWindow(_) | OverviewCommand::SelectWorkspace(_)
+            ) {
+                // Keep the host's message pump free to dismiss the overlay even
+                // while Windows is activating the selected application.
+                wiri::input::dispatch::send_overview_selection(command);
+            } else if let Some(engine) = weak_engine.upgrade() {
                 engine.write().overview_command(command, &overview_backend);
             }
         }));

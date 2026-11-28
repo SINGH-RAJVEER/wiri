@@ -34,6 +34,12 @@ impl OverviewCamera {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Handoff {
+    WaitForLayout,
+    Immediate,
+}
+
 /// The monitor's workspaces as one vertical stack in visible order, centred on the
 /// camera's fractional workspace index. Pure: the host paints it, the pointer
 /// hit-tests it, drag-and-drop targets it and the engine lays tiles out inside it,
@@ -231,7 +237,7 @@ impl TilingEngine {
             }
         }
         if self.overview_camera.closing && !self.overview_close_animating() {
-            self.finish_overview_close(backend);
+            self.finish_overview_close(backend, Handoff::WaitForLayout);
         }
     }
 
@@ -316,6 +322,8 @@ impl TilingEngine {
             zoom: 1.0,
             workspace_offsets: Vec::new(),
         });
+        self.overview_input_open
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         crate::a11y::announce_overview(true);
         self.overview_camera.output = Some(output);
         // Open centred on the focused workspace: niri computes the stack from the
@@ -511,32 +519,89 @@ impl TilingEngine {
         .map(|ws| (output, ws.id))
     }
 
+    pub(crate) fn overview_select_at(&mut self, point: Point, backend: &BackendHandle) {
+        if !self.is_overview() {
+            return;
+        }
+        let selection = self
+            .thumbnail_overview
+            .as_ref()
+            .and_then(|sink| sink.selection_at(point));
+        if let Some(command) = selection {
+            if self.accept_overview_target(command, backend) {
+                return;
+            }
+        }
+        self.overview_select(backend);
+    }
+
+    fn accept_overview_target(
+        &mut self,
+        command: OverviewCommand,
+        backend: &BackendHandle,
+    ) -> bool {
+        match command {
+            OverviewCommand::SelectWindow(wid) => {
+                if self.minimized.contains_key(&wid) {
+                    return false;
+                }
+                if let Some((output, workspace)) = self.float_location(wid) {
+                    self.monitors.set_focused(output);
+                    if self
+                        .monitors
+                        .get(&output)
+                        .is_some_and(|m| m.active_workspace != workspace)
+                    {
+                        self.select_overview_workspace(output, workspace);
+                    }
+                    self.overview_camera.selected_float = Some(wid);
+                } else if let Some((output, workspace, _)) = self.locate_window(wid) {
+                    self.monitors.set_focused(output);
+                    if let Some(monitor) = self.monitors.get_mut(&output) {
+                        if monitor.active_workspace != workspace {
+                            monitor.switch_workspace(workspace);
+                        }
+                        monitor.set_focus(wid);
+                    }
+                } else {
+                    return false;
+                }
+            }
+            OverviewCommand::SelectWorkspace(workspace) => {
+                let Some(output) = self
+                    .overview_camera
+                    .output
+                    .or_else(|| self.monitors.focused_id())
+                else {
+                    return false;
+                };
+                let Some(monitor) = self.monitors.get(&output) else {
+                    return false;
+                };
+                if !monitor.workspaces.contains_key(&workspace) {
+                    return false;
+                }
+                if monitor.active_workspace != workspace {
+                    self.select_overview_workspace(output, workspace);
+                }
+                self.monitors.set_focused(output);
+            }
+            _ => return false,
+        }
+        // The native commit can use the target directly without painting another
+        // thumbnail frame or panning the camera to the target first.
+        self.finish_overview_close(backend, Handoff::Immediate);
+        true
+    }
+
     /// Called by the session-local host, never while holding a host mutex.
     pub fn overview_command(&mut self, command: OverviewCommand, backend: &BackendHandle) {
         if !self.is_overview() || self.overview_camera.closing {
             return;
         }
         match command {
-            OverviewCommand::SelectWindow(wid) => {
-                if let Some((output, workspace)) = self.float_location(wid) {
-                    self.monitors.set_focused(output);
-                    self.switch_workspace_in_overview(workspace, backend);
-                    self.overview_camera.selected_float = Some(wid);
-                    self.exit_overview(backend);
-                } else if let Some((output, ws, _)) = self.locate_window(wid) {
-                    self.monitors.set_focused(output);
-                    if let Some(m) = self.monitors.get_mut(&output) {
-                        m.switch_workspace(ws);
-                        m.set_focus(wid);
-                    }
-                    self.exit_overview(backend);
-                }
-            }
-            OverviewCommand::SelectWorkspace(ws) => {
-                if let Some(m) = self.monitors.focused_mut() {
-                    m.switch_workspace(ws);
-                }
-                self.exit_overview(backend);
+            OverviewCommand::SelectWindow(_) | OverviewCommand::SelectWorkspace(_) => {
+                self.accept_overview_target(command, backend);
             }
             OverviewCommand::Close => self.exit_overview(backend),
             OverviewCommand::ActivateWorkspace(ws) => {

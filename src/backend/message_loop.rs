@@ -739,6 +739,8 @@ impl MessageLoop {
         let touchpad_enabled = crate::input::pointer_settings::touchpad_active(touchpad_enabled);
         crate::input::touchpad::configure(touchpad_enabled, engine.clone(), backend_handle.clone());
         crate::input::hot_corner::initialize(engine.clone(), backend_handle.clone(), hwnd);
+        let overview_open = engine.read().overview_input_state();
+        keyboard::ENGINE.lock().set_overview_state(overview_open);
         let mut hook_active = false;
         match crate::input::start_keyboard_hook() {
             Ok(()) => hook_active = true,
@@ -844,6 +846,14 @@ impl MessageLoop {
                             crate::input::dispatch::Work::Action(action) => {
                                 info!("KEYHOOK -> {:?}", action);
                                 execute_action(&action, &engine, &backend_handle, &quit_tx);
+                            }
+                            crate::input::dispatch::Work::OverviewAccept(point) => {
+                                let _state_changed = crate::ipc::StateChangeGuard;
+                                engine.write().overview_select_at(point, &backend_handle);
+                            }
+                            crate::input::dispatch::Work::OverviewSelection(command) => {
+                                let _state_changed = crate::ipc::StateChangeGuard;
+                                engine.write().overview_command(command, &backend_handle);
                             }
                             crate::input::dispatch::Work::ChordedAction(action) => {
                                 // wiri `unified-grid` rule 5: continue from the state the
@@ -1062,6 +1072,11 @@ pub(crate) fn perform_action_on(
 ) {
     // Event-stream clients are told what the action did to the windows and workspaces.
     let _state_changed = crate::ipc::StateChangeGuard;
+    if let Action::OverviewSelect = action {
+        // Accept the overview's selection before consulting the old native foreground.
+        engine.write().overview_select(backend);
+        return;
+    }
     engine.write().cancel_composited_transitions(backend);
     if let Action::System(system) = action {
         let result = match system {
@@ -1174,8 +1189,8 @@ pub(crate) fn perform_action_on(
     }
 
     match action {
-        Action::System(_) => {
-            unreachable!("system actions dispatched before layout target resolution")
+        Action::System(_) | Action::OverviewSelect => {
+            unreachable!("action dispatched before layout target resolution")
         }
         Action::LayoutFocus(action) => engine.write().focus_layout_action(action, backend),
         Action::WorkspaceAction(action) => engine.write().workspace_layout_action(action, backend),
@@ -1301,9 +1316,6 @@ pub(crate) fn perform_action_on(
             } else {
                 engine.write().focus_right(backend);
             }
-        }
-        Action::OverviewSelect => {
-            engine.write().overview_select(backend);
         }
         Action::Maximize => {
             // wiri's older `maximize`: the window fills the work area.  It is the engine's
@@ -1992,6 +2004,70 @@ mod tests {
         assert_eq!(sink.enter_calls(), 1);
         assert_eq!(sink.exit_calls(), 0);
         assert!(!engine.read().has_active_animations());
+    }
+
+    #[test]
+    fn overview_enter_accepts_the_selected_workspace_during_a_pan() {
+        use crate::backend::{WindowInfo, WindowState};
+        use crate::overlay::MockThumbnailOverview;
+        use crate::utils::{OutputId, Rect};
+
+        let output = OutputId::from_name("overview-enter");
+        let backend = BackendHandle::default_for_test();
+        let mut e = TilingEngine::new(Default::default());
+        e.register_monitor(
+            output,
+            Rect::new(0, 0, 1366, 768),
+            Rect::new(0, 0, 1366, 728),
+        );
+        let old_foreground = -1000;
+        e.add_window(
+            WindowInfo {
+                hwnd: old_foreground,
+                title: "Old foreground".into(),
+                class_name: "TestWindow".into(),
+                process_id: 1,
+                bounds: Rect::new(0, 0, 500, 400),
+                state: WindowState::Normal,
+                is_visible: true,
+            },
+            &backend,
+        );
+        assert!(e
+            .managed_window_for(old_foreground, old_foreground)
+            .is_some());
+        let sink = MockThumbnailOverview::new();
+        e.install_thumbnail_overview(sink.clone());
+        e.update_animation_settings(true, 200, Default::default());
+        e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
+
+        let mut keys = keyboard::KeyboardEngine::default();
+        keys.set_overview_state(e.overview_input_state());
+        e.enter_overview(&backend);
+        e.tick_animations_with_backend(60_000, &backend);
+        let monitor = e.monitors().focused().unwrap();
+        let selected = monitor
+            .workspace_next_to(monitor.active_workspace, true)
+            .unwrap();
+        e.switch_workspace(selected, &backend);
+        assert!(e.has_active_animations());
+
+        let press = keys.event(0x0D, true, std::time::Instant::now());
+        assert!(press.consume);
+        let engine = Arc::new(parking_lot::RwLock::new(e));
+        perform_action_on(
+            &press.action.unwrap(),
+            &engine,
+            &backend,
+            &Arc::new(Mutex::new(None)),
+            Some(old_foreground),
+        );
+
+        let e = engine.read();
+        assert_eq!(e.monitors().focused().unwrap().active_workspace, selected);
+        assert!(!e.is_overview());
+        assert!(!e.has_active_animations());
+        assert_eq!(sink.exit_calls(), 1);
     }
 
     #[test]
