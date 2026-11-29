@@ -1,4 +1,4 @@
-//! Opt-in, event-driven clipping of a foreign HWND to four circular CSS corners.
+//! Event-driven clipping of a foreign HWND to its output and optional CSS corners.
 //!
 //! Integration: add `mod native_clip;` and a default-initialized
 //! `native_clips: native_clip::ClipState` to the engine. Call `sync` after placement,
@@ -35,18 +35,21 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use tracing::warn;
-use windows::Win32::Foundation::{GetLastError, SetLastError, BOOL, HWND, RECT, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, BOOL, HANDLE, HWND, RECT, WIN32_ERROR,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, ExtCreateRegion, GetRegionData, GetWindowRgn,
     SetWindowRgn, HGDIOBJ, HRGN, RGNDATA, RGN_AND,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow, GWL_EXSTYLE,
-    WS_EX_LAYOUTRTL,
+    GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
+    IsWindow, RemovePropW, SetPropW, GWL_EXSTYLE, WS_EX_LAYOUTRTL,
 };
 
 use crate::utils::{Rect, WindowId};
@@ -64,6 +67,13 @@ pub(super) struct ClipState {
     book: ClipBook<Win32Regions>,
 }
 
+/// An output crop in native window-local coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ViewportMask {
+    Empty,
+    Area(Rect),
+}
+
 impl ClipState {
     /// `corners` are TL/TR/BR/BL in physical pixels, already DPI-scaled by the
     /// caller. None removes the request; Some([0.; 4]) is a rectangular clip.
@@ -76,6 +86,18 @@ impl ClipState {
         corners: Option<[f32; 4]>,
     ) -> bool {
         self.book.sync(window, visible, corners)
+    }
+
+    pub(super) fn sync_viewport(
+        &mut self,
+        window: WindowId,
+        observed: Rect,
+        visible: Rect,
+        corners: Option<[f32; 4]>,
+        mask: ViewportMask,
+    ) -> bool {
+        self.book
+            .sync_request(window, visible, corners, Some((observed, mask)))
     }
 
     /// Restore the pre-request region. Keep its snapshot on failure for retry.
@@ -104,7 +126,7 @@ impl Drop for ClipState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct WindowOwner {
     process: u32,
     thread: u32,
@@ -151,6 +173,8 @@ impl Bounds {
 struct ClipKey {
     bounds: Bounds,
     corners: [f64; 4],
+    viewport: Option<ViewportMask>,
+    rounded: bool,
 }
 
 impl ClipKey {
@@ -158,6 +182,8 @@ impl ClipKey {
         Ok(Self {
             bounds,
             corners: fit_corners(bounds.width(), bounds.height(), corners)?,
+            viewport: None,
+            rounded: true,
         })
     }
 }
@@ -272,13 +298,26 @@ trait RegionApi {
     type Snapshot;
     fn owner(&mut self, window: WindowId) -> Result<Option<WindowOwner>>;
     fn measure(&mut self, window: WindowId, visible: Rect, corners: [f32; 4]) -> Result<ClipKey>;
+    fn observe(&self, _window: WindowId) -> Option<Rect> {
+        None
+    }
     fn snapshot(&mut self, window: WindowId, owner: WindowOwner) -> Result<Self::Snapshot>;
+    fn persist(
+        &self,
+        _window: WindowId,
+        _owner: WindowOwner,
+        _original: &Self::Snapshot,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn forget(&self, _window: WindowId) {}
     fn apply(
         &mut self,
         window: WindowId,
         owner: WindowOwner,
         key: ClipKey,
         original: &Self::Snapshot,
+        expected_frame: Option<Rect>,
     ) -> Result<()>;
     fn restore(
         &mut self,
@@ -292,6 +331,7 @@ struct ClipEntry<S> {
     owner: WindowOwner,
     original: S,
     applied: Option<ClipKey>,
+    durable: bool,
 }
 
 struct ClipBook<A: RegionApi> {
@@ -310,12 +350,22 @@ impl<A: RegionApi + Default> Default for ClipBook<A> {
 
 impl<A: RegionApi> ClipBook<A> {
     fn sync(&mut self, window: WindowId, visible: Rect, corners: Option<[f32; 4]>) -> bool {
-        let Some(corners) = corners else {
+        self.sync_request(window, visible, corners, None)
+    }
+
+    fn sync_request(
+        &mut self,
+        window: WindowId,
+        visible: Rect,
+        corners: Option<[f32; 4]>,
+        viewport: Option<(Rect, ViewportMask)>,
+    ) -> bool {
+        if corners.is_none() && viewport.is_none() {
             return self.remove(window);
-        };
+        }
         let result = (|| -> Result<()> {
             let Some(owner) = self.api.owner(window)? else {
-                self.entries.remove(&window);
+                self.discard(window);
                 bail!("window no longer exists");
             };
             if self
@@ -324,18 +374,51 @@ impl<A: RegionApi> ClipBook<A> {
                 .is_some_and(|entry| entry.owner != owner)
             {
                 // Never restore a snapshot onto a different process/thread's HWND.
-                self.entries.remove(&window);
+                self.discard(window);
                 warn!(%window, "native clip discarded a stale HWND snapshot");
             }
-            let key = self.api.measure(window, visible, corners)?;
+            let mut key = if let Some(corners) = corners {
+                self.api.measure(window, visible, corners)?
+            } else {
+                let (observed, _) = viewport.unwrap();
+                let bounds = Bounds::checked(0, 0, observed.size.w.into(), observed.size.h.into())?;
+                let mut key = ClipKey::new(bounds, [0.0; 4])?;
+                key.rounded = false;
+                key
+            };
+            if let Some((observed, mask)) = viewport {
+                ensure!(
+                    self.api.observe(window) == Some(observed),
+                    "window moved before viewport clipping"
+                );
+                key.viewport = Some(mask);
+            }
+            let expected_frame = viewport.map(|(observed, _)| observed);
             if let Some(entry) = self.entries.get_mut(&window) {
+                if key.viewport.is_some() && !entry.durable {
+                    self.api.persist(window, owner, &entry.original)?;
+                    entry.durable = true;
+                }
                 if entry.applied != Some(key) {
-                    self.api.apply(window, owner, key, &entry.original)?;
+                    self.api
+                        .apply(window, owner, key, &entry.original, expected_frame)?;
                     entry.applied = Some(key);
                 }
             } else {
                 let original = self.api.snapshot(window, owner)?;
-                self.api.apply(window, owner, key, &original)?;
+                let durable = key.viewport.is_some();
+                if durable {
+                    self.api.persist(window, owner, &original)?;
+                }
+                if let Err(err) = self
+                    .api
+                    .apply(window, owner, key, &original, expected_frame)
+                {
+                    if durable {
+                        self.api.forget(window);
+                    }
+                    return Err(err);
+                }
                 // In particular, a failed first SetWindowRgn must not leave a
                 // stale snapshot or claim we are managing a region we never set.
                 self.entries.insert(
@@ -344,6 +427,7 @@ impl<A: RegionApi> ClipBook<A> {
                         owner,
                         original,
                         applied: Some(key),
+                        durable,
                     },
                 );
             }
@@ -354,6 +438,16 @@ impl<A: RegionApi> ClipBook<A> {
             return false;
         }
         true
+    }
+
+    fn discard(&mut self, window: WindowId) {
+        if self
+            .entries
+            .remove(&window)
+            .is_some_and(|entry| entry.durable)
+        {
+            self.api.forget(window);
+        }
     }
 
     fn remove(&mut self, window: WindowId) -> bool {
@@ -371,7 +465,7 @@ impl<A: RegionApi> ClipBook<A> {
         })();
         match result {
             Ok(()) => {
-                self.entries.remove(&window);
+                self.discard(window);
                 true
             }
             Err(error) => {
@@ -395,6 +489,7 @@ impl<A: RegionApi> ClipBook<A> {
 
 /// Aligned, process-independent RGNDATA. Keeping bytes rather than HRGNs in the
 /// engine avoids any Send/Sync assertion about Windows GDI handle wrappers.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RegionData {
     words: Vec<u32>,
 }
@@ -456,6 +551,20 @@ impl RegionData {
     }
 
     fn create_region(&self) -> Result<OwnedRegion> {
+        ensure!(
+            self.words.len() >= HEADER_WORDS,
+            "region header is incomplete"
+        );
+        let count = self.words[2] as usize;
+        ensure!(
+            self.words[0] as usize == HEADER_WORDS * 4
+                && self.words[1] == 1
+                && count == (self.words.len() - HEADER_WORDS) / 4
+                && self.words.len() == HEADER_WORDS + count * 4
+                && self.words[3] as usize == count * size_of::<RECT>()
+                && self.words.len() <= MAX_REGION_BYTES / 4,
+            "invalid region data"
+        );
         if self.words[2] == 0 {
             // Preserve an explicit NULLREGION; it is not a request to remove it.
             return OwnedRegion::new(unsafe { CreateRectRgn(0, 0, 0, 0) }, "CreateRectRgn");
@@ -501,10 +610,96 @@ impl Drop for OwnedRegion {
 }
 
 #[derive(Default)]
-struct Win32Regions;
+struct Win32Regions {
+    #[cfg(test)]
+    test_journal_dir: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedRegion {
+    window: isize,
+    owner: WindowOwner,
+    marker: u32,
+    original: Option<RegionData>,
+}
+
+const RECOVERY_MARKER: windows::core::PCWSTR = windows::core::w!("Wiri.NativeViewportRegion");
+
+fn journal_dir() -> Option<PathBuf> {
+    crate::backend::hidden::default_path().map(|path| path.with_file_name("native-regions"))
+}
+
+fn journal_path(directory: &Path, window: WindowId) -> PathBuf {
+    directory.join(format!("{:x}.json", window.as_isize()))
+}
+
+fn marker_handle(marker: u32) -> HANDLE {
+    HANDLE(marker as usize as *mut std::ffi::c_void)
+}
+
+/// Restore a mask left by a previous process before enumerating the desktop.
+pub(super) fn recover_viewport_regions() {
+    if let Some(directory) = journal_dir() {
+        recover_from(&directory);
+    }
+}
+
+fn recover_from(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut api = Win32Regions::default();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let result = (|| -> Result<()> {
+            use std::io::Read;
+            let mut text = String::new();
+            let limit = (3 * MAX_REGION_BYTES + 1024) as u64;
+            std::fs::File::open(&path)?
+                .take(limit)
+                .read_to_string(&mut text)?;
+            let saved: SavedRegion = serde_json::from_str(&text)?;
+            let window = WindowId::new(saved.window);
+            ensure!(
+                journal_path(directory, window) == path,
+                "region journal filename mismatch"
+            );
+            // A window property disappears with its HWND. Checking it in addition
+            // to the owner prevents a recycled handle from receiving an old mask.
+            if saved.marker != 0
+                && unsafe { GetPropW(hwnd(window), RECOVERY_MARKER) } == marker_handle(saved.marker)
+                && api.owner(window)? == Some(saved.owner)
+            {
+                api.restore(window, saved.owner, &saved.original)?;
+                unsafe {
+                    let _ = RemovePropW(hwnd(window), RECOVERY_MARKER);
+                }
+            }
+            std::fs::remove_file(&path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            warn!(path = %path.display(), %error, "could not recover the original window region");
+        }
+    }
+}
 
 fn hwnd(window: WindowId) -> HWND {
     HWND(window.as_isize() as *mut std::ffi::c_void)
+}
+
+pub(super) fn observe_frame(window: WindowId) -> Option<Rect> {
+    let mut frame = RECT::default();
+    unsafe { GetWindowRect(hwnd(window), &mut frame) }.ok()?;
+    Some(Rect::new(
+        frame.left,
+        frame.top,
+        u32::try_from(frame.right.checked_sub(frame.left)?).ok()?,
+        u32::try_from(frame.bottom.checked_sub(frame.top)?).ok()?,
+    ))
 }
 
 fn last_error(operation: &'static str) -> anyhow::Error {
@@ -512,6 +707,14 @@ fn last_error(operation: &'static str) -> anyhow::Error {
 }
 
 impl Win32Regions {
+    fn journal_path(&self, window: WindowId) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(directory) = &self.test_journal_dir {
+            return Some(journal_path(directory, window));
+        }
+        journal_dir().map(|directory| journal_path(&directory, window))
+    }
+
     fn check_owner(&mut self, window: WindowId, expected: WindowOwner) -> Result<()> {
         ensure!(
             self.owner(window)? == Some(expected),
@@ -562,6 +765,10 @@ impl Win32Regions {
     }
 
     fn install(window: WindowId, mut region: Option<OwnedRegion>) -> Result<()> {
+        ensure!(
+            !unsafe { IsHungAppWindow(hwnd(window)) }.as_bool(),
+            "window is not responding"
+        );
         unsafe {
             SetLastError(WIN32_ERROR(0));
         }
@@ -597,6 +804,10 @@ impl RegionApi for Win32Regions {
         ClipKey::new(Self::bounds(window, visible)?, corners)
     }
 
+    fn observe(&self, window: WindowId) -> Option<Rect> {
+        observe_frame(window)
+    }
+
     fn snapshot(&mut self, window: WindowId, owner: WindowOwner) -> Result<Self::Snapshot> {
         self.check_owner(window, owner)?;
         Self::check_layout(window)?;
@@ -618,14 +829,84 @@ impl RegionApi for Win32Regions {
         }
     }
 
+    fn persist(
+        &self,
+        window: WindowId,
+        owner: WindowOwner,
+        original: &Self::Snapshot,
+    ) -> Result<()> {
+        let path = self
+            .journal_path(window)
+            .ok_or_else(|| anyhow!("native region journal path missing"))?;
+        ensure!(
+            !path.try_exists()?,
+            "previous native region journal still pending"
+        );
+        let marker = std::process::id();
+        let saved = SavedRegion {
+            window: window.as_isize(),
+            owner,
+            marker,
+            original: original.clone(),
+        };
+        crate::backend::hidden::write_atomic(&path, &serde_json::to_string(&saved)?)?;
+        if let Err(error) =
+            unsafe { SetPropW(hwnd(window), RECOVERY_MARKER, marker_handle(marker)) }
+        {
+            let _ = std::fs::remove_file(path);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn forget(&self, window: WindowId) {
+        if unsafe { GetPropW(hwnd(window), RECOVERY_MARKER) } == marker_handle(std::process::id()) {
+            unsafe {
+                let _ = RemovePropW(hwnd(window), RECOVERY_MARKER);
+            }
+        }
+        if let Some(path) = self.journal_path(window) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn apply(
         &mut self,
         window: WindowId,
         owner: WindowOwner,
         key: ClipKey,
         original: &Self::Snapshot,
+        expected_frame: Option<Rect>,
     ) -> Result<()> {
-        let mut region = RegionData::rectangles(&scan_rectangles(key)?)?.create_region()?;
+        let viewport_region = if let Some(mask) = key.viewport {
+            let crop = match mask {
+                ViewportMask::Empty => unsafe { CreateRectRgn(0, 0, 0, 0) },
+                ViewportMask::Area(rect) => {
+                    let crop = Bounds::checked(
+                        rect.loc.x.into(),
+                        rect.loc.y.into(),
+                        rect.right().into(),
+                        rect.bottom().into(),
+                    )?;
+                    unsafe { CreateRectRgn(crop.left, crop.top, crop.right, crop.bottom) }
+                }
+            };
+            Some(OwnedRegion::new(crop, "CreateRectRgn")?)
+        } else {
+            None
+        };
+        let mut region = if let Some(crop) = viewport_region {
+            if key.rounded {
+                let mut rounded =
+                    RegionData::rectangles(&scan_rectangles(key)?)?.create_region()?;
+                rounded.intersect(&crop)?;
+                rounded
+            } else {
+                crop
+            }
+        } else {
+            RegionData::rectangles(&scan_rectangles(key)?)?.create_region()?
+        };
         if let Some(original) = original {
             // Narrow the application's shape; never expose pixels it excluded.
             region.intersect(&original.create_region()?)?;
@@ -635,10 +916,18 @@ impl RegionApi for Win32Regions {
         // Geometry construction can take time. Do not knowingly install a stale
         // mask if an asynchronous/native resize completed in the meantime.
         let size = Rect::new(0, 0, key.bounds.width(), key.bounds.height());
-        ensure!(
-            Self::bounds(window, size)? == key.bounds,
-            "window frame changed before SetWindowRgn"
-        );
+        if key.rounded {
+            ensure!(
+                Self::bounds(window, size)? == key.bounds,
+                "window frame changed before SetWindowRgn"
+            );
+        }
+        if let Some(expected) = expected_frame {
+            ensure!(
+                observe_frame(window) == Some(expected),
+                "window frame changed before SetWindowRgn"
+            );
+        }
         Self::install(window, Some(region))
     }
 
@@ -807,6 +1096,9 @@ mod tests {
         fail_snapshot: bool,
         fail_apply: bool,
         fail_restore: bool,
+        observed: Option<Rect>,
+        journal: Vec<&'static str>,
+        fail_persist: bool,
     }
 
     impl RegionApi for FakeRegions {
@@ -823,10 +1115,17 @@ mod tests {
                 corners,
             )
         }
+        fn observe(&self, _: WindowId) -> Option<Rect> {
+            self.observed
+        }
         fn snapshot(&mut self, _: WindowId, _: WindowOwner) -> Result<Self::Snapshot> {
             self.snapshots += 1;
             ensure!(!self.fail_snapshot, "snapshot denied");
             Ok(self.original.clone())
+        }
+        fn persist(&self, _: WindowId, _: WindowOwner, _: &Self::Snapshot) -> Result<()> {
+            ensure!(!self.fail_persist, "journal unavailable");
+            Ok(())
         }
         fn apply(
             &mut self,
@@ -834,8 +1133,10 @@ mod tests {
             _: WindowOwner,
             _: ClipKey,
             _: &Self::Snapshot,
+            _: Option<Rect>,
         ) -> Result<()> {
             self.applications += 1;
+            self.journal.push("apply");
             ensure!(!self.fail_apply, "SetWindowRgn denied");
             Ok(())
         }
@@ -845,10 +1146,182 @@ mod tests {
             _: WindowOwner,
             original: &Self::Snapshot,
         ) -> Result<()> {
+            self.journal.push("restore");
             self.restorations.push((window, original.clone()));
             ensure!(!self.fail_restore, "restore denied");
             Ok(())
         }
+    }
+
+    #[test]
+    fn viewport_clip_reuses_the_original_corner_snapshot_through_empty_masks() {
+        let id = WindowId::new(1);
+        let visible = Rect::new(20, 30, 100, 80);
+        let observed = Rect::new(12, 30, 116, 88);
+        let mut state = ClipBook::<FakeRegions>::default();
+        state.api.observed = Some(observed);
+        state.api.original = Some(vec![1, 4, 9]);
+        let corners = Some([8.0, 4.0, 2.0, 0.0]);
+        assert!(state.sync(id, visible, corners));
+        assert!(state.sync_request(id, visible, corners, Some((observed, ViewportMask::Empty))));
+        assert!(state.entries[&id].durable);
+        assert_eq!(
+            state.entries[&id].applied.unwrap().viewport,
+            Some(ViewportMask::Empty)
+        );
+        assert!(state.sync_request(id, visible, None, Some((observed, ViewportMask::Empty))));
+        assert!(state.sync(id, visible, corners));
+        assert_eq!(state.api.snapshots, 1);
+        assert!(state.remove(id));
+        assert_eq!(state.api.restorations, vec![(id, Some(vec![1, 4, 9]))]);
+    }
+
+    #[test]
+    fn crop_is_never_installed_without_a_recovery_record() {
+        let window = WindowId::new(1);
+        let frame = Rect::new(0, 0, 100, 80);
+        let mut state = ClipBook::<FakeRegions>::default();
+        state.api.observed = Some(frame);
+        state.api.fail_persist = true;
+        assert!(!state.sync_request(window, frame, None, Some((frame, ViewportMask::Empty))));
+        assert!(state.api.journal.is_empty());
+        assert!(state.entries.is_empty());
+
+        state.api.fail_persist = false;
+        let stale = Rect::new(20, 0, 100, 80);
+        assert!(!state.sync_request(window, frame, None, Some((stale, ViewportMask::Empty))));
+        assert!(state.api.journal.is_empty());
+        assert!(state.sync_request(window, frame, None, Some((frame, ViewportMask::Empty))));
+        assert_eq!(state.api.journal, vec!["apply"]);
+        assert!(state.remove(window));
+        assert_eq!(state.api.journal, vec!["apply", "restore"]);
+    }
+
+    #[test]
+    fn native_region_intersection_preserves_the_application_shape() {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::Graphics::Gdi::PtInRegion;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HMENU, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+
+        // An invisible window owned by this test process never takes desktop focus.
+        let window = TestWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                120,
+                80,
+                HWND::default(),
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )
+            .unwrap()
+        });
+        let id = WindowId::new(window.0 .0 as isize);
+        let mut api = Win32Regions::default();
+        let owner = api.owner(id).unwrap().unwrap();
+        let original =
+            OwnedRegion::new(unsafe { CreateRectRgn(5, 3, 95, 72) }, "CreateRectRgn").unwrap();
+        Win32Regions::install(id, Some(original)).unwrap();
+        let snapshot = api.snapshot(id, owner).unwrap();
+        let frame = observe_frame(id).unwrap();
+        let mut key = ClipKey::new(
+            Bounds::checked(0, 0, frame.size.w.into(), frame.size.h.into()).unwrap(),
+            [0.0; 4],
+        )
+        .unwrap();
+        key.rounded = false;
+        key.viewport = Some(ViewportMask::Area(Rect::new(40, 0, 60, 80)));
+        api.apply(id, owner, key, &snapshot, Some(frame)).unwrap();
+        let actual =
+            OwnedRegion::new(unsafe { CreateRectRgn(0, 0, 0, 0) }, "CreateRectRgn").unwrap();
+        assert_ne!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 0);
+        assert!(!unsafe { PtInRegion(actual.0, 39, 20) }.as_bool());
+        assert!(unsafe { PtInRegion(actual.0, 40, 20) }.as_bool());
+        assert!(!unsafe { PtInRegion(actual.0, 95, 20) }.as_bool());
+        key.viewport = Some(ViewportMask::Empty);
+        api.apply(id, owner, key, &snapshot, Some(frame)).unwrap();
+        assert_eq!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 1);
+        api.restore(id, owner, &snapshot).unwrap();
+        assert_ne!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 0);
+        assert!(unsafe { PtInRegion(actual.0, 5, 20) }.as_bool());
+        assert!(!unsafe { PtInRegion(actual.0, 95, 20) }.as_bool());
+
+        use super::super::{scroll_viewport::Placement, BackendHandle, TilingEngine};
+        use crate::utils::OutputId;
+        let dir = std::env::temp_dir().join(format!(
+            "wiri-viewport-test-{}-{:x}",
+            std::process::id(),
+            id.as_isize()
+        ));
+        let file = journal_path(&dir, id);
+        let mut engine = TilingEngine::default();
+        engine.native_clips.book.api.test_journal_dir = Some(dir.clone());
+        let output = OutputId::from_name("viewport-test");
+        let view = Rect::new(-100, 0, 200, 80);
+        engine.register_monitor(output, view, view);
+        let backend = BackendHandle::default_for_test();
+        let mut place = |target, spills| {
+            assert!(
+                matches!(engine.place_shared_scroll_tile(&backend, output, id, view, target, spills), Placement::Submitted(rect) if rect == target)
+            );
+            assert_eq!(observe_frame(id), Some(target));
+            assert_ne!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 0);
+        };
+
+        place(Rect::new(40, 0, 120, 80), true);
+        assert!(file.is_file());
+        assert!(!unsafe { PtInRegion(actual.0, 60, 20) }.as_bool());
+        let retreat = Rect::new(20, 0, 120, 80);
+        place(retreat, true);
+        assert!(!unsafe { PtInRegion(actual.0, 70, 20) }.as_bool());
+        place(retreat, true);
+        assert!(unsafe { PtInRegion(actual.0, 70, 20) }.as_bool());
+        let inside = Rect::new(-20, 0, 120, 80);
+        place(inside, false);
+        place(inside, false);
+        assert!(!file.exists());
+        assert!(unsafe { PtInRegion(actual.0, 90, 20) }.as_bool());
+
+        place(Rect::new(100, 0, 120, 80), true);
+        assert!(file.is_file());
+        assert_eq!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 1);
+        engine.park_scroll_sources_for_overview(output, &backend);
+        assert!(engine.has_overview_scroll_sources());
+        assert!(file.is_file());
+        engine.settle_overview_scroll_sources();
+        assert!(!engine.has_overview_scroll_sources());
+        assert!(!file.exists());
+        assert_eq!(observe_frame(id).unwrap().loc.y, 144);
+        assert_ne!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 1);
+        let staged = Rect::new(100, 0, 120, 80);
+        assert!(
+            matches!(engine.place_shared_scroll_tile(&backend, output, id, view, staged, true), Placement::Submitted(rect) if rect == staged)
+        );
+        assert!(file.is_file());
+        assert_eq!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 1);
+        recover_from(&dir);
+        assert!(!file.exists());
+        assert_ne!(unsafe { GetWindowRgn(window.0, actual.0) }.0, 0);
+        assert!(unsafe { PtInRegion(actual.0, 5, 20) }.as_bool());
+        assert!(!unsafe { PtInRegion(actual.0, 95, 20) }.as_bool());
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -22,6 +22,19 @@ gestures {
     }
 }
 
+animations {
+    horizontal-view-movement {
+        duration-ms 200
+        curve "ease-out-cubic"
+    }
+    workspace-switch { off; }
+    window-movement { off; }
+    window-resize { off; }
+    window-open { off; }
+    window-close { off; }
+    recent-windows-close { off; }
+}
+
 binds {
     Mod+Shift+Slash { show-hotkey-overlay; }
 

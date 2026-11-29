@@ -311,7 +311,7 @@ impl Drop for Batch {
 
 /// Write `text` to `path` through a temporary file so a crash mid-write can
 /// never leave a half-written record behind.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

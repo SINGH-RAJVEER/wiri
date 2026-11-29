@@ -487,6 +487,7 @@ mod tests {
             );
             engine.reveal_focused();
             engine.apply_all(&backend);
+            engine.tick_animations_with_backend(250, &backend);
             assert_eq!(engine.applied_state[&WindowId::new(hwnd)].rect, work_area);
         }
         let workspace = engine.monitors.get(&output).unwrap().workspace().unwrap();

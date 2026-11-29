@@ -382,8 +382,9 @@ The older forms work too: `class-name "x"` directly in the rule and
 
 ### `animations {}`
 
-`off` / `on`, `duration N`, `easing "ease-out-cubic"`; niri's per-animation blocks and `slowdown` are
-accepted with a warning.
+Use `horizontal-view-movement` to set the animation for keyboard scrolling, focus reveals, and
+gesture settling. The shipped configuration enables this effect. Set `horizontal-view-movement
+{ off; }` for instant keyboard scrolling and focus reveals. `off` disables all animations.
 
 ### `overview {}`
 

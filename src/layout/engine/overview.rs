@@ -188,7 +188,8 @@ impl TilingEngine {
     }
 
     fn overview_close_animating(&self) -> bool {
-        self.overview_camera.animating()
+        self.has_overview_scroll_sources()
+            || self.overview_camera.animating()
             || (self.animation_wake.is_some()
                 && self.overview_camera.output.is_some_and(|output| {
                     self.animation
@@ -333,6 +334,7 @@ impl TilingEngine {
         self.start_overview_camera(overview_geometry::configured_zoom(
             self.overview_options().zoom,
         ));
+        self.park_scroll_sources_for_overview(output, backend);
         self.publish_overview_frame(output, backend, true);
     }
 

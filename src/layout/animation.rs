@@ -185,6 +185,10 @@ impl AnimationManager {
         self.animations.get(target).map(|a| a.current())
     }
 
+    pub(crate) fn get_target(&self, target: &AnimationTarget) -> Option<f64> {
+        self.animations.get(target).map(|a| a.end)
+    }
+
     /// Rebase one coordinate space while retaining its timeline and momentum.
     pub(crate) fn translate(&mut self, target: &AnimationTarget, delta: f64) {
         if let Some(animation) = self.animations.get_mut(target) {

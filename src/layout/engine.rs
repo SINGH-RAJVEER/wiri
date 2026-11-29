@@ -74,6 +74,7 @@ mod presets;
 mod recent;
 mod rule_effects;
 mod rule_policy;
+mod scroll_viewport;
 mod self_resize;
 mod strip_model;
 mod tabs;
@@ -301,6 +302,41 @@ fn parked_rect(rect: Rect, view: Rect, park_y: i32) -> Rect {
         rect
     } else {
         Rect::new(view.loc.x, park_y, rect.size.w, rect.size.h)
+    }
+}
+
+/// Keep tiles near an exposed edge so they can enter at their strip coordinates.
+/// Clamp distant tiles to that edge to avoid moving the entire strip each frame.
+fn staged_strip_rect(
+    rect: Rect,
+    view: Rect,
+    park_y: i32,
+    mut other_outputs: impl Iterator<Item = Rect>,
+) -> Rect {
+    if rect.intersects(view) {
+        return rect;
+    }
+    if rect.bottom() <= view.loc.y || rect.loc.y >= view.bottom() {
+        return parked_rect(rect, view, park_y);
+    }
+    const STAGING_DISTANCE: i32 = 96;
+    const FRAME_MARGIN: i32 = 32;
+    let mut staged = rect;
+    staged.loc.x = rect.loc.x.clamp(
+        view.loc.x - rect.size.w as i32 - STAGING_DISTANCE,
+        view.right() + STAGING_DISTANCE,
+    );
+    // Check the native frame margin too. A shared edge still needs a parking lot.
+    let frame = Rect::new(
+        staged.loc.x - FRAME_MARGIN,
+        staged.loc.y - FRAME_MARGIN,
+        staged.size.w + 2 * FRAME_MARGIN as u32,
+        staged.size.h + 2 * FRAME_MARGIN as u32,
+    );
+    if other_outputs.any(|output| output.intersects(frame)) {
+        parked_rect(rect, view, park_y)
+    } else {
+        staged
     }
 }
 
@@ -882,6 +918,8 @@ pub struct TilingEngine {
     urgent_windows: HashSet<WindowId>,
     /// Original foreign-window regions, allocated only for opt-in geometry clipping.
     native_clips: native_clip::ClipState,
+    shared_scroll: HashMap<WindowId, scroll_viewport::SharedScrollPlacement>,
+    rejected_scroll_regions: HashSet<WindowId>,
     /// Windows whose DWM shadow state has already been applied this session.
     /// `apply_shadow_for_window` is a one-shot per-HWND call: re-issuing the
     /// `DwmExtendFrameIntoClientArea` margins on every layout pass causes some
@@ -1019,6 +1057,8 @@ impl TilingEngine {
             auto_tile_zoom: None,
             urgent_windows: HashSet::new(),
             native_clips: Default::default(),
+            shared_scroll: HashMap::new(),
+            rejected_scroll_regions: HashSet::new(),
             shadow_applied: HashSet::new(),
             blur_applied: HashSet::new(),
             thumbnail_overview: None,
@@ -1275,6 +1315,8 @@ impl TilingEngine {
     /// dropped; a named one joins the workspace of that name on the host.
     pub fn unregister_monitor(&mut self, output_id: &OutputId) {
         info!("Unregistering monitor {}", output_id);
+        self.release_scroll_output(*output_id);
+        self.rejected_scroll_regions.clear();
         // MonitorSet.remove() already clears focused if this was the focused id.
         let Some(gone) = self.monitors.remove(output_id) else {
             return;
@@ -2090,6 +2132,8 @@ impl TilingEngine {
 
     pub fn remove_window(&mut self, window_id: WindowId, backend: &BackendHandle) {
         crate::input::low_level_hook::cancel_window_grab(window_id);
+        self.shared_scroll.remove(&window_id);
+        self.rejected_scroll_regions.remove(&window_id);
         self.native_clips.remove(window_id);
         // Preserve a tabbed column's sizing before deleting its former owner.
         if let Some((output, _, _)) = self.locate_window(window_id) {
@@ -2451,6 +2495,7 @@ impl TilingEngine {
             return;
         }
         crate::input::low_level_hook::cancel_window_grab(window_id);
+        self.release_scroll_viewport(window_id);
         if self.native_moves.contains_key(&window_id) {
             self.clear_window_insert(window_id);
         }
@@ -2968,6 +3013,16 @@ impl TilingEngine {
         backend: &BackendHandle,
         activate_focus: bool,
     ) {
+        self.apply_monitor_layout(output_id, backend, activate_focus, false);
+    }
+
+    fn apply_monitor_layout(
+        &mut self,
+        output_id: OutputId,
+        backend: &BackendHandle,
+        activate_focus: bool,
+        horizontal_frame: bool,
+    ) {
         self.note_focused_workspace();
         self.refresh_strip_widths(output_id);
         // After `restore_all` nothing is laid out any more (see `shut_down`).
@@ -3179,26 +3234,55 @@ impl TilingEngine {
             positions
         };
 
-        // Park columns that are scrolled completely out of view below every
-        // monitor, so they neither show up on a neighbouring monitor nor lie on
-        // top of the visible tiles.  The parked rect is independent of the
-        // scroll offset, so scrolling does not re-position invisible windows.
-        // (Not while overview or a workspace slide is positioning tiles
-        // outside the monitor on purpose.)
-        let positions: Vec<(WindowId, Rect)> = if overview_active || slide_offset_y != 0 {
-            positions
-        } else {
-            let view = monitor.bounds;
-            let park_y = self.parking_y();
+        // Overview and workspace slides can deliberately place tiles outside the output.
+        let park_offscreen = !overview_active && slide_offset_y == 0;
+        let scrolling_layout = park_offscreen
+            && workspace.layout_mode == crate::layout::workspace::WorkspaceLayout::Scrolling;
+        let stage_offscreen = scrolling_layout
+            && (horizontal_frame
+                || (!self.motion.view_kind().is_off() && self.motion.slowdown > 0.0));
+        let park_y = self.parking_y();
+        let output_bounds = monitor.bounds;
+        let other_outputs: Vec<_> = self
+            .monitors
+            .iter()
+            .filter_map(|(&id, monitor)| (id != output_id).then_some(monitor.bounds))
+            .collect();
+        let positions: Vec<(WindowId, Rect)> = if park_offscreen {
             positions
                 .into_iter()
-                .map(|(wid, r)| (wid, parked_rect(r, view, park_y)))
+                .map(|(wid, rect)| {
+                    let placement = if stage_offscreen {
+                        let staged = staged_strip_rect(
+                            rect,
+                            output_bounds,
+                            park_y,
+                            other_outputs.iter().copied(),
+                        );
+                        // A tile about to enter at a shared edge can be staged
+                        // behind an empty native mask. Distant tiles stay parked.
+                        if staged.loc.y == park_y
+                            && staged_strip_rect(rect, output_bounds, park_y, std::iter::empty())
+                                == rect
+                            && !self.rejected_scroll_regions.contains(&wid)
+                        {
+                            rect
+                        } else {
+                            staged
+                        }
+                    } else {
+                        parked_rect(rect, output_bounds, park_y)
+                    };
+                    (wid, placement)
+                })
                 .collect()
+        } else {
+            positions
         };
 
         // Snapshot positions for later write-back to Tile.cached_bounds so that
         // LayoutElement::bounds() returns the most recently computed rect.
-        let position_map: HashMap<WindowId, Rect> = positions.iter().copied().collect();
+        let mut position_map: HashMap<WindowId, Rect> = positions.iter().copied().collect();
         let focused = if Some(output_id) == self.monitors.focused_id() {
             monitor.focus_window
         } else {
@@ -3228,16 +3312,7 @@ impl TilingEngine {
         // delegated to set_window_positions_batched's internal fallback; this vec
         // is kept for API compatibility with the auto-float block below.
         let mut windows_to_auto_float: Vec<WindowId> = Vec::new();
-        // Batch-positioning accumulator: collect (hwnd, inset_rect, flags, window_id) tuples
-        // during the tile loop, then commit all positions in a single render frame via
-        // BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos after the loop.
-        // Each entry also carries the window_id so we can update applied_state afterwards.
-        let mut batch_positions: Vec<(
-            isize,
-            Rect,
-            windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
-            WindowId,
-        )> = Vec::new();
+        let mut batch_positions = Vec::new();
         // The width this pass asks each window for, in pixels of the whole tile.  niri asks
         // again for the column's width *intent* on every layout pass
         // (`scrolling.rs:1293-1300`, `column.update_tile_sizes`); once that request is
@@ -3330,8 +3405,62 @@ impl TilingEngine {
                 inset,
                 !overview_active && draw_mode == DrawMode::Inset,
             );
-            let inset_rect = geometry.window;
+            let mut inset_rect = geometry.window;
             requested_tile_widths.insert(window_id, inset_rect.size.w as i32 + 2 * inset);
+
+            let mut viewport_managed = false;
+            if scrolling_layout && draw_mode == DrawMode::Inset {
+                let overhang = inset_rect.loc.x < output_bounds.loc.x
+                    || inset_rect.right() > output_bounds.right();
+                let spills = overhang
+                    && other_outputs
+                        .iter()
+                        .any(|bounds| bounds.intersects(inset_rect));
+                match self.place_shared_scroll_tile(
+                    backend,
+                    output_id,
+                    window_id,
+                    output_bounds,
+                    inset_rect,
+                    spills,
+                ) {
+                    scroll_viewport::Placement::Standard if spills => {
+                        // If native regions are unavailable, park the hidden
+                        // slice or keep the visible tile wholly on its output.
+                        let fallback = scroll_viewport::fallback_rect(
+                            inset_rect,
+                            output_bounds,
+                            park_y,
+                            is_focused,
+                        );
+                        position_map.insert(
+                            window_id,
+                            Rect::new(
+                                rect.loc.x + fallback.loc.x - inset_rect.loc.x,
+                                rect.loc.y + fallback.loc.y - inset_rect.loc.y,
+                                rect.size.w,
+                                rect.size.h,
+                            ),
+                        );
+                        inset_rect = fallback;
+                    }
+                    scroll_viewport::Placement::Standard => {}
+                    scroll_viewport::Placement::Waiting => {
+                        viewport_managed = true;
+                    }
+                    scroll_viewport::Placement::Submitted(target) => {
+                        viewport_managed = true;
+                        self.animating_rects.remove(&window_id);
+                        self.applied_state
+                            .entry(window_id)
+                            .or_insert_with(AppliedState::unset)
+                            .rect = target;
+                        self.failed_position.remove(&window_id);
+                    }
+                }
+            } else {
+                self.release_scroll_viewport(window_id);
+            }
 
             // The corner radius the config asks for, as the preference DWM understands (windows
             // keep what they have when it asks for none, and on Windows 10 there is nothing to ask).
@@ -3350,10 +3479,14 @@ impl TilingEngine {
                 .get(&window_id)
                 .copied()
                 .unwrap_or(ConfigureIntent::ShouldSend);
-            let skip_pos = matches!(
-                intent,
-                ConfigureIntent::NotNeeded | ConfigureIntent::Throttled
-            );
+            // The camera driver paces its own frames. Its final sample also has
+            // to land even if the preceding configure was sent moments ago.
+            let skip_pos = viewport_managed
+                || (!horizontal_frame
+                    && matches!(
+                        intent,
+                        ConfigureIntent::NotNeeded | ConfigureIntent::Throttled
+                    ));
 
             // ---- Applied-state cache lookup ----
             let prior = self
@@ -3494,10 +3627,15 @@ impl TilingEngine {
                     .animation
                     .get_value(&crate::layout::AnimationTarget::WorkspaceX(output_id))
                     .is_some();
+                // Moving to or from the parking lot must not interpolate through
+                // visible desktop space, even if a window animation was in flight.
+                let parking_jump =
+                    park_offscreen && (inset_rect.loc.y >= park_y || prior.rect.loc.y >= park_y);
                 let opening = self.begin_window_open(window_id, inset_rect, output_id);
                 if !opening
                     && prior.rect != Rect::new(0, 0, 0, 0)
                     && !scalar_frame
+                    && !parking_jump
                     && self.queue_rect(window_id, prior.rect, inset_rect)
                 {
                     applied_windows.insert(window_id);
@@ -3509,16 +3647,12 @@ impl TilingEngine {
                 }
                 self.animating_rects.remove(&window_id);
 
-                // Accumulate into the batch rather than calling SetWindowPos immediately.
-                // The batch is committed atomically after the tile loop via
-                // BeginDeferWindowPos / EndDeferWindowPos, eliminating the per-tile
-                // render cascade that causes the visible startup stutter.
+                // Submit together after the tile loop so the backend can report
+                // accepted requests before we update the position cache.
                 batch_positions.push((
-                    window_id.as_isize(),
-                    inset_rect,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
                     window_id,
+                    inset_rect,
+                    horizontal_frame && prior.rect.size == inset_rect.size,
                 ));
                 // Track as attempted for configure-throttle bookkeeping regardless of
                 // whether the batch commit succeeds for this individual entry.
@@ -3546,32 +3680,28 @@ impl TilingEngine {
         // Item 3: skip Win32 call entirely when nothing changed (all cache hits).
         // This is the common case after the first apply and is already near-free.
         if !batch_positions.is_empty() {
-            // Commit all accumulated positions atomically in a single render frame.
-            // BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos ensures the
-            // OS composites the new geometry for all tiles simultaneously, eliminating
-            // the per-tile stutter visible on startup with 10+ windows.
-            let batch_slice: Vec<(
-                isize,
-                Rect,
-                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
-            )> = batch_positions
+            use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
+            let positions = batch_positions
                 .iter()
-                .map(|(hwnd, rect, flags, _)| (*hwnd, *rect, *flags))
-                .collect();
+                .map(|&(wid, rect, prefer_move_only)| {
+                    (
+                        wid.as_isize(),
+                        rect,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        prefer_move_only,
+                    )
+                });
             self.applying_batch = true;
-            let positioned = backend.set_window_positions_batched_with_results(&batch_slice);
+            let positioned = backend.submit_window_positions(positions);
             self.applying_batch = false;
             #[cfg(test)]
             {
                 self.win32_call_count += 1;
             }
 
-            // Post-batch cache updates: mark applied_state.rect, clear failure counters,
-            // and paint title strips. We do this for all attempted entries regardless of
-            // individual DeferWindowPos success — the batch either commits atomically or
-            // falls back to one-by-one inside set_window_positions_batched.
-            for (hwnd, inset_rect, _, window_id) in &batch_positions {
-                if !positioned.contains(hwnd) {
+            for (window_id, inset_rect, _) in &batch_positions {
+                let hwnd = window_id.as_isize();
+                if !positioned.contains(&hwnd) {
                     let failures = self.failed_position.entry(*window_id).or_insert(0);
                     *failures = failures.saturating_add(1);
                     if *failures >= MAX_POSITION_FAILURES {
@@ -3596,7 +3726,7 @@ impl TilingEngine {
                     .get(window_id)
                     .map(|info| info.title.clone())
                     .unwrap_or_default();
-                self.paint_title_for_tile(*hwnd, *inset_rect, &title, is_focused);
+                self.paint_title_for_tile(hwnd, *inset_rect, &title, is_focused);
             }
         }
 
@@ -3698,6 +3828,17 @@ impl TilingEngine {
         for &window in position_map.keys() {
             self.sync_native_clip(window);
         }
+        let inactive_regions: Vec<_> = self
+            .shared_scroll
+            .iter()
+            .filter_map(|(&window, placement)| {
+                (placement.output == output_id && !position_map.contains_key(&window))
+                    .then_some(window)
+            })
+            .collect();
+        for window in inactive_regions {
+            self.release_scroll_viewport(window);
+        }
 
         // The overlay layer draws the focus ring, the border and the shadow around the tiles
         // as they are now.
@@ -3720,7 +3861,7 @@ impl TilingEngine {
         {
             let current_focus = self.monitors.get(&output_id).and_then(|m| m.focus_window);
             if let Some(wid) = current_focus {
-                if Some(wid) != self.last_activated {
+                if Some(wid) != self.last_activated && self.scroll_focus_ready(output_id, wid) {
                     self.activate_now(wid, backend);
                 }
             }
@@ -3906,6 +4047,8 @@ impl TilingEngine {
         {
             let monitor = self.monitors.get_mut(&output_id)?;
             if monitor.active_workspace != workspace_id {
+                self.animation
+                    .cancel(&crate::layout::AnimationTarget::ScrollX(output_id));
                 monitor.switch_workspace(workspace_id);
             }
             monitor.set_focus(window_id);
@@ -4511,51 +4654,47 @@ impl TilingEngine {
     }
 
     pub fn scroll(&mut self, direction: ScrollDirection, backend: &BackendHandle) {
-        let focused_output = match self.monitors.focused_id() {
-            Some(o) => o,
-            None => return,
+        let Some(output) = self.monitors.focused_id() else {
+            return;
         };
-
-        let cfg = self.active_workspace_config(focused_output).clone();
-        // Do scroll work, then apply layout
-        {
-            let monitor = match self.monitors.get_mut(&focused_output) {
-                Some(m) => m,
-                None => return,
-            };
-            let workspace = match monitor.workspace_mut() {
-                Some(w) => w,
-                None => return,
-            };
-
-            let amount = cfg.scroll_step;
-            match direction {
-                ScrollDirection::Left => {
-                    workspace.scroll_offset.x = workspace.scroll_offset.x.saturating_sub(amount)
-                }
-                ScrollDirection::Right => {
-                    workspace.scroll_offset.x = workspace.scroll_offset.x.saturating_add(amount)
-                }
+        self.refresh_strip_widths(output);
+        let cfg = self.active_workspace_config(output).clone();
+        let overview = self.is_overview();
+        let key = crate::layout::AnimationTarget::ScrollX(output);
+        let pending = self.animation.get_target(&key);
+        let Some(monitor) = self.monitors.get_mut(&output) else {
+            return;
+        };
+        let view_width = Self::view_width_for_monitor(monitor, &cfg);
+        let Some(workspace) = monitor.workspace_mut() else {
+            return;
+        };
+        let scrolling = !overview
+            && workspace.layout_mode == crate::layout::workspace::WorkspaceLayout::Scrolling;
+        let from = workspace.scroll_offset.x;
+        let base = if scrolling {
+            pending.map_or(from, |target| target.round() as i32)
+        } else {
+            from
+        };
+        workspace.scroll_offset.x = match direction {
+            ScrollDirection::Left => base.saturating_sub(cfg.scroll_step),
+            ScrollDirection::Right => base.saturating_add(cfg.scroll_step),
+        };
+        let col_w = Self::workspace_default_width(workspace, view_width, &cfg);
+        workspace.clamp_scroll(col_w, cfg.column_gap, view_width);
+        let target = workspace.scroll_offset.x;
+        if scrolling {
+            self.queue_view(output, from, target);
+            if self.animation.get_target(&key).is_none() && from != target {
+                self.apply_scroll_frame(output, backend, true);
+                return;
             }
-
-            // We need view_width but can't access monitor while workspace is mutably borrowed.
-            // Save the offset and clamp after releasing the borrow.
+        } else {
+            self.animation.cancel(&key);
         }
 
-        // Clamp scroll after releasing mutable borrow
-        {
-            let monitor = self.monitors.get_mut(&focused_output).unwrap();
-            let view_width = Self::view_width_for_monitor(monitor, &cfg);
-            let col_w = monitor
-                .workspace()
-                .map(|w| Self::workspace_default_width(w, view_width, &cfg))
-                .unwrap_or_else(|| Self::effective_column_width(0, view_width, &cfg));
-            if let Some(workspace) = monitor.workspace_mut() {
-                workspace.clamp_scroll(col_w, cfg.column_gap, view_width);
-            }
-        }
-
-        self.apply_layout_for_monitor(focused_output, backend);
+        self.apply_layout_for_monitor(output, backend);
     }
 
     /// Focus the window to the left. Returns the newly focused WindowId.
@@ -4588,7 +4727,7 @@ impl TilingEngine {
         self.reveal_focused_column(focused_output);
 
         // Show a newly selected tab before attempting native activation.
-        self.apply_layout_for_monitor(focused_output, backend);
+        self.apply_layout_for_monitor_with_activation(focused_output, backend, false);
 
         // Step 3: Activate the focused window
         let window_to_activate = self
@@ -4597,7 +4736,9 @@ impl TilingEngine {
             .and_then(|m| m.focus_window)
             .filter(|wid| self.tiled_windows.contains_key(wid));
 
-        if let Some(wid) = window_to_activate {
+        if let Some(wid) =
+            window_to_activate.filter(|&wid| self.scroll_focus_ready(focused_output, wid))
+        {
             self.activate_now(wid, backend);
         }
 
@@ -4663,6 +4804,10 @@ impl TilingEngine {
             .unwrap_or_default();
 
         // Switch workspace
+        if prev_ws_id != workspace_id {
+            self.animation
+                .cancel(&crate::layout::AnimationTarget::ScrollX(focused_output));
+        }
         let unified_camera = self
             .unified_grid_for(focused_output)
             .then(|| self.camera_offset(focused_output));
@@ -4957,6 +5102,7 @@ impl TilingEngine {
         workspace: i32,
         rect: Rect,
     ) {
+        self.release_scroll_viewport(window_id);
         let seq = self.next_float_seq();
         self.floating_windows.insert(window_id);
         self.float_homes.insert(
@@ -6319,6 +6465,8 @@ impl TilingEngine {
     pub fn has_active_animations(&self) -> bool {
         self.animation.has_active()
             || !self.animating_rects.is_empty()
+            || self.pending_viewport_outputs().next().is_some()
+            || self.has_overview_scroll_sources()
             || self.transitions.active()
             || self.overview_camera.animating()
             || self.overview_camera.closing
@@ -6650,7 +6798,8 @@ impl TilingEngine {
             } else if let Some(focused) = focused_output {
                 if focused != output {
                     self.apply_layout_for_monitor(focused, backend);
-                } else if let Some(wid) = focus {
+                } else if let Some(wid) = focus.filter(|&wid| self.scroll_focus_ready(focused, wid))
+                {
                     self.activate_now(wid, backend);
                 }
             }
@@ -8631,6 +8780,7 @@ impl TilingEngine {
     pub fn restore_all(&mut self, backend: &BackendHandle) {
         self.cancel_composited_transitions(backend);
         self.native_clips.restore_all();
+        self.shared_scroll.clear();
         self.recent_reset();
         use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
@@ -8717,6 +8867,11 @@ impl TilingEngine {
         crate::backend::hidden::restore_all_hidden();
         // Everything is back where it was: nothing is left to remember for the next run.
         crate::backend::hidden::clear_originals();
+    }
+
+    /// Undo native output masks left by a previously terminated instance.
+    pub fn recover_viewport_regions() {
+        native_clip::recover_viewport_regions();
     }
 
     // -------------------------------------------------------------------------
@@ -9763,6 +9918,68 @@ mod tests {
         let monitor = engine.monitors().get(&oid).unwrap();
         let workspace = monitor.workspace().unwrap();
         assert_eq!(workspace.scroll_offset.x, 0);
+    }
+
+    #[test]
+    fn keyboard_scroll_accumulates_steps_and_places_the_final_frame() {
+        let mut engine = make_engine_fixed_1920();
+        let backend = BackendHandle::default_for_test();
+        let output = engine.focused_output().unwrap();
+        let first = WindowId::new(100);
+        let arriving = WindowId::new(104);
+        for hwnd in 100..106 {
+            engine.add_window(make_window(hwnd, 500, 400), &backend);
+        }
+        engine.configure_motion(&crate::config::AnimationsConfig {
+            enabled: true,
+            legacy_easing: true,
+            duration: 100,
+            easing: "linear".into(),
+            ..Default::default()
+        });
+        engine.set_camera_offset(output, 60);
+        let tile = &mut engine
+            .monitors
+            .get_mut(&output)
+            .unwrap()
+            .workspace_mut()
+            .unwrap()
+            .columns[0]
+            .tiles[0];
+        tile.configure_throttle.last_send = None;
+        tile.configure_throttle.min_interval = std::time::Duration::from_secs(60);
+        engine.apply_scroll_frame(output, &backend, true);
+        let start = engine.applied_state[&first].rect;
+        let staged = engine.applied_state[&arriving].rect;
+        assert!(staged.loc.x >= 1920 && staged.loc.y < 1080);
+        let step = engine.active_workspace_config(output).scroll_step;
+
+        engine.scroll(ScrollDirection::Right, &backend);
+        assert_eq!(engine.camera_offset(output), 60);
+        assert!(engine.tick_animations_with_backend(25, &backend));
+        assert_eq!(engine.camera_offset(output), 60 + step / 4);
+        assert_eq!(
+            engine.applied_state[&first].rect.loc.x,
+            start.loc.x - step / 4
+        );
+        let moved = engine.applied_state[&arriving].rect;
+        assert_eq!(moved.loc.x, staged.loc.x - step / 4);
+        assert_eq!(moved.loc.y, staged.loc.y);
+
+        engine.scroll(ScrollDirection::Right, &backend);
+        assert_eq!(engine.camera_offset(output), 60 + step / 4);
+        assert!(!engine.tick_animations_with_backend(100, &backend));
+        assert_eq!(engine.camera_offset(output), 60 + 2 * step);
+        assert_eq!(
+            engine.applied_state[&first].rect.loc.x,
+            start.loc.x - 2 * step
+        );
+        assert!(engine.applied_state[&arriving].rect.loc.x < 1920);
+
+        engine.scroll(ScrollDirection::Left, &backend);
+        engine.scroll(ScrollDirection::Right, &backend);
+        assert!(!engine.tick_animations_with_backend(100, &backend));
+        assert_eq!(engine.camera_offset(output), 60 + 2 * step);
     }
 
     #[test]
@@ -16569,6 +16786,39 @@ mod tests {
         // re-position windows nobody can see.
         let far = Rect::new(9000, 8, 400, 700);
         assert_eq!(parked_rect(far, view, 832), parked_rect(right, view, 832));
+    }
+
+    #[test]
+    fn strip_staging_follows_exposed_edges_and_parks_at_shared_edges() {
+        let view = Rect::new(-1200, 0, 1200, 800);
+        let below = Rect::new(-1200, 800, 1200, 800);
+        let right = Rect::new(0, 0, 1600, 900);
+        let entering = Rect::new(10, 40, 400, 700);
+        let crossing = Rect::new(-10, 40, 400, 700);
+        let distant = Rect::new(4000, 40, 400, 700);
+        let left = Rect::new(-1610, 40, 400, 700);
+        let park_y = 1664;
+
+        assert_eq!(
+            staged_strip_rect(entering, view, park_y, [below].into_iter()),
+            entering
+        );
+        assert_eq!(
+            staged_strip_rect(crossing, view, park_y, [below].into_iter()),
+            crossing
+        );
+        assert_eq!(
+            staged_strip_rect(left, view, park_y, [right].into_iter()),
+            left
+        );
+        assert_eq!(
+            staged_strip_rect(distant, view, park_y, [below].into_iter()),
+            Rect::new(96, 40, 400, 700)
+        );
+        assert_eq!(
+            staged_strip_rect(entering, view, park_y, [right].into_iter()),
+            parked_rect(entering, view, park_y)
+        );
     }
 
     #[test]

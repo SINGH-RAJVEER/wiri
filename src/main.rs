@@ -263,6 +263,7 @@ async fn run() -> Result<()> {
     // The same record keeps where every window was before wiri first moved it, so that a
     // restart after a crash can still put the windows back where they were on `quit`.
     // Persistence goes on first: reading the old record rewrites it.
+    TilingEngine::recover_viewport_regions();
     if let Some(path) = wiri::backend::hidden::default_path() {
         wiri::backend::hidden::enable_persistence(path.clone());
         wiri::backend::hidden::restore_from_file(&path);
