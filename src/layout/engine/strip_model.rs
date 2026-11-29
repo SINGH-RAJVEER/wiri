@@ -463,6 +463,39 @@ mod tests {
     }
 
     #[test]
+    fn new_tiles_fill_the_work_area_with_the_shipped_config() {
+        let cfg = crate::config::Config::default_config();
+        let mut engine = TilingEngine::new(LayoutConfig::from_config(&cfg));
+        engine.set_full_config(cfg);
+        let output = OutputId::from_name("default-width");
+        let work_area = Rect::new(0, 0, 1280, 760);
+        engine.register_monitor(output, Rect::new(0, 0, 1280, 800), work_area);
+        let backend = BackendHandle::default_for_test();
+
+        for hwnd in [901, 902] {
+            engine.add_window(
+                WindowInfo {
+                    hwnd,
+                    title: "default tile".into(),
+                    class_name: "test".into(),
+                    process_id: 0,
+                    bounds: Rect::new(10, 10, 200, 300),
+                    state: crate::backend::WindowState::Normal,
+                    is_visible: true,
+                },
+                &backend,
+            );
+            engine.reveal_focused();
+            engine.apply_all(&backend);
+            assert_eq!(engine.applied_state[&WindowId::new(hwnd)].rect, work_area);
+        }
+        let workspace = engine.monitors.get(&output).unwrap().workspace().unwrap();
+        assert_eq!(workspace.columns.len(), 2);
+        assert_eq!(workspace.columns[0].width_proportion, Some(1.0));
+        assert_eq!(workspace.columns[1].width_proportion, Some(1.0));
+    }
+
+    #[test]
     fn small_percentage_remains_requested_proportion_after_minimum_clamp() {
         let (mut engine, out, _, be) = one_window();
         engine.set_column_width_by(SizeChange::SetProportion(5_000), &be);

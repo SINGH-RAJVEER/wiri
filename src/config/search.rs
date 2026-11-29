@@ -61,7 +61,7 @@ impl ConfigPath {
             .open(&self.path)
         {
             Ok(mut file) => {
-                file.write_all(include_bytes!("../../resources/default_config.kdl"))?;
+                file.write_all(super::DEFAULT_CONFIG.as_bytes())?;
                 Ok(true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),

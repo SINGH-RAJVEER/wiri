@@ -84,13 +84,9 @@ If a binding doesn't fire:
    and disable rotation hotkeys (or, for Radeon, use *Radeon Settings → Hotkeys*).
    wiri logs a warning at startup when it detects either GPU stack on x86_64.
 
-The default config (`resources/default_config.kdl`) uses `Ctrl+Alt+Space` and
-`Escape` for the overview toggle rather than `Ctrl+Alt+Tab` for exactly this
-reason.  `Escape` leaves overview (and resize mode) through wiri's low-level
-keyboard hook, which sees the key without taking it away from the focused
-application; it is deliberately *not* registered with `RegisterHotKey`, because
-a registered `Escape` would be swallowed in every application.  For the same
-reason it is not listed by `wiri-ctl test-bindings`.
+The default config (`resources/default_config.kdl`) uses `Win+O` to toggle overview.
+The keyboard hook lets `Escape` exit overview or resize mode while still delivering the key
+to the focused application.
 
 ### How to verify wiri received your keypress
 

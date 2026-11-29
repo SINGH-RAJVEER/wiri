@@ -595,6 +595,7 @@ function OnScreen($h) {
     return ($w -ge 100 -and $t -ge 100)
 }
 function OnScreenCount($hwnds) { @($hwnds | Where-Object { [LT]::IsWindow($_) -and [LT]::IsWindowVisible($_) -and -not [LT]::IsIconic($_) -and (OnScreen $_) }).Count }
+function Near([double]$a, [double]$b, [double]$tol) { return ([Math]::Abs($a - $b) -le $tol) }
 function NewTopLevel($before) { @([LT]::TopLevel() | Where-Object { $before -notcontains $_ }) }
 
 # Terminal windows (Windows Terminal or a classic console) that appeared since $snapshot: ask each to
@@ -732,10 +733,10 @@ $fgTitle = [LT]::Title([LT]::GetForegroundWindow())
 Set-Content (Join-Path $D '02-foreground.txt') $fgTitle
 Shot '02-three-windows'
 
-# Are the three windows non-overlapping columns inside the work area (above the taskbar)?
+# The default presents one full-width column at a time.
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $vr = @($forms | ForEach-Object { [LT]::Visible($_) })
-$inside = @($vr | Where-Object { $_.L -ge $wa.Left - 1 -and $_.R -le $wa.Right + 1 -and $_.T -ge $wa.Top - 1 -and $_.B -le $wa.Bottom + 1 }).Count
+$inside = @($vr | Where-Object { (Near $_.L $wa.Left 2) -and (Near $_.R $wa.Right 2) -and (Near $_.T $wa.Top 2) -and (Near $_.B $wa.Bottom 2) }).Count
 $overlaps = 0
 for ($a = 0; $a -lt $vr.Count; $a++) { for ($b = $a + 1; $b -lt $vr.Count; $b++) {
     if ($vr[$a].L -lt $vr[$b].R -and $vr[$a].R -gt $vr[$b].L -and $vr[$a].T -lt $vr[$b].B -and $vr[$a].B -gt $vr[$b].T) { $overlaps++ }
@@ -764,7 +765,7 @@ Shot '02b-terminals'
 # "[process exited with code 4294967295]" tab for the rest of the run.
 $null = CloseNewTerminalWindows $topB @($cons | ForEach-Object { $_.Id })
 Start-Sleep -Seconds 2
-# The terminals are gone: the three windows must be back on screen (the strip re-fits itself).
+# The terminals are gone: the active form fills the work area again.
 $formsOnScreenAfterTerminals = OnScreenCount $forms
 FormInfo $forms | ConvertTo-Json | Set-Content (Join-Path $D '02c-forms-after-terminals.json')
 Shot '02c-after-terminals'
@@ -857,9 +858,9 @@ Start-Sleep -Seconds 1
 
 # ---- Phase G: real key presses (RegisterHotKey + the keyboard hook) --------------------------------
 $vk = @{
-    ctrl = 0x11; alt = 0x12; shift = 0x10; esc = 0x1B; space = 0x20; 'return' = 0x0D
+    ctrl = 0x11; alt = 0x12; shift = 0x10; win = 0x5B; esc = 0x1B; space = 0x20; 'return' = 0x0D
     '1' = 0x31; '2' = 0x32; '3' = 0x33; '4' = 0x34; a = 0x41; f = 0x46; j = 0x4A; k = 0x4B; q = 0x51; t = 0x54
-    left = 0x25; right = 0x27; home = 0x24; end = 0x23
+    left = 0x25; right = 0x27; home = 0x24; end = 0x23; o = 0x4F
     comma = 0xBC; period = 0xBE; lbracket = 0xDB; rbracket = 0xDD; grave = 0xC0
     f1 = 0x70; f2 = 0x71; f3 = 0x72; f5 = 0x74; f6 = 0x75; f7 = 0x76; f8 = 0x77; f9 = 0x78
 }
@@ -889,7 +890,7 @@ Set-Content (Join-Path $D '12-keys-seen.txt') $keysSeen
 Start-Sleep -Milliseconds 1200
 
 # Overview on with the hotkey, off with Escape: wiri must keep answering (it used to deadlock).
-Chord 'ctrl+alt+space'; Start-Sleep -Milliseconds 1500
+Chord 'win+o'; Start-Sleep -Milliseconds 1500
 Shot '12-overview-on'
 Chord 'esc'; Start-Sleep -Milliseconds 1500
 Shot '12-overview-escaped'
@@ -897,10 +898,10 @@ $null = Ctl '12-state-after-overview-esc' @('state')
 $overviewResponsive = (@($steps | Where-Object { $_.step -eq '12-state-after-overview-esc' } | Select-Object -Last 1).rc -eq 0)
 
 # Workspace 2 and back with the real hotkeys.
-Chord 'ctrl+alt+2'; Start-Sleep -Milliseconds 1500
+Chord 'win+2'; Start-Sleep -Milliseconds 1500
 $hotkeyHidden = $forms.Count - (VisibleCount $forms)
 Shot '12-hotkey-workspace-2'
-Chord 'ctrl+alt+1'; Start-Sleep -Milliseconds 1500
+Chord 'win+1'; Start-Sleep -Milliseconds 1500
 $hotkeyBack = VisibleCount $forms
 Shot '12-hotkey-workspace-1'
 
@@ -1096,7 +1097,6 @@ foreach ($floatRun in 1..$FloatRuns) {
 # ---- H3: actions act on the window the user is looking at - a floating one included, a dialog's owner, never a guess ----
 # The visible rectangle of a window as a small object, and "within tol pixels".
 function Rc($h) { $v = [LT]::Visible($h); return [pscustomobject]@{ L = $v.L; T = $v.T; R = $v.R; B = $v.B; W = ($v.R - $v.L); H = ($v.B - $v.T) } }
-function Near([double]$a, [double]$b, [double]$tol) { return ([Math]::Abs($a - $b) -le $tol) }
 function AliveCount($hwnds) { @($hwnds | Where-Object { [LT]::IsWindow($_) }).Count }
 $log5 = Join-Path $D $(if ($FloatRuns -eq 1) { 'wiri.stderr5.log' } else { 'wiri.stderr5-run'+$floatRun+'.log' })
 $h3Config = @"
@@ -1779,9 +1779,7 @@ Start-Sleep -Milliseconds 1500
 
 # ---- H9: Phase 0 leftovers - default hotkeys that register, an exact fullscreen, a terminal's minimum width, ------
 # ----     windows put back where they were after a crash ----------------------------------------------------------
-# No config file: the only thing under test is what the shipped defaults do. The generated config
-# opts in to the built-in keymap with `extend-defaults` (a decoded `binds {}` counts alone otherwise),
-# so a first run must still register every default chord.
+# Start without a config file to test the shipped profile and its active Windows-key bindings.
 $log9 = Join-Path $D 'wiri.stderr9.log'
 Stop-WiriGracefully $w 'h9'
 Remove-Item $cfg -Force -ErrorAction SilentlyContinue
@@ -1792,17 +1790,20 @@ $w = $w9
 # two-display desktop is the union of every monitor: a fullscreen window covers ITS monitor, and a
 # window parked out of view sits below it, so the primary's rectangle is what these gates mean.
 $sb = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-# Every default chord registers: Ctrl+Alt+Tab is Windows' own task switcher and was refused at every start.
-$h9FailedHotkeys = (LogLines $log9 'FAIL hotkey').Count
-$h9RegisteredHotkeys = (LogLines $log9 'OK hotkey').Count
+# The keyboard hook can handle chords that the Windows registration fallback refuses.
+$h9BindOutput = Ctl 'h9-default-bindings' @('--json', 'test-bindings')
+$h9Bindings = ($h9BindOutput | ConvertFrom-Json).result.bindings
+$h9WinKeys = @($h9Bindings | Where-Object { $_.modifiers -eq 8 } | ForEach-Object { $_.vk_code })
+$h9FailedHotkeys = @(0x20, 0x27, 0x31, 0x32, 0x4F, 0x51, 0x54 | Where-Object { $_ -notin $h9WinKeys }).Count
+$h9RegisteredHotkeys = @($h9Bindings).Count
 
-# --- the key above Tab takes the place of Ctrl+Alt+Tab: back to the window that had the focus before
+# --- focus the neighboring column through the shipped Win+Right binding
 $h9A = [TestForms]::Open('wiri-h9-a', 40, 120, 200); Start-Sleep -Milliseconds 1500
 $h9B = [TestForms]::Open('wiri-h9-b', 200, 120, 40); Start-Sleep -Milliseconds 1800
 FocusForm $h9A
 $h9FocusedA = ([LT]::GetForegroundWindow() -eq $h9A)
-Chord 'ctrl+alt+grave'; Start-Sleep -Milliseconds 1400
-$h9GraveGoesBack = ([LT]::GetForegroundWindow() -eq $h9B)
+Chord 'win+right'; Start-Sleep -Milliseconds 1400
+$h9WinRightFocusesNext = ([LT]::GetForegroundWindow() -eq $h9B)
 
 # --- fullscreen is exactly the monitor (it used to be 7 px larger), and the tile that comes back has the usual inset
 FocusForm $h9B
@@ -1817,7 +1818,7 @@ $tr = Rc $h9B
 # before comparing its visible-frame inset, rather than comparing a parking Y.
 FocusForm $h9A
 $ar = Rc $h9A
-$h9FullscreenOffTiles = ($tr.W -lt ($sb.Width - 60)) -and ($tr.H -lt $sb.Height)
+$h9FullscreenOffTiles = (Near $tr.W $wa.Width 2) -and (Near $tr.H $wa.Height 2)
 $h9TileAfterFullscreenAligned = (Near $tr.T $ar.T 2) -and (Near $tr.H $ar.H 2)
 Set-Content (Join-Path $D 'h9-tiles-after-fullscreen.json') (@($ar, $tr) | ConvertTo-Json)
 Shot 'h9-02-tile-after-fullscreen'
@@ -3146,9 +3147,9 @@ $summary = [ordered]@{
     h8_number_counts_positions_after_a_workspace_went = $h8ThirdIsFormTwo
     # --- Phase 1 / H9: Phase 0 leftovers
     h9_failed_default_hotkeys = $h9FailedHotkeys
-    h9_default_hotkeys_registered = ($h9RegisteredHotkeys -ge 60)
+    h9_default_hotkeys_registered = ($h9RegisteredHotkeys -ge 50)
     h9_focus_window_focused_the_first_form = $h9FocusedA
-    h9_ctrl_alt_grave_goes_back_to_the_previous_window = $h9GraveGoesBack
+    h9_win_right_focuses_the_next_column = $h9WinRightFocusesNext
     h9_fullscreen_covers_exactly_the_monitor = $h9FullscreenExact
     h9_fullscreen_off_gives_the_tile_back = $h9FullscreenOffTiles
     h9_tile_after_fullscreen_is_aligned_with_its_neighbour = $h9TileAfterFullscreenAligned

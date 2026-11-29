@@ -2349,9 +2349,13 @@ mod tests {
 
     #[test]
     fn default_win_space_toggles_start_and_keeps_overview_reachable() {
-        for source in [
-            "binds { extend-defaults; }",
-            include_str!("../../resources/default_config.kdl"),
+        for (source, overview_mods, overview_key) in [
+            ("binds { extend-defaults; }", MOD_CTRL | MOD_ALT, 0x20),
+            (
+                include_str!("../../resources/default_config.kdl"),
+                MOD_WIN,
+                b'O' as u32,
+            ),
         ] {
             for mod_key in ["ctrl-alt", "super"] {
                 let mut config = crate::config::parse_kdl_config(source).unwrap();
@@ -2361,7 +2365,6 @@ mod tests {
                 engine.set_full_config(config);
                 let (hotkeys, options) =
                     build_hotkey_list(&Arc::new(parking_lot::RwLock::new(engine)));
-                let (_, vk) = WIN_SPACE_CHORD;
                 let mut start = hotkeys
                     .iter()
                     .filter(|(m, v, _)| (*m, *v) == WIN_SPACE_CHORD)
@@ -2371,7 +2374,12 @@ mod tests {
                     Some(&Action::System(SystemAction::ToggleStartMenu))
                 );
                 assert!(start.next().is_none());
-                assert!(hotkeys.contains(&(MOD_CTRL | MOD_ALT, vk, Action::OverviewToggle)));
+                let mods = if overview_mods == MOD_WIN {
+                    resolve_mod_prefix(mod_key).0
+                } else {
+                    overview_mods
+                };
+                assert!(hotkeys.contains(&(mods, overview_key, Action::OverviewToggle)));
                 let start_options = &options[&WIN_SPACE_CHORD];
                 assert!(start_options.no_repeat);
                 assert!(!start_options.overlay_uses_compositor_mod);

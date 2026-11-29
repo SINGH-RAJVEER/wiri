@@ -93,12 +93,10 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Emergency fallback when no valid file can be loaded. A successfully
-    /// decoded empty file instead uses Default and never invents keybindings.
+    /// The bundled first-run profile, also used when no valid file can be loaded.
+    /// A successfully decoded empty file uses `Default` and has no keybindings.
     pub fn default_config() -> Self {
-        let mut config = Self::default();
-        config.binds.extend_defaults = true;
-        config
+        super::parse_kdl_config(super::DEFAULT_CONFIG).expect("bundled config must parse")
     }
 }
 

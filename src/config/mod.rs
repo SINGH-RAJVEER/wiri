@@ -14,6 +14,8 @@ pub mod search;
 pub mod types;
 mod validation;
 
+const DEFAULT_CONFIG: &str = include_str!("../../resources/default_config.kdl");
+
 pub use decode::{Decoded, MAX_INCLUDE_DEPTH};
 pub use effects::{
     color_text, parse_css_color, Effects, EffectsPartial, GradientSpace, GradientStyle,

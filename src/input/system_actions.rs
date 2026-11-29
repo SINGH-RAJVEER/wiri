@@ -15,6 +15,14 @@ pub enum Urgency {
     Set,
     Unset,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VolumeAction {
+    Up,
+    Down,
+    ToggleMute,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SystemAction {
     SwitchLayout(LayoutSwitchTarget),
@@ -31,6 +39,7 @@ pub enum SystemAction {
     ToggleTouchpad,
     ToggleWindowsSearch,
     ToggleStartMenu,
+    Volume(VolumeAction),
 }
 
 pub fn parse(name: &str, args: &[String]) -> Option<Option<SystemAction>> {
@@ -97,6 +106,13 @@ pub fn parse(name: &str, args: &[String]) -> Option<Option<SystemAction>> {
         "toggle-windows-search" => None,
         "toggle-start-menu" if args.is_empty() => Some(ToggleStartMenu),
         "toggle-start-menu" => None,
+        "volume-up" | "volume-down" | "toggle-volume-mute" => {
+            args.is_empty().then_some(Volume(match name {
+                "volume-up" => VolumeAction::Up,
+                "volume-down" => VolumeAction::Down,
+                _ => VolumeAction::ToggleMute,
+            }))
+        }
         _ => return None,
     };
     Some(action)
@@ -120,6 +136,9 @@ pub fn wire_args(
         "ToggleTouchpad" => ("toggle-touchpad", &[]),
         "ToggleWindowsSearch" => ("toggle-windows-search", &[]),
         "ToggleStartMenu" => ("toggle-start-menu", &[]),
+        "VolumeUp" => ("volume-up", &[]),
+        "VolumeDown" => ("volume-down", &[]),
+        "ToggleVolumeMute" => ("toggle-volume-mute", &[]),
         _ => return None,
     };
     Some((|| {
@@ -357,7 +376,58 @@ pub(crate) fn execute(
             engine.write().dismiss_overview(backend);
             super::windows_start::toggle()
         }
+        SystemAction::Volume(action) => adjust_volume(*action).map_err(|error| error.to_string()),
         SystemAction::Quit { .. } => Err("quit requires the shutdown sender".into()),
+    }
+}
+
+fn adjust_volume(action: VolumeAction) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator,
+        MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+
+    struct ComInit;
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // Serialize the read/modify/write for concurrent key presses and IPC actions.
+    static VOLUME_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _lock = VOLUME_LOCK.lock();
+    unsafe {
+        let status = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = if status == RPC_E_CHANGED_MODE {
+            // The caller already initialized COM in a different apartment.
+            None
+        } else {
+            status.ok()?;
+            Some(ComInit)
+        };
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        let context = std::ptr::null();
+        match action {
+            VolumeAction::ToggleMute => volume.SetMute(!volume.GetMute()?.as_bool(), context),
+            VolumeAction::Up | VolumeAction::Down => {
+                let step = if action == VolumeAction::Up {
+                    0.1
+                } else {
+                    -0.1
+                };
+                let level = (volume.GetMasterVolumeLevelScalar()? + step).clamp(0.0, 1.0);
+                volume.SetMasterVolumeLevelScalar(level, context)
+            }
+        }
     }
 }
 

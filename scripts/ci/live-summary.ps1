@@ -43,8 +43,8 @@ function Get-WiriLiveSummaryFailures {
         forms_overlapping_pairs = 0; settle_positioning_per_s = 0; terminals_settle_positioning_per_s = 0
         ctl_failures_while_an_app_hung = 0; ctl_output_files_with_non_ascii = 0
         wiri_visible_windows_of_its_own = 0; wiri_new_console_windows_at_start = 0; wiri_exe_titled_windows_listed = 0
-        wiri_subsystem = 2; wiri_ctl_subsystem = 3; test_windows_moved_by_wiri = 3; forms_inside_work_area = 3
-        forms_on_screen_after_terminals_closed = 3; windows_hidden_on_workspace_2 = 3
+        wiri_subsystem = 2; wiri_ctl_subsystem = 3; test_windows_moved_by_wiri = 3; forms_inside_work_area = 1
+        forms_on_screen_after_terminals_closed = 1; windows_hidden_on_workspace_2 = 3
         windows_visible_back_on_workspace_1 = 3; windows_hidden_while_wiri_dead = 3; windows_visible_after_restart = 3
         hotkey_workspace_hidden = 3; hotkey_workspace_back_visible = 3
         h1_unknown_modifier_warnings = 1; h1_unsupported_modifier_warnings = 1; h1_rejected_binds_registered = 0

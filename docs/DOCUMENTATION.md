@@ -44,7 +44,7 @@
 - ✅ Compiles with zero warnings/errors
 - ✅ 59 unit tests passing
 - ✅ Runs on `aarch64-pc-windows-msvc` (ARM64)
-- ✅ 22 default hotkeys (Ctrl+Alt prefix)
+- ✅ Windows-key shortcuts for window and workspace navigation
 - ✅ Full tiling lifecycle (add, remove, focus, move, scroll, fullscreen, float)
 - ✅ Interactive move/resize via mouse (Alt+Left/Right drag)
 - ✅ DWM border color focus rendering (Windows 11+)
@@ -248,7 +248,7 @@ depth is limited to 8, a file that includes itself is an error, and the included
 
 | Option | Meaning |
 |---|---|
-| `mod-key "ctrl-alt"` | what `Mod` means in binds: `ctrl-alt` (default), `alt`, `ctrl`, `super`, `win-alt`, `ctrl-shift` |
+| `mod-key "ctrl-alt"` | options for `Mod` include `super` (Win, set in the shipped profile), `ctrl-alt`, `alt`, `ctrl`, `win-alt` and `ctrl-shift` |
 | `keyboard { repeat-delay N; repeat-rate N; numlock }` | `repeat-rate` also paces held-key binds |
 | `mouse { natural-scroll; scroll-speed N; acceleration N; sensitivity N; tap-to-click }` | wiri's own wheel binds; `scroll-factor N` is niri's name for `scroll-speed` |
 | `touchpad { off; }` | disable Wiri's Precision Touchpad gestures and restore the Windows swipe settings it took over |
@@ -447,31 +447,21 @@ Windows assignments. On other builds, set the corresponding Windows touchpad swi
 
 ### Default Key Bindings
 
-All default bindings use the `Ctrl+Alt` prefix:
+The shipped profile uses Win as `Mod`. It starts with gapless tiling and gives
+each new tiled window the full work area. The hotkey sheet stays closed at startup.
+Open it with `Win+Shift+/`, view active bindings with `wiri-ctl bindings`, or
+see the full configuration in [default_config.kdl](../resources/default_config.kdl).
 
-| Key | Action | Description |
-|---|---|---|
-| ← / → | `focus-column-left` / `focus-column-right` | Focus adjacent column |
-| ↑ / ↓ | `focus-up` / `focus-down` | Focus tile above/below in current column |
-| Shift+← / Shift+→ | `move-column-left` / `move-column-right` | Move entire column left/right |
-| Q | `close-window` | Close focused window |
-| Enter | `spawn cmd.exe` | Open terminal |
-| F | `toggle-fullscreen` | Toggle focused window fullscreen |
-| T | `toggle-floating` | Toggle focused window floating |
-| H | `scroll-left` | Scroll workspace left |
-| L | `scroll-right` | Scroll workspace right |
-| Space | `overview` | Toggle overview (zoom out) mode |
-| ` (Grave) | `focus-previous` | Focus the window you were on before (niri's `Mod+Tab`; with the Ctrl+Alt prefix that chord is Windows' task switcher) |
-| O | `overview-select` | Select window and exit overview |
-| Shift+Q | `quit` | Exit wiri |
-| 1–9 | `switch-workspace 1`–`9` | Switch to workspace |
-| , / . | `consume-window-into-column` / `expel-window-from-column` | niri: the first window of the column on the right moves under the focused window / the bottom window of the focused column gets a column of its own on the right |
-| Shift+[ / Shift+] | `consume-or-expel-window-left` / `consume-or-expel-window-right` | niri: a window alone in its column joins the column on that side (at the bottom); one of several leaves its column on that side |
-| K / J | `move-window-up` / `move-window-down` | niri: swap the window with the one above / below in its column |
-| Home / End | `focus-column-first` / `focus-column-last` | Focus the first / last column |
-| Shift+Home / Shift+End | `move-column-to-first` / `move-column-to-last` | Move the focused column to the start / end of the strip |
-| Shift+F | `maximize-column` | niri: the column is as wide as the view (toggle, also for a column of one window) |
-| M | `maximize-window-to-edges` | niri: the window fills the work area, no gap, no border, and keeps its column (toggle) |
+| Keys | Action |
+|---|---|
+| Win+H / Win+Right | Focus the adjacent column |
+| Win+K / Win+J | Focus the window or workspace above / below |
+| Win+Shift+H / Win+Shift+L | Move the focused column left / right |
+| Win+O | Toggle overview |
+| Win+1–9 / Win+Tab | Focus a numbered workspace / the previous workspace |
+| Win+Space | Toggle the Start menu |
+| Win+F / Win+Shift+F | Maximize the column / toggle fullscreen |
+| Volume up / volume down / mute | Adjust Windows output volume by 10 percentage points or toggle mute |
 
 ### Mouse Bindings
 

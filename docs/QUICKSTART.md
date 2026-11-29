@@ -41,49 +41,28 @@ any directory on PATH) and you're done.
 .\target\release\wiri.exe
 ```
 
-You'll see a tray icon (right-click for the menu).  Open a few apps —
-they will be added to the current workspace's scrollable strip
-automatically.  No window is ever resized to fit another; instead the
-strip extends infinitely to the right and you scroll between columns.
+A tray icon appears. Newly tiled windows fill the monitor's work area and
+join the current workspace's scrollable strip. On a Precision Touchpad,
+swipe left with three fingers for the next window or right for the previous one.
 
 ## 4. Default keybindings
 
-All bindings can be remapped in `config.kdl`.  The default modifier is
-**Ctrl+Alt**.
-
-| Key combo            | Action                                  |
-| -------------------- | --------------------------------------- |
-| `Ctrl+Alt+←/→`       | Focus column left / right               |
-| `Ctrl+Alt+↑/↓`       | Focus up / down within a column         |
-| `Ctrl+Alt+Shift+←/→` | Move the focused column left / right    |
-| `Ctrl+Alt+H/L`       | Scroll the view left / right (vim-keys) |
-| `Ctrl+Alt+1..9`      | Switch to workspace N                   |
-| `Ctrl+Alt+Space`     | Toggle overview (zoom out)              |
-| `Win+Space`          | Open or close the Start menu            |
-| ``Ctrl+Alt+` ``      | Focus the previous window               |
-| `Ctrl+Alt+F`         | Toggle fullscreen                       |
-| `Ctrl+Alt+T`         | Toggle floating                         |
-| `Ctrl+Alt+Q`         | Close the focused window                |
-| `Ctrl+Alt+Return`    | Open `cmd.exe`                          |
-| `Ctrl+Alt+Shift+Q`   | Quit wiri                               |
-| `Alt + Left-drag`    | Interactive move                        |
-| `Alt + Right-drag`   | Interactive resize at the window edge   |
-
-When Mod is set to Win, `Ctrl+Alt+Space` still toggles overview.
+The default Mod key is **Win**. Press `Win+Shift+/` to open the hotkey sheet
+or run `wiri-ctl bindings` for your active bindings. The
+[README](../README.md#default-key-bindings) lists the most common shortcuts.
 
 ## 5. Edit the config
 
 wiri looks for `config.kdl` in this order:
 
-1. `$WIRI_CONFIG` (explicit override)
-2. `%APPDATA%\wiri\config.kdl`            ← canonical Windows location
-3. `%USERPROFILE%\.config\wiri\config.kdl` ← XDG-style fallback
+1. `--config` on the command line
+2. `$WIRI_CONFIG`
+3. `$NIRI_CONFIG`
+4. `%APPDATA%\wiri\config.kdl`
 
-Copy the bundled `resources/default_config.kdl` to that location:
+On a fresh install, Wiri creates the bundled configuration at the last path.
 
 ```powershell
-mkdir $env:APPDATA\wiri -ErrorAction SilentlyContinue
-copy resources\default_config.kdl $env:APPDATA\wiri\config.kdl
 notepad $env:APPDATA\wiri\config.kdl
 ```
 

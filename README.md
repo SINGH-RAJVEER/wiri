@@ -42,7 +42,7 @@ Download prebuilt binaries for x86_64 and ARM64 Windows from the [latest release
 
 | | |
 | :---: | :---: |
-| ![The overview: workspaces zoomed out](docs/assets/shot-overview.png)<br>**Overview.** The workspaces zoomed out, with live window thumbnails. Toggle it with `Ctrl+Alt+Space`. | ![A tabbed column](docs/assets/shot-tabbed.png)<br>**Tabbed column.** A tab indicator sits on the column's edge, and the second window is the one shown. |
+| ![The overview: workspaces zoomed out](docs/assets/shot-overview.png)<br>**Overview.** The workspaces zoomed out, with live window thumbnails. Toggle it with `Win+O`. | ![A tabbed column](docs/assets/shot-tabbed.png)<br>**Tabbed column.** A tab indicator sits on the column's edge, and the second window is the one shown. |
 | ![A focused window with a focus ring and border](docs/assets/shot-decorated.png)<br>**Focus ring and border.** The focused window gets a coloured ring and border. The others keep a grey frame. | ![The Important Hotkeys overlay](docs/assets/shot-hotkeys.png)<br>**Important Hotkeys.** The overlay lists the bound keys and what they do. Any key or click closes it. |
 | ![A workspace switch in progress](docs/assets/shot-workspace-slide.png)<br>**Workspace switch.** Caught mid-animation: the windows slide as the workspace changes. | ![Three tiled columns with gaps](docs/assets/shot-three-windows.png)<br>**Columns on the strip.** Three columns with gaps. The focused window has a blue ring. |
 
@@ -63,31 +63,30 @@ cargo build --release
 
 The build produces `target\release\wiri.exe` (the window manager) and `target\release\wiri-ctl.exe` (the command-line client). There is no installer, so copy them to any folder on your PATH.
 
-A tray icon appears. Open a few apps, and each one joins the current workspace's strip. To quit, run `wiri-ctl quit`, use the tray menu, or press `Ctrl+Alt+Shift+Q`. To start wiri with Windows, run `wiri.exe --register-startup`. It writes only to your per-user Run key.
+A tray icon appears. New tiled windows fill the monitor's work area and join the workspace's scrollable strip. To quit, run `wiri-ctl quit`, use the tray menu, or press `Win+Shift+E`. To start wiri with Windows, run `wiri.exe --register-startup`. It writes only to your per-user Run key.
 
 wiri reads its config from `%APPDATA%\wiri\config.kdl`. Edit the file and save, and wiri reloads it. The full walkthrough is in [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
 ## Default key bindings
 
-The default Mod key is **Ctrl+Alt**, and you can remap any shortcut in your config.
+The default Mod key is **Win**, and you can remap shortcuts in your config. Press `Win+Shift+/` for the hotkey sheet or run `wiri-ctl bindings` for your active bindings.
 
 | Key combo | Action |
 | --- | --- |
-| `Ctrl+Alt+←/→` | Focus column left / right |
-| `Ctrl+Alt+↑/↓` | Focus up / down within a column |
-| `Ctrl+Alt+Shift+←/→` | Move the focused column left / right |
-| `Ctrl+Alt+H/L` | Scroll the view left / right (vim-keys) |
-| `Ctrl+Alt+1..9` | Switch to workspace N |
-| `Ctrl+Alt+Space` | Toggle overview (zoom out) |
+| `Win+H` / `Win+Right` | Focus column left / right |
+| `Win+K` / `Win+J` | Focus window or workspace up / down |
+| `Win+Shift+H/L` | Move the focused column left / right |
+| `Win+1..9` | Switch to workspace N |
+| `Win+O` | Toggle overview (zoom out) |
 | `Win+Space` | Open or close the Start menu |
-| ``Ctrl+Alt+` `` | Focus the previous window |
-| `Ctrl+Alt+F` | Toggle fullscreen |
-| `Ctrl+Alt+T` | Toggle floating |
-| `Ctrl+Alt+Q` | Close the focused window |
-| `Ctrl+Alt+Return` | Open `cmd.exe` |
-| `Ctrl+Alt+Shift+Q` | Quit wiri |
-| `Alt` + left-drag | Interactive move |
-| `Alt` + right-drag | Interactive resize at the window edge |
+| `Win+Tab` | Return to the previous workspace |
+| `Win+F` / `Win+Shift+F` | Maximize the column / toggle fullscreen |
+| `Win+V` | Toggle floating |
+| `Win+Q` | Close the focused window |
+| `Win+T` | Open a terminal |
+| `Win+E` | Open File Explorer |
+| `Win+Enter` | Lock the session |
+| `Win+Shift+E` | Quit wiri |
 
 ## Configuration
 

@@ -33,7 +33,7 @@ function Invoke-LaneEPerf {
         machine = $env:COMPUTERNAME; os = @(); observer_reported_os = [Environment]::OSVersion.VersionString
         collector_bitness = [IntPtr]::Size * 8; logical_processors = [Environment]::ProcessorCount
         utc = [DateTime]::UtcNow.ToString('o'); source_commit = ''; binary_version = ''
-        configuration = 'shipped default_config.kdl; -v --no-autostart; tray on, animations/status bar/focus-follows-mouse off'
+        configuration = 'shipped default_config.kdl; -v --no-autostart; tray and focus-follows-mouse on, animations and status bar off'
         cold_definition = 'OS process creation to complete successful get_state reply / both pre-existing sentinels resized to tiled heights with disjoint rects and at least one on-screen (scrolled-out tiles may be parked below monitors)'
         switches_method = 'NtQuerySystemInformation(SystemProcessInformation) per-thread cumulative ContextSwitches delta / elapsed QPC seconds; process/TID creation identity matched. Endpoint-based lower bound: exited threads and threads born+exited between snapshots cannot be fully counted.'
         action_definition = 'log deltas from just before one action through 600 ms after it; all managed windows, not just the target'

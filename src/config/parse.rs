@@ -145,7 +145,8 @@ mod tests {
         }
         for bind in &cfg.binds.hotkeys {
             assert!(
-                bind.vk_code().is_some(),
+                bind.vk_code().is_some()
+                    || crate::input::pointer::parse_trigger(&bind.key).is_some(),
                 "{}: unknown key '{}' in bind '{} {:?}'",
                 label,
                 bind.key,
@@ -186,36 +187,25 @@ mod tests {
         );
     }
 
-    /// `width` / `color` are valid in `border`, `focus-ring` and `shadow`; they must stay in
-    /// their own blocks (the focus ring's used to overwrite the border's).
     #[test]
-    fn the_default_config_layout_values_stay_in_their_own_blocks() {
-        let cfg = parse_kdl_config(include_str!("../../resources/default_config.kdl")).unwrap();
-        assert_eq!(cfg.layout.border_width, 4);
-        assert_eq!(cfg.layout.border_color, "#4d4d4d");
-        assert_eq!(cfg.layout.border_color_focused, "#3381d9");
-        assert_eq!(cfg.layout.focus_ring_width, 3);
-        assert_eq!(cfg.layout.focus_ring_color, "#3381d9");
-        assert_eq!(cfg.layout.inner_gaps, 16.0);
-        assert_eq!(cfg.layout.outer_gaps, 8.0);
+    fn the_default_config_uses_gapless_tiling_and_quiet_startup() {
+        let cfg = Config::default_config();
+        assert_eq!(cfg.layout.border_width, 0);
+        assert_eq!(cfg.layout.focus_ring_width, 0);
+        assert_eq!(cfg.layout.inner_gaps, 0.0);
+        assert_eq!(cfg.layout.outer_gaps, 0.0);
         assert!(!cfg.layout.shadow_enable);
+        assert!(cfg.hotkey_overlay.skip_at_startup);
+        assert_eq!(cfg.gestures.hot_corners.enabled(), [false; 4]);
+        assert!(cfg.input.focus_follows_mouse);
+        assert_eq!(cfg.input.focus_max_scroll_percent, Some(0.0));
     }
 
-    /// A decoded `binds {}` block counts alone (no hidden built-ins), so the configs wiri
-    /// ships must opt in to the built-in keymap explicitly; otherwise a first run would
-    /// register only the written binds (53 of the 70 chords) and the minimal example none.
     #[test]
-    fn the_shipped_configs_opt_in_to_the_builtin_keymap() {
-        for (name, text) in [
-            (
-                "default_config",
-                include_str!("../../resources/default_config.kdl"),
-            ),
-            ("minimal", include_str!("../../examples/minimal.kdl")),
-        ] {
-            let cfg = parse_kdl_config(text).unwrap();
-            assert!(cfg.binds.extend_defaults, "{name} must say extend-defaults");
-        }
+    fn adding_builtin_bindings_is_opt_in() {
+        let minimal = parse_kdl_config(include_str!("../../examples/minimal.kdl")).unwrap();
+        assert!(minimal.binds.extend_defaults);
+        assert!(!Config::default_config().binds.extend_defaults);
         let cfg = parse_kdl_config("binds { Mod+Q { close-window; } }").unwrap();
         assert!(
             !cfg.binds.extend_defaults,
@@ -224,8 +214,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_config_binds_what_the_old_one_did() {
-        let cfg = parse_kdl_config(include_str!("../../resources/default_config.kdl")).unwrap();
+    fn the_default_config_uses_the_windows_keymap() {
+        let cfg = Config::default_config();
+        assert_eq!(cfg.input.mod_key, "super");
         let binds = &cfg.binds.hotkeys;
         let find = |mods: &[&str], key: &str| {
             binds.iter().find(|b| {
@@ -236,16 +227,16 @@ mod tests {
                         .all(|m| b.modifiers.iter().any(|x| x.eq_ignore_ascii_case(m)))
             })
         };
-        let left = find(&["Mod"], "Left").expect("Mod+Left");
+        let left = find(&["Mod"], "H").expect("Mod+H");
         assert_eq!(
             left.parse_action(),
             Some(crate::input::Action::FocusColumnLeft)
         );
         let q = find(&["Mod"], "Q").expect("Mod+Q");
         assert_eq!(q.parse_action(), Some(crate::input::Action::CloseWindow));
-        let esc = find(&[], "Escape").expect("Escape");
+        let overview = find(&["Mod"], "O").expect("Mod+O");
         assert_eq!(
-            esc.parse_action(),
+            overview.parse_action(),
             Some(crate::input::Action::OverviewToggle)
         );
         let ws3 = find(&["Mod"], "3").expect("Mod+3");
@@ -253,9 +244,9 @@ mod tests {
             ws3.parse_action(),
             Some(crate::input::Action::FocusWorkspace(3))
         );
-        let quit = find(&["Mod", "Shift"], "Q").expect("Mod+Shift+Q");
+        let quit = find(&["Mod", "Shift"], "E").expect("Mod+Shift+E");
         assert_eq!(quit.parse_action(), Some(crate::input::Action::Quit));
-        let term = find(&["Mod"], "Return").expect("Mod+Return");
+        let term = find(&["Mod"], "T").expect("Mod+T");
         assert_eq!(
             term.parse_action(),
             Some(crate::input::Action::SpawnCmd(

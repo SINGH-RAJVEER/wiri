@@ -789,7 +789,7 @@ async fn run() -> Result<()> {
         });
     }
 
-    print_help();
+    info!("Run `wiri-ctl bindings` to see active shortcuts or `wiri-ctl quit` to exit.");
 
     // Animations have their own frame worker; idle animations need no polling. While
     // timelines run it waits for the presentation clock instead of a fixed 16 ms timer:
@@ -1457,36 +1457,6 @@ fn sync_monitors_from_backend(
         });
     }
     refresh_native_bounds_batch(handle, engine);
-}
-
-fn print_help() {
-    info!("══════════════════════════════════════════");
-    info!("Navigation │ Ctrl+Alt+←/→ Focus columns");
-    info!("           │ Ctrl+Alt+↑/↓ Focus in column");
-    info!("──────────────────────────────────────────");
-    info!("Window Mgmt│ Ctrl+Alt+Q Close window");
-    info!("           │ Ctrl+Alt+Enter Terminal");
-    info!("──────────────────────────────────────────");
-    info!("Move       │ Ctrl+Alt+Shift+←/→ Move column");
-    info!("──────────────────────────────────────────");
-    info!("Fullscreen │ Ctrl+Alt+F Toggle fullscreen");
-    info!("──────────────────────────────────────────");
-    info!("Floating   │ Ctrl+Alt+T Toggle floating");
-    info!("──────────────────────────────────────────");
-    info!("Scroll     │ Ctrl+Alt+H/L Scroll workspace");
-    info!("──────────────────────────────────────────");
-    info!("Workspaces │ Ctrl+Alt+1-9 Switch workspace");
-    info!("Overview   │ Ctrl+Alt+Space Zoom out grid");
-    info!("           │ Escape         Exit overview (overview-only)");
-    info!("           │ Ctrl+Alt+O     Select window");
-    info!("──────────────────────────────────────────");
-    info!("Tabs       │ Ctrl+Alt+\\  Toggle tabbed column");
-    info!("           │ Ctrl+Alt+]/[ Next/prev tab");
-    info!("──────────────────────────────────────────");
-    info!("IPC        │ wiri-ctl state | windows | quit");
-    info!("──────────────────────────────────────────");
-    info!("Quit: Ctrl+C or Ctrl+Alt+Shift+Q");
-    info!("══════════════════════════════════════════");
 }
 
 fn handle_backend_event(
