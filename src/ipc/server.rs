@@ -1813,11 +1813,7 @@ impl IpcServer {
                 }
             }
             IpcMessage::ListBindings => {
-                // Pull the snapshot from the message-loop module; never blocks,
-                // never touches the engine, no backend lookups.  Includes
-                // bindings that successfully registered with Windows so users
-                // see what the daemon really listens for (vs the config file).
-                let raw = crate::backend::message_loop::current_bindings();
+                let (raw, refused) = crate::backend::message_loop::binding_diagnostics();
                 let bindings: Vec<BindingInfo> = raw
                     .into_iter()
                     .map(|b| BindingInfo {
@@ -1828,7 +1824,23 @@ impl IpcServer {
                         chord: format_chord(b.modifiers, b.vk_code),
                     })
                     .collect();
-                serde_json::json!({"success": true, "result": { "bindings": bindings }})
+                let refused: Vec<serde_json::Value> = refused
+                    .into_iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "id": r.id,
+                            "chord": format_chord(r.modifiers, r.vk_code),
+                            "modifiers": r.modifiers,
+                            "vk_code": r.vk_code,
+                            "action": r.action,
+                            "error": r.error,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "success": true,
+                    "result": { "bindings": bindings, "refused": refused },
+                })
             }
             IpcMessage::MoveColumnToMonitor { direction } => {
                 info!("IPC: MoveColumnToMonitor direction={}", direction);

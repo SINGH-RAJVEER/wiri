@@ -1647,53 +1647,126 @@ fn print_bindings(resp: &serde_json::Value) {
         .and_then(|b| b.as_array())
         .cloned()
         .unwrap_or_default();
+    let refusals = refused_binding_lines(resp);
     if bindings.is_empty() {
-        outln!("No hotkey bindings registered.");
-        outln!("If the daemon just started, try again in a moment; otherwise");
-        outln!("check the logs for `RegisterHotKey` failures.");
-        return;
-    }
-
-    outln!(
-        "  {:<5}  {:<28}  {:<7}  {:<5}  {}",
-        "ID",
-        "CHORD",
-        "MODS",
-        "VK",
-        "ACTION"
-    );
-    outln!(
-        "  {:<5}  {:<28}  {:<7}  {:<5}  {}",
-        "─".repeat(5),
-        "─".repeat(28),
-        "─".repeat(7),
-        "─".repeat(5),
-        "─".repeat(30),
-    );
-
-    for b in &bindings {
-        let id = b.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-        let chord = b.get("chord").and_then(|v| v.as_str()).unwrap_or("?");
-        let mods = b.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
-        let vk = b.get("vk_code").and_then(|v| v.as_u64()).unwrap_or(0);
-        let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("?");
+        outln!("No active hotkey bindings.");
+        if refusals.is_none() {
+            outln!("If the daemon just started, try again in a moment.");
+        }
+    } else {
         outln!(
-            "  {:<5}  {:<28}  0x{:04X}   0x{:02X}   {}",
-            id,
-            truncate(chord, 28),
-            mods,
-            vk,
-            truncate(action, 30),
+            "  {:<5}  {:<28}  {:<7}  {:<5}  {}",
+            "ID",
+            "CHORD",
+            "MODS",
+            "VK",
+            "ACTION"
+        );
+        outln!(
+            "  {:<5}  {:<28}  {:<7}  {:<5}  {}",
+            "─".repeat(5),
+            "─".repeat(28),
+            "─".repeat(7),
+            "─".repeat(5),
+            "─".repeat(30),
+        );
+
+        for b in &bindings {
+            let id = b.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let chord = b.get("chord").and_then(|v| v.as_str()).unwrap_or("?");
+            let mods = b.get("modifiers").and_then(|v| v.as_u64()).unwrap_or(0);
+            let vk = b.get("vk_code").and_then(|v| v.as_u64()).unwrap_or(0);
+            let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("?");
+            outln!(
+                "  {:<5}  {:<28}  0x{:04X}   0x{:02X}   {}",
+                id,
+                truncate(chord, 28),
+                mods,
+                vk,
+                truncate(action, 30),
+            );
+        }
+
+        outln!();
+        outln!(
+            "  {} binding{} active.",
+            bindings.len(),
+            if bindings.len() == 1 { "" } else { "s" }
         );
     }
+    match refusals {
+        Some(lines) => {
+            for line in lines {
+                outln!("{}", line);
+            }
+        }
+        None if !bindings.is_empty() => {
+            // Absence of the field is not proof that Windows accepted everything:
+            // a daemon older than this CLI never reports refusals at all.
+            outln!("  The daemon reported no refused chords.  If one still does");
+            outln!("  nothing, see docs/TROUBLESHOOTING.md.");
+        }
+        None => {}
+    }
+}
 
-    outln!();
-    outln!(
-        "  {} binding{} registered.  See `docs/TROUBLESHOOTING.md` for known",
-        bindings.len(),
-        if bindings.len() == 1 { "" } else { "s" }
-    );
-    outln!("  Windows hotkey conflicts that may swallow your chord.");
+/// Rows for the "Windows refused these chords" section of `test-bindings`, or
+/// `None` when the daemon reported no refusals (the common case) or predates the
+/// `refused` field.
+///
+/// Kept separate from [`print_bindings`] so the parsing and wording are testable
+/// without capturing stdout.
+fn refused_binding_lines(resp: &serde_json::Value) -> Option<Vec<String>> {
+    let rows = resp.pointer("/result/refused").and_then(|r| r.as_array())?;
+    if rows.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        String::new(),
+        format!(
+            "  {} chord{} Windows refused.",
+            rows.len(),
+            if rows.len() == 1 { "" } else { "s" },
+        ),
+        "  These chords have no WM_HOTKEY fallback. The keyboard hook can still handle them."
+            .to_string(),
+    ];
+    // 1409 is ERROR_HOTKEY_ALREADY_REGISTERED: another program owns the chord.
+    // Any other error (1459, a non-interactive window station, for one) is not
+    // that, and saying so would send the user hunting for the wrong culprit.
+    let all_already_registered = rows.iter().all(|row| {
+        row.get("error")
+            .and_then(|v| v.as_str())
+            .is_some_and(|e| e.contains("1409"))
+    });
+    for row in rows {
+        let chord = row.get("chord").and_then(|v| v.as_str()).unwrap_or("?");
+        let action = row.get("action").and_then(|v| v.as_str()).unwrap_or("?");
+        let error = row
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        lines.push(format!(
+            "    {:<28}  {:<28}  {}",
+            chord,
+            truncate(action, 40),
+            error,
+        ));
+    }
+    lines.push(String::new());
+    if all_already_registered {
+        lines.push(
+            "  Another program owns that chord, and may still act on it as well.  Close it,"
+                .to_string(),
+        );
+        lines.push("  or rebind in config.kdl.".to_string());
+    } else {
+        lines.push(
+            "  Windows refused it for the reason above.  (Error 1459 means wiri is".to_string(),
+        );
+        lines.push("  running in a session without an interactive window station.)".to_string());
+    }
+    Some(lines)
 }
 
 /// Format the response to `GetBindings` (`wiri-ctl bindings`) as a
@@ -2032,11 +2105,71 @@ fn split_quoted_words(words: Vec<String>) -> (Vec<String>, Vec<bool>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        fold_to_ascii, format_focus, format_query_result, raw_request_text, request_for,
-        schema_warning, split_quoted_words, Cli, Commands,
+        fold_to_ascii, format_focus, format_query_result, raw_request_text, refused_binding_lines,
+        request_for, schema_warning, split_quoted_words, Cli, Commands,
     };
     use clap::Parser;
     use wiri::ipc::IpcMessage;
+
+    #[test]
+    fn test_bindings_lists_chords_windows_refused() {
+        let resp = serde_json::json!({
+            "success": true,
+            "result": {
+                "bindings": [{
+                    "id": 32781, "chord": "Ctrl+Alt+Space", "modifiers": 3,
+                    "vk_code": 32, "action": "OverviewToggle"
+                }],
+                "refused": [{
+                    "id": 32781, "chord": "Ctrl+Alt+Space", "modifiers": 3,
+                    "vk_code": 32, "action": "OverviewToggle",
+                    "error": "Hot key is already registered. (os error 1409)"
+                }]
+            }
+        });
+        let text = refused_binding_lines(&resp)
+            .expect("a refusal section")
+            .join("\n");
+        assert!(text.contains("1 chord Windows refused"), "{text}");
+        assert!(text.contains("Ctrl+Alt+Space"), "{text}");
+        assert!(text.contains("OverviewToggle"), "{text}");
+        assert!(text.contains("os error 1409"), "{text}");
+        assert!(text.contains("Another program owns that chord"), "{text}");
+    }
+
+    #[test]
+    fn test_bindings_does_not_blame_another_program_for_other_errors() {
+        // Seen for real on a non-interactive window station: every chord fails
+        // with 1459, and "another program owns it" would be the wrong advice.
+        let resp = serde_json::json!({
+            "success": true,
+            "result": {
+                "bindings": [],
+                "refused": [{
+                    "id": 32768, "chord": "Ctrl+Alt+F12", "modifiers": 3,
+                    "vk_code": 123, "action": "FocusWorkspace(2)",
+                    "error": "This operation requires an interactive window station. (os error 1459)"
+                }]
+            }
+        });
+        let text = refused_binding_lines(&resp)
+            .expect("a refusal section")
+            .join("\n");
+        assert!(text.contains("os error 1459"), "{text}");
+        assert!(!text.contains("Another program owns"), "{text}");
+        assert!(text.contains("Error 1459 means"), "{text}");
+    }
+
+    #[test]
+    fn test_bindings_without_refusals_prints_no_section() {
+        // A daemon that refused nothing, and a daemon old enough not to send the
+        // field at all, both render the plain table.
+        let none_refused =
+            serde_json::json!({"success": true, "result": {"bindings": [], "refused": []}});
+        assert!(refused_binding_lines(&none_refused).is_none());
+        let old_daemon = serde_json::json!({"success": true, "result": {"bindings": []}});
+        assert!(refused_binding_lines(&old_daemon).is_none());
+    }
 
     /// The request a command line sends to the daemon.
     fn request_of(args: &[&str]) -> IpcMessage {

@@ -421,13 +421,19 @@ fn is_overview_escape_binding(mods: u32, vk: u32, action: &Action) -> bool {
 
 /// Register a list of hotkeys with Windows, returning the IDs and the action map
 /// of the ones that Windows accepted.
+///
+/// Also returns a row for every chord Windows refused.  A refusal is not fatal:
+/// the low-level keyboard hook is the primary dispatch path, so the chord keeps
+/// working while the hook is active.  The rows exist so that diagnostics can say
+/// that, instead of implying the chord was registered.
 fn register_hotkeys(
     hwnd: HWND,
     hotkeys: &[(u32, u32, Action)],
     hook_active: bool,
-) -> (Vec<i32>, HashMap<i32, Action>) {
+) -> (Vec<i32>, HashMap<i32, Action>, Vec<RefusedBinding>) {
     let base_id = 32768i32;
     let mut registered_ids: Vec<i32> = Vec::new();
+    let mut refused: Vec<RefusedBinding> = Vec::new();
 
     for (i, (mods, vk, action)) in hotkeys.iter().enumerate() {
         let id = base_id + i as i32;
@@ -471,12 +477,20 @@ fn register_hotkeys(
                 "FAIL hotkey id={} mods=0x{:X} vk=0x{:02X} {:?} os_err={}",
                 id, mods, vk, action, err
             );
+            refused.push(RefusedBinding {
+                id,
+                modifiers: *mods,
+                vk_code: *vk,
+                action: format!("{:?}", action),
+                error: err.to_string(),
+            });
         }
     }
     info!(
-        "Hotkeys: {}/{} registered",
+        "Hotkeys: {}/{} registered, {} refused by Windows",
         registered_ids.len(),
-        hotkeys.len()
+        hotkeys.len(),
+        refused.len()
     );
 
     let action_map: HashMap<i32, Action> = hotkeys
@@ -486,7 +500,7 @@ fn register_hotkeys(
         .map(|(i, (_, _, action))| (base_id + i as i32, action.clone()))
         .collect();
 
-    (registered_ids, action_map)
+    (registered_ids, action_map, refused)
 }
 
 fn visible_binding_ids(
@@ -529,12 +543,31 @@ struct HotkeyThreadState {
 
 static HOTKEY_THREAD: Mutex<Option<HotkeyThreadState>> = Mutex::new(None);
 
-/// Snapshot of the currently registered hotkey bindings, refreshed by the
-/// hotkey thread on every `register_hotkeys` call (initial + hot-reload).
-/// Exposed via `MessageLoop::current_bindings()` so the IPC `ListBindings`
-/// handler can return what the daemon really registered (vs what was in the
-/// config) — useful for diagnosing why a chord isn't firing.
-static REGISTERED_BINDINGS: Mutex<Vec<RegisteredBinding>> = Mutex::new(Vec::new());
+/// Active bindings and registration failures from the same pass.
+static BINDING_SNAPSHOT: Mutex<(Vec<RegisteredBinding>, Vec<RefusedBinding>)> =
+    Mutex::new((Vec::new(), Vec::new()));
+
+/// A configured chord that `RegisterHotKey` refused. It has no `WM_HOTKEY`
+/// fallback and can still be handled by the low-level keyboard hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedBinding {
+    /// Win32 hotkey id the failed `RegisterHotKey` used.
+    pub id: i32,
+    /// Win32 MOD_* bitmask (1=Alt, 2=Ctrl, 4=Shift, 8=Win).
+    pub modifiers: u32,
+    /// Win32 VK_* virtual key code.
+    pub vk_code: u32,
+    /// Action the chord would fire, Debug-formatted like `RegisteredBinding::action`.
+    pub action: String,
+    /// The OS error `RegisterHotKey` returned, e.g. "Hot key is already registered.
+    /// (os error 1409)".
+    pub error: String,
+}
+
+/// Active chords and registration failures from the most recent pass.
+pub(crate) fn binding_diagnostics() -> (Vec<RegisteredBinding>, Vec<RefusedBinding>) {
+    BINDING_SNAPSHOT.lock().clone()
+}
 
 /// One registered hotkey binding, used by `MessageLoop::current_bindings`.
 #[derive(Debug, Clone)]
@@ -557,19 +590,18 @@ pub struct RegisteredBinding {
     pub title: Option<Option<String>>,
 }
 
-/// Refresh the global REGISTERED_BINDINGS snapshot after a (re-)registration
-/// pass.  Stores only bindings that Windows actually accepted (i.e. whose ID
-/// appears in `registered_ids`) so users get a true picture of what's live.
+/// Publish the active chords and failures together after (re-)registration.
 fn update_current_bindings_snapshot(
     hotkeys: &[(u32, u32, Action)],
-    registered_ids: &[i32],
+    visible_ids: &[i32],
     options: &HashMap<(u32, u32), BindOptions>,
+    refused: Vec<RefusedBinding>,
 ) {
     let base_id = 32768i32;
     let mut snap: Vec<RegisteredBinding> = Vec::with_capacity(hotkeys.len());
     for (i, (mods, vk, action)) in hotkeys.iter().enumerate() {
         let id = base_id + i as i32;
-        if !registered_ids.contains(&id) {
+        if !visible_ids.contains(&id) {
             continue;
         }
         snap.push(RegisteredBinding {
@@ -584,7 +616,7 @@ fn update_current_bindings_snapshot(
             title: options.get(&(*mods, *vk)).and_then(|o| o.title.clone()),
         });
     }
-    *REGISTERED_BINDINGS.lock() = snap;
+    *BINDING_SNAPSHOT.lock() = (snap, refused);
 }
 
 /// The rows of the key-bindings overlay: the chord and what it does, the action's name unless
@@ -604,10 +636,9 @@ fn overlay_rows(bindings: &[RegisteredBinding]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Return a clone of every hotkey currently registered with Windows.
-/// Empty when the hotkey thread hasn't started or registration failed.
+/// Return the hotkeys handled by the keyboard hook or registered with Windows.
 pub fn current_bindings() -> Vec<RegisteredBinding> {
-    REGISTERED_BINDINGS.lock().clone()
+    BINDING_SNAPSHOT.lock().0.clone()
 }
 
 pub struct MessageLoop {
@@ -758,12 +789,14 @@ impl MessageLoop {
             keys.set_unified_grid_chord_ms(chord_ms);
         }
         keyboard::configure_latin_fallback();
-        let (mut registered_ids, _) = register_hotkeys(hwnd, &current_hotkeys, hook_active);
+        let (mut registered_ids, _, refused) =
+            register_hotkeys(hwnd, &current_hotkeys, hook_active);
         // Snapshot mirror for `current_bindings()` queries from IPC.
         update_current_bindings_snapshot(
             &current_hotkeys,
             &visible_binding_ids(&current_hotkeys, &registered_ids, hook_active),
             &bind_options,
+            refused,
         );
 
         info!(
@@ -829,12 +862,13 @@ impl MessageLoop {
                         .lock()
                         .set_unified_grid_chord_ms(engine.read().unified_grid_chord_ms());
                     keyboard::configure_latin_fallback();
-                    let (new_ids, _) = register_hotkeys(hwnd, &new_hotkeys, hook_active);
+                    let (new_ids, _, refused) = register_hotkeys(hwnd, &new_hotkeys, hook_active);
                     registered_ids = new_ids;
                     update_current_bindings_snapshot(
                         &new_hotkeys,
                         &visible_binding_ids(&new_hotkeys, &registered_ids, hook_active),
                         &new_options,
+                        refused,
                     );
                     current_hotkeys = new_hotkeys;
                     info!("Hotkey reload complete");
@@ -1792,7 +1826,7 @@ pub fn show_hotkey_overlay(engine: &Arc<parking_lot::RwLock<TilingEngine>>) -> u
         info!("ShowKeyBindings: cheatsheet overlay not installed (main.rs wiring missing)");
         return 0;
     };
-    // Build a binding row list from the live REGISTERED_BINDINGS snapshot (what Windows actually
+    // Build a binding row list from the live snapshot (what Wiri actually
     // accepted); `hide-not-bound` drops the essential actions that have no key.
     let raw = current_bindings();
     let (prefix, hide_not_bound) = engine
@@ -2410,10 +2444,10 @@ mod tests {
 
         // Model successful registration without registering a native hotkey.
         let registered_ids: Vec<_> = (0..hotkeys.len()).map(|i| 32768 + i as i32).collect();
-        let saved = current_bindings();
-        update_current_bindings_snapshot(&hotkeys, &registered_ids, &options);
+        let saved = binding_diagnostics();
+        update_current_bindings_snapshot(&hotkeys, &registered_ids, &options, Vec::new());
         let snapshot = current_bindings();
-        *REGISTERED_BINDINGS.lock() = saved;
+        *BINDING_SNAPSHOT.lock() = saved;
         assert_eq!(snapshot.len(), 3);
         let rows = crate::overlay::hotkey_rows::curated_rows(&snapshot, MOD_CTRL, true);
         assert_eq!(

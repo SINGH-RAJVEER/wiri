@@ -5,6 +5,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Horizontal scrolling keeps tiled windows clipped to their own display. The shipped profile
+  animates horizontal movement for keyboard scrolling, focus reveals, and gesture settling.
+- `wiri-ctl test-bindings` reports the chords Windows refused and includes the system error.
+  The config decoder warns about accepted options that have no effect, and the config watcher
+  uses locks that remain usable after a panic.
+
 ## [0.1.2] — 2026-11-22
 
 - Overview displays workspace names in the gap above previews when a full line fits. Long names are shortened to the card width.
