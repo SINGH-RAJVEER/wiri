@@ -3,6 +3,7 @@
 //! SendInput runs after returning from the hook, on the existing input message pump.
 //! No engine lock, timer, worker, or device/system setting is needed.
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 
 use parking_lot::Mutex;
@@ -51,6 +52,13 @@ impl State {
         self.residual.reset();
     }
 
+    /// Every factor is 1: no device multiplier, no direction flip and no window rule. Each
+    /// event then passes through unchanged and the accumulator keeps no remainder, so the hook
+    /// can skip the hit test entirely (any change away from this resets the accumulator).
+    fn identity(&self) -> bool {
+        self.factors.is_empty() && self.device == (1.0, 1.0)
+    }
+
     fn factor(&self, window: WindowId, physical_wheel: bool, horizontal: bool) -> f64 {
         self.factors.get(&window).copied().unwrap_or(1.0)
             * if !physical_wheel {
@@ -63,9 +71,19 @@ impl State {
     }
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+/// Mirrors `State::identity`; written under the state lock, read lock-free by the hook.
+static IDENTITY: AtomicBool = AtomicBool::new(true);
+
+fn publish_identity(state: &State) {
+    IDENTITY.store(state.identity(), Ordering::Release);
+}
 
 pub(crate) fn configure(input: &InputConfig) {
-    STATE.lock().configure(input);
+    {
+        let mut state = STATE.lock();
+        state.configure(input);
+        publish_identity(&state);
+    }
     if input.touchpad_scroll_factor.is_some() {
         tracing::info!("touchpad scroll-factor stored but unapplied: WH_MOUSE_LL cannot identify finger-source scrolling; mouse factors apply to the shared Windows wheel stream");
     }
@@ -86,11 +104,16 @@ pub(crate) fn update(window: WindowId, factor: Option<f64>) {
         }
     }
     state.residual.reset();
+    publish_identity(&state);
 }
 
 /// True means the original event was replaced (or deliberately suppressed).
 /// The caller must first offer the event to pointer binds and skip our tagged events.
 pub(super) fn wheel(point: POINT, horizontal: bool, delta: i32) -> bool {
+    // The common configuration scales nothing: no WindowFromPoint, no lock, no dispatch.
+    if IDENTITY.load(Ordering::Acquire) {
+        return false;
+    }
     let hwnd = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
     if hwnd.0.is_null() {
         return false;
@@ -127,6 +150,9 @@ pub(super) fn wheel(point: POINT, horizontal: bool, delta: i32) -> bool {
 /// Continuous button motion bypasses the physical-wheel device multiplier.
 /// Window rules still apply to the resulting application scroll stream.
 pub(super) fn continuous_factor(point: POINT) -> f64 {
+    if IDENTITY.load(Ordering::Acquire) {
+        return 1.0;
+    }
     let hwnd = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
     STATE
         .lock()
@@ -183,6 +209,39 @@ mod tests {
         let mut state = State::default();
         state.configure(&decoded.config.input);
         state
+    }
+
+    #[test]
+    fn identity_fast_path_only_when_every_factor_is_one() {
+        assert!(State::default().identity());
+        assert!(configured_state("").identity());
+        assert!(configured_state("input { touchpad { scroll-factor 4; } }").identity());
+        for text in [
+            "input { mouse { scroll-factor 2; } }",
+            "input { mouse { scroll-factor horizontal=1 vertical=0.5; } }",
+            "input { mouse { natural-scroll true; } }",
+            "input { mouse { scroll-speed 2.5 } }",
+        ] {
+            assert!(!configured_state(text).identity(), "{text}");
+        }
+        let mut ruled = State::default();
+        ruled.factors.insert(WindowId::new(1), 2.0);
+        assert!(!ruled.identity());
+
+        // What the hook skips under identity: every event passes through unscaled, so the
+        // accumulator never holds a remainder that a later event could have used.
+        let mut state = configured_state("");
+        for (window, delta) in [(1, 120), (2, -7), (1, 33), (3, 1)] {
+            let window = WindowId::new(window);
+            for horizontal in [false, true] {
+                let factor = state.factor(window, true, horizontal);
+                assert_eq!(factor, 1.0);
+                assert_eq!(
+                    state.residual.scale(window, horizontal, delta, factor),
+                    delta
+                );
+            }
+        }
     }
 
     #[test]

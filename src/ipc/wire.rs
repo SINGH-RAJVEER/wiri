@@ -284,7 +284,13 @@ pub fn reply(dialect: Dialect, name: &str, mut response: Value) -> Value {
 /// Wiri-only events cannot be decoded by niri-ipc, so do not send those in its
 /// dialect. Niri events retain their exact externally tagged names and fields.
 pub fn event(dialect: Dialect, event: &IpcEvent) -> Option<Value> {
-    let value = serde_json::to_value(event).ok()?;
+    event_value(dialect, serde_json::to_value(event).ok()?)
+}
+
+/// [`event`] for an event that is already serialized (wiri's own shape, as
+/// `serde_json::to_value` gives it), so a caller that also reads the value does
+/// not serialize the event twice.
+pub fn event_value(dialect: Dialect, mut value: Value) -> Option<Value> {
     if dialect == Dialect::Wiri {
         return Some(value);
     }
@@ -311,8 +317,15 @@ pub fn event(dialect: Dialect, event: &IpcEvent) -> Option<Value> {
     ) {
         return None;
     }
+    let name = pascal_case(name);
+    // The payload moves into the niri envelope instead of being copied (a `windows_changed`
+    // carries every window).  A variant without data is `null`, as indexing gave.
+    let data = value
+        .as_object_mut()
+        .and_then(|object| object.remove("data"))
+        .unwrap_or(Value::Null);
     let mut map = serde_json::Map::new();
-    map.insert(pascal_case(name), value["data"].clone());
+    map.insert(name, data);
     Some(Value::Object(map))
 }
 

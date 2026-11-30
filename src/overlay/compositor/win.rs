@@ -1,6 +1,6 @@
 //! Native ownership stays on the existing hotkey/message thread. Commands never
 //! wait for that thread under the engine lock, and never call back into the engine.
-use super::{crop, geometry, Effect, Scene, Snapshot, Tile};
+use super::{blit, crop, geometry, Effect, Scene, Snapshot, Tile};
 use crate::utils::Rect;
 use parking_lot::Mutex;
 use std::cell::RefCell;
@@ -189,37 +189,36 @@ impl Canvas {
             height,
         })
     }
-    unsafe fn clear(&mut self) {
-        std::slice::from_raw_parts_mut(self.bits, self.width * self.height).fill(0);
+    fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: `bits` points to the `width * height` pixels CreateDIBSection allocated;
+        // they live as long as the bitmap, which `self` owns.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.width * self.height) }
     }
-    unsafe fn draw(&mut self, image: &Snapshot, dst: Rect, clip: Rect, origin: Rect, alpha: u8) {
-        if alpha == 0 {
-            return;
+    fn clear(&mut self) {
+        self.pixels().fill(0);
+    }
+    /// Zero the screen rectangle `r` of a canvas that shows `origin`.
+    fn clear_rect(&mut self, r: Rect, origin: Rect) {
+        let width = self.width;
+        let (x, y) = (
+            (r.loc.x - origin.loc.x) as usize,
+            (r.loc.y - origin.loc.y) as usize,
+        );
+        let pixels = self.pixels();
+        for row in y..y + r.size.h as usize {
+            pixels[row * width + x..row * width + x + r.size.w as usize].fill(0);
         }
-        let Some((visible, _)) = crop(dst, clip, image.width, image.height) else {
-            return;
-        };
-        let Some((visible, _)) = crop(visible, origin, visible.size.w, visible.size.h) else {
-            return;
-        };
-        let pixels = std::slice::from_raw_parts_mut(self.bits, self.width * self.height);
-        for y in 0..visible.size.h {
-            let sy = ((visible.loc.y as i64 + y as i64 - dst.loc.y as i64) * image.height as i64
-                / dst.size.h as i64) as usize;
-            let ty = (visible.loc.y - origin.loc.y) as usize + y as usize;
-            for x in 0..visible.size.w {
-                let sx = ((visible.loc.x as i64 + x as i64 - dst.loc.x as i64) * image.width as i64
-                    / dst.size.w as i64) as usize;
-                let tx = (visible.loc.x - origin.loc.x) as usize + x as usize;
-                let src = image.pixels[sy * image.width as usize + sx];
-                let target = &mut pixels[ty * self.width + tx];
-                let blend = |shift: u32| {
-                    (((src >> shift) & 255) * alpha as u32 / 255)
-                        + (((*target >> shift) & 255) * (255 - alpha as u32) / 255)
-                };
-                *target = (blend(24) << 24) | (blend(16) << 16) | (blend(8) << 8) | blend(0);
-            }
-        }
+    }
+    fn draw(
+        &mut self,
+        image: &Snapshot,
+        dst: Rect,
+        clip: Rect,
+        origin: Rect,
+        alpha: u8,
+    ) -> Option<Rect> {
+        let width = self.width;
+        blit(self.pixels(), width, image, dst, clip, origin, alpha)
     }
 }
 impl Drop for Canvas {
@@ -294,6 +293,12 @@ struct Host {
     bounds: Rect,
     canvas: Canvas,
     scenes: BTreeMap<u64, NativeScene>,
+    /// The screen rectangles the last frame drew into. Once the canvas has been cleared,
+    /// every other canvas pixel is zero: only these are cleared for the next frame.
+    drawn: Vec<Rect>,
+    /// The whole canvas has been cleared once (the canvas and the bounds live as long
+    /// as this host).
+    cleared: bool,
 }
 impl Host {
     unsafe fn new() -> Option<Self> {
@@ -339,6 +344,8 @@ impl Host {
             bounds,
             canvas,
             scenes: BTreeMap::new(),
+            drawn: Vec::new(),
+            cleared: false,
         })
     }
     unsafe fn add(&mut self, scene: Scene) {
@@ -415,7 +422,16 @@ impl Host {
         }
     }
     unsafe fn paint(&mut self) -> bool {
-        self.canvas.clear();
+        // Only what the last frame drew is not zero: clearing that clears the canvas.
+        if self.cleared {
+            for r in self.drawn.drain(..) {
+                self.canvas.clear_rect(r, self.bounds);
+            }
+        } else {
+            self.canvas.clear();
+            self.drawn.clear();
+            self.cleared = true;
+        }
         let mut registrations = 0;
         let mut last_effect = 0;
         let mut first_source = 0;
@@ -453,8 +469,12 @@ impl Host {
                     } else {
                         alpha
                     };
-                    self.canvas
-                        .draw(image, dst, tile.spec.clip, self.bounds, opacity);
+                    if let Some(written) =
+                        self.canvas
+                            .draw(image, dst, tile.spec.clip, self.bounds, opacity)
+                    {
+                        self.drawn.push(written);
+                    }
                 }
                 if let Some(handle) = tile.thumbnail {
                     let mut props = DWM_THUMBNAIL_PROPERTIES {

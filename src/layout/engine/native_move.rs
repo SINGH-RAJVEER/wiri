@@ -25,7 +25,7 @@ impl TilingEngine {
     pub fn native_move_resize_end(&mut self, id: WindowId, backend: &BackendHandle) {
         // Capture the cache before the final native read. A later application
         // observation must remain a change relative to this completion boundary.
-        let observed = backend.get_window(id.as_isize()).map(|info| info.bounds);
+        let observed = backend.window_bounds(id.as_isize());
         // Read the final frame unconditionally, not the throttled LOCATIONCHANGE cache.
         let rect = Self::live_window_rect(id);
         self.finish_native_move(id, rect);

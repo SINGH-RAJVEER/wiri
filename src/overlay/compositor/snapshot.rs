@@ -110,27 +110,35 @@ pub fn capture(raw: isize) -> Option<Snapshot> {
         let ok = BitBlt(dc, 0, 0, w, h, source, 0, 0, SRCCOPY).is_ok();
         // Flush GDI's batched writes before reading DIB memory.
         let _ = GdiFlush();
-        let mut pixels = if ok {
-            std::slice::from_raw_parts(bits as *const u32, w as usize * h as usize).to_vec()
+        // Reject a blank frame in the DIB itself, before allocating; then copy once.
+        let pixels = if ok {
+            opaque_copy(
+                w as u32,
+                h as u32,
+                std::slice::from_raw_parts(bits as *const u32, w as usize * h as usize),
+            )
         } else {
-            Vec::new()
+            None
         };
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(dc);
         ReleaseDC(hwnd, source);
-        if !has_content(w as u32, h as u32, &pixels) {
-            return None;
-        }
-        for p in &mut pixels {
-            *p |= 0xff00_0000;
-        }
         Some(Snapshot {
             width: w as u32,
             height: h as u32,
-            pixels,
+            pixels: pixels?,
         })
     }
+}
+
+/// The frame with every pixel made opaque, or None when it has no content. `has_content`
+/// reads only the colour channels, so testing before the alpha is set is the same test.
+fn opaque_copy(width: u32, height: u32, frame: &[u32]) -> Option<Vec<u32>> {
+    if !has_content(width, height, frame) {
+        return None;
+    }
+    Some(frame.iter().map(|p| p | 0xff00_0000).collect())
 }
 
 #[cfg(test)]
@@ -148,5 +156,19 @@ mod tests {
         assert!(has_content(32, 32, &px));
         px.fill(0xff00_00ff);
         assert!(has_content(32, 32, &px));
+    }
+    #[test]
+    fn the_copy_is_opaque_and_blank_frames_are_rejected_before_copying() {
+        assert_eq!(opaque_copy(32, 32, &[0x0000_0000; 1024]), None);
+        assert_eq!(
+            opaque_copy(10, 10, &[0x0020_2020; 50]),
+            None,
+            "short buffer"
+        );
+        let mut px = vec![0x0020_2020u32; 1024];
+        px[0] = 0x7f00_0001;
+        let copy = opaque_copy(32, 32, &px).unwrap();
+        assert_eq!(copy[0], 0xff00_0001);
+        assert!(copy[1..].iter().all(|&p| p == 0xff20_2020));
     }
 }

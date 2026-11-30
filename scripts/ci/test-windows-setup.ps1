@@ -80,9 +80,14 @@ $realEnvironment = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environme
 $realRun = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
 $realPathBefore = Snapshot-Value $realEnvironment 'Path'
 $realStartupBefore = Snapshot-Value $realRun 'wiri'
-$realEnvironment.Close(); if ($realRun) { $realRun.Close() }
+if ($realEnvironment) { $realEnvironment.Close() }; if ($realRun) { $realRun.Close() }
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) ('Wiri Setup Test ' + $id)
 $key = $null
+$isArm = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64'
+$nativeTarget = if ($isArm) { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$otherTarget = if ($isArm) { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+$nativeMachine = if ($isArm) { 0xAA64 } else { 0x8664 }
+$otherMachine = if ($isArm) { 0x8664 } else { 0xAA64 }
 try {
     $bin = Join-Path $root 'binaries'
     $legacy = Join-Path $root 'legacy bin'
@@ -91,8 +96,8 @@ try {
     $app = Join-Path $root ('Programs\Wiri caf' + [char]0xe9 + ' ' + $unicode)
     $data = Join-Path $root 'Roaming\wiri'
     foreach ($dir in @($bin, $legacy, $data)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) 0xAA64 2 }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { New-PeFixture (Join-Path $legacy $name) 0xAA64 1 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) $nativeMachine 2 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { New-PeFixture (Join-Path $legacy $name) $nativeMachine 1 }
     $legacyDaemonHash = Hash (Join-Path $legacy 'wiri.exe')
     $legacyCtlHash = Hash (Join-Path $legacy 'wiri-ctl.exe')
     $config = Join-Path $data 'config.kdl'
@@ -108,14 +113,14 @@ try {
     $key.SetValue('OtherApp', '"C:\Keep\other.exe" --unchanged', [Microsoft.Win32.RegistryValueKind]::String)
     $key.Close(); $key = $null
 
-    $packageArgs = @{ Bin = $bin; Out = $out; Version = '0.2.0'; BuildCommit = '1234567890abcdef'; Target = 'aarch64-pc-windows-msvc'; Compiler = $Compiler; FixtureRoot = $root; FixtureId = $id; FixtureLegacyBin = $legacy }
+    $packageArgs = @{ Bin = $bin; Out = $out; Version = '0.2.0'; BuildCommit = '1234567890abcdef'; Target = $nativeTarget; Compiler = $Compiler; FixtureRoot = $root; FixtureId = $id; FixtureLegacyBin = $legacy }
     $package = & $packager @packageArgs
     Assert (Test-Path -LiteralPath $package.Setup -PathType Leaf) 'Package did not create a real setup executable.'
     Assert ((Get-Item -LiteralPath $package.Setup).Length -gt 100000) 'Setup is not a complete installer.'
     $manifest = Get-Content -LiteralPath $package.Manifest -Raw | ConvertFrom-Json
     Assert ($manifest.version -ceq '0.2.0') 'Wrong product version.'
     Assert ($manifest.build_commit -ceq '1234567890abcdef') 'Missing source identity.'
-    Assert ($manifest.target -ceq 'aarch64-pc-windows-msvc') 'Wrong target identity.'
+    Assert ($manifest.target -ceq $nativeTarget) 'Wrong target identity.'
     Assert (@($manifest.files | Where-Object { $_.name -like '*.exe' }).Count -eq 3) 'Setup must contain daemon, CLI and settings.'
     Assert ((Get-Content -LiteralPath $package.Sha256 -Raw).StartsWith((Hash $package.Setup))) 'Setup checksum mismatch.'
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) {
@@ -123,12 +128,12 @@ try {
     }
     $upgradeBin = Join-Path $root 'upgrade binaries'
     New-Item -ItemType Directory -Path $upgradeBin | Out-Null
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $upgradeBin $name) 0xAA64 4 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $upgradeBin $name) $nativeMachine 4 }
     $upgradeArgs = $packageArgs.Clone(); $upgradeArgs.Bin = $upgradeBin; $upgradeArgs.Version = '0.2.1'; $upgradeArgs.BuildCommit = 'fedcba0987654321'
     $upgrade = & $packager @upgradeArgs
     $sameVersionBin = Join-Path $root 'same version new commit binaries'
     New-Item -ItemType Directory -Path $sameVersionBin | Out-Null
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $sameVersionBin $name) 0xAA64 3 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $sameVersionBin $name) $nativeMachine 3 }
     $sameVersionArgs = $packageArgs.Clone(); $sameVersionArgs.Bin = $sameVersionBin; $sameVersionArgs.BuildCommit = 'abcdef1234567890'
     $sameVersion = & $packager @sameVersionArgs
 
@@ -172,7 +177,8 @@ try {
     Assert ($key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ceq ($pathBefore + $app)) 'Unrelated PATH entries or delimiters changed.'
     $key.Close()
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regPath + '\Run')
-    Assert ($null -eq $key.GetValue('wiri')) 'Disabled startup was enabled.'
+    $startupCommand = '"' + (Join-Path $app 'wiri.exe') + '"'
+    Assert ((Snapshot-Value $key 'wiri') -ceq ('String:' + $startupCommand)) 'Fresh install did not register Wiri for startup.'
     Assert ($key.GetValue('OtherApp') -ceq '"C:\Keep\other.exe" --unchanged') 'Unrelated startup changed.'
     $key.Close(); $key = $null
     Assert (Test-Path -LiteralPath (Join-Path $menu 'Wiri.lnk')) 'Daemon Start Menu entry missing.'
@@ -194,6 +200,11 @@ try {
     $key.SetValue('Path', $pathAfterPreRepair, [Microsoft.Win32.RegistryValueKind]::ExpandString)
     $key.Close(); $key = $null
 
+    # Simulate disabling Start with Windows in Settings.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regPath + '\Run', $true)
+    $key.DeleteValue('wiri')
+    $key.Close(); $key = $null
+
     # Repair a missing file using the retained package, preserving unknown app-local data.
     [IO.File]::WriteAllText((Join-Path $app 'keep-user-file.txt'), 'keep exact bytes')
     Remove-Item -LiteralPath (Join-Path $app 'wiri-settings.exe')
@@ -202,6 +213,9 @@ try {
     Assert ([IO.File]::ReadAllText((Join-Path $app 'keep-user-file.txt')) -ceq 'keep exact bytes') 'Repair deleted unknown files.'
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regPath + '\Environment')
     Assert ($key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -ceq $pathAfterPreRepair) 'Repair duplicated the canonical PATH entry or lost a prior unrelated PATH edit.'
+    $key.Close(); $key = $null
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regPath + '\Run')
+    Assert ($null -eq $key.GetValue('wiri')) 'Repair re-enabled startup.'
     $key.Close(); $key = $null
     $repairRecovery = Get-ChildItem -LiteralPath (Join-Path $root 'recovery') -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     $registrationBackup = Join-Path $repairRecovery.FullName 'installed-apps.ini'
@@ -301,15 +315,15 @@ try {
     Assert ($key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::String) 'Uninstall changed REG_SZ PATH kind.'
     $key.Close(); $key = $null
 
-    # The same source builds an x64 package and rejects mixed component architectures.
+    # The same source builds the other architecture and rejects mixed component architectures.
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { Copy-Item -LiteralPath (Join-Path $recovery ('legacy\' + $name)) -Destination (Join-Path $legacy $name) }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) 0x8664 3 }
-    $x64Args = $packageArgs.Clone(); $x64Args.Target = 'x86_64-pc-windows-msvc'
-    $x64 = & $packager @x64Args
-    Assert (Test-Path -LiteralPath $x64.Setup) 'x64 package build failed.'
-    New-PeFixture (Join-Path $bin 'wiri-settings.exe') 0xAA64 3
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) $otherMachine 3 }
+    $otherArgs = $packageArgs.Clone(); $otherArgs.Target = $otherTarget
+    $otherPackage = & $packager @x64Args
+    Assert (Test-Path -LiteralPath $otherPackage.Setup) 'Other architecture package build failed.'
+    New-PeFixture (Join-Path $bin 'wiri-settings.exe') $nativeMachine 3
     Assert-Throws { & $packager @x64Args } 'PE machine'
-    $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('ARM64 package', 'x64 package', 'mixed-PE rejection', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
+    $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('ARM64 package', 'x64 package', 'mixed-PE rejection', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'startup enabled on install', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
 } finally {
     if ($key) { $key.Close() }
     if (Get-Variable uninstaller -ErrorAction SilentlyContinue) {
@@ -319,7 +333,7 @@ try {
     $currentRun = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
     $realPathAfter = Snapshot-Value $currentEnvironment 'Path'
     $realStartupAfter = Snapshot-Value $currentRun 'wiri'
-    $currentEnvironment.Close(); if ($currentRun) { $currentRun.Close() }
+    if ($currentEnvironment) { $currentEnvironment.Close() }; if ($currentRun) { $currentRun.Close() }
     Assert ($realPathBefore -ceq $realPathAfter) 'PRODUCTION USER PATH WAS CHANGED.'
     Assert ($realStartupBefore -ceq $realStartupAfter) 'PRODUCTION WIRI STARTUP WAS CHANGED.'
     # Preserve logs, recovery bytes and fixture evidence. The test owns exactly this registry branch.

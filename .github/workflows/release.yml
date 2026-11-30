@@ -144,12 +144,40 @@ jobs:
       - name: Native release tests
         run: cargo test --release -j 2 --locked
 
-      - name: Build both release binaries (warnings denied)
-        run: cargo build --release -j 2 --locked
+      - name: Build all release binaries (warnings denied)
+        run: cargo build --release --bins -j 2 --locked
+
+      - name: Prepare pinned Inno Setup compiler
+        run: |
+          $toolchain = Get-Content packaging/windows/inno-toolchain.json -Raw | ConvertFrom-Json
+          $download = Join-Path $env:RUNNER_TEMP 'wiri-inno.exe'
+          $compilerDir = Join-Path $env:RUNNER_TEMP 'wiri-inno'
+          Invoke-WebRequest $toolchain.official_asset -OutFile $download
+          if ((Get-FileHash -LiteralPath $download).Hash -ine $toolchain.sha256) {
+              throw 'Inno Setup download checksum mismatch'
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $download
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $toolchain.signer_thumbprint) {
+              throw 'Inno Setup publisher signature verification failed'
+          }
+          $flags = '/PORTABLE=1 /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /DIR="' + $compilerDir + '"'
+          $process = Start-Process $download -ArgumentList $flags -WindowStyle Hidden -Wait -PassThru
+          $compiler = Join-Path $compilerDir 'ISCC.exe'
+          if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+              throw 'Inno Setup portable extraction failed'
+          }
+          "WIRI_ISCC=$compiler" >> $env:GITHUB_ENV
+
+      - name: Test Windows installer lifecycle
+        run: ./scripts/ci/test-windows-setup.ps1 -Compiler $env:WIRI_ISCC
 
       - name: Package native release
         run: |
           ./scripts/ci/package-release.ps1 -Bin target/release -Out .scratch/release -Tag $env:RELEASE_TAG -Target $env:RELEASE_TARGET
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to read product version' }
+          $version = ($metadata.packages | Where-Object name -ceq 'wiri').version
+          ./scripts/package-windows.ps1 -Bin target/release -Out .scratch/release -Version $version -Target $env:RELEASE_TARGET -BuildCommit $env:RELEASE_SHA -Compiler $env:WIRI_ISCC
 
       - name: Upload release package
         uses: actions/upload-artifact@v4
@@ -158,6 +186,9 @@ jobs:
           path: |
             .scratch/release/*.zip
             .scratch/release/*.zip.sha256
+            .scratch/release/WiriSetup-*.exe
+            .scratch/release/WiriSetup-*.exe.sha256
+            .scratch/release/WiriSetup-*.manifest.json
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
@@ -186,7 +217,7 @@ jobs:
           merge-multiple: true
           path: .scratch/release
 
-      - name: Recompute all checksums from downloaded ZIP bytes
+      - name: Recompute all checksums from downloaded package bytes
         run: |
           $ErrorActionPreference = 'Stop'
           $dir = Join-Path $env:GITHUB_WORKSPACE '.scratch/release'
@@ -194,13 +225,22 @@ jobs:
           $names = @($targets | ForEach-Object { "wiri-$env:RELEASE_TAG-$_.zip" })
           $downloaded = @(Get-ChildItem -LiteralPath $dir -File -Filter '*.zip' | ForEach-Object { $_.Name })
           if (@(Compare-Object -CaseSensitive $names $downloaded).Count -ne 0) { throw 'Unexpected or missing release ZIPs' }
+          $setups = @(Get-ChildItem -LiteralPath $dir -File -Filter '*.exe')
+          if ($setups.Count -ne 2) { throw 'Expected two Windows installers' }
+          foreach ($arch in @('arm64', 'x64')) {
+              $setup = @($setups | Where-Object Name -cmatch "^WiriSetup-[0-9.]+-$arch-$env:RELEASE_SHA\.exe$")
+              if ($setup.Count -ne 1) { throw "Expected one Windows installer for $arch" }
+              $manifest = Join-Path $dir ($setup[0].BaseName + '.manifest.json')
+              if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing installer manifest for $arch" }
+              $names += $setup[0].Name
+          }
           $lines = foreach ($name in $names) {
-              $zip = Join-Path $dir $name
-              if ((Get-Item -LiteralPath $zip).Length -eq 0) { throw "Empty release ZIP: $name" }
-              $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+              $package = Join-Path $dir $name
+              if ((Get-Item -LiteralPath $package).Length -eq 0) { throw "Empty release package: $name" }
+              $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
               $line = "$hash  $name"
               # Do not trust incoming sidecars; replace them with hashes of downloaded bytes.
-              [IO.File]::WriteAllText("$zip.sha256", "$line`n", [Text.UTF8Encoding]::new($false))
+              [IO.File]::WriteAllText("$package.sha256", "$line`n", [Text.UTF8Encoding]::new($false))
               $line
           }
           [IO.File]::WriteAllText((Join-Path $dir 'SHA256SUMS'), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
@@ -257,6 +297,11 @@ jobs:
               "$zip.sha256"
           }
           $assets += Join-Path $dir 'SHA256SUMS'
+          $assets += Get-ChildItem -LiteralPath $dir -File -Filter "WiriSetup-*-$env:RELEASE_SHA.exe" | ForEach-Object {
+              $_.FullName
+              "$($_.FullName).sha256"
+              Join-Path $dir ($_.BaseName + '.manifest.json')
+          }
           Assert-TagUnchanged
           gh release upload $env:RELEASE_TAG @assets --repo $env:GH_REPO --clobber
           if ($LASTEXITCODE -ne 0) { throw 'Could not upload draft release assets' }

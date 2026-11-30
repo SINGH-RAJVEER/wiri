@@ -176,23 +176,54 @@ pub fn captured_event(message: u32, cursor: Point) -> Option<bool> {
         super::pointer::ENGINE
             .lock()
             .button(0, 2, false, Instant::now());
+        super::dispatch::send_work(Box::new(move || {
+            apply_motion(&service, &[(cursor, time)]);
+            end(&service.engine, &service.backend, time, false);
+        }));
+    } else {
+        super::dispatch::send_coalesced(
+            super::dispatch::Coalesce::Gesture,
+            MiddleMotion {
+                service,
+                samples: vec![(cursor, time)],
+            },
+            MiddleMotion::merge,
+            |m: MiddleMotion| apply_motion(&m.service, &m.samples),
+        );
     }
-    super::dispatch::send_work(Box::new(move || {
-        SESSION.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if let Some(s) = slot.as_mut().filter(|s| !s.touchpad) {
+    Some(release)
+}
+
+/// Middle-drag motion waiting in the dispatch queue. Every sample still reaches the swipe
+/// tracker (its velocity and fling depend on each timestamp); only the frame shown for the
+/// superseded positions is skipped.
+struct MiddleMotion {
+    service: Service,
+    samples: Vec<(Point, Duration)>,
+}
+impl MiddleMotion {
+    fn merge(&mut self, next: &Self) -> bool {
+        if !Arc::ptr_eq(&self.service.engine, &next.service.engine) {
+            return false;
+        }
+        self.samples.extend_from_slice(&next.samples);
+        true
+    }
+}
+
+fn apply_motion(service: &Service, samples: &[(Point, Duration)]) {
+    SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(s) = slot.as_mut().filter(|s| !s.touchpad) {
+            for &(cursor, time) in samples {
                 let dx = (cursor.x - s.cursor.x) as f64;
                 let dy = (cursor.y - s.cursor.y) as f64;
                 s.cursor = cursor;
                 s.gesture.update(dx, dy, time);
-                display(s, &service.engine, &service.backend);
             }
-        });
-        if release {
-            end(&service.engine, &service.backend, time, false);
+            display(s, &service.engine, &service.backend);
         }
-    }));
-    Some(release)
+    });
 }
 fn begin(
     engine: &Arc<RwLock<TilingEngine>>,
@@ -347,6 +378,79 @@ pub fn external_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_middle_motion_feeds_every_sample_to_the_tracker() {
+        let service = Service {
+            engine: Arc::new(RwLock::new(TilingEngine::new(Default::default()))),
+            backend: BackendHandle::default_for_test(),
+        };
+        let ms = Duration::from_millis;
+        let samples = [
+            (Point::new(103, 100), ms(5)),
+            (Point::new(112, 102), ms(9)),
+            (Point::new(160, 101), ms(14)),
+            (Point::new(150, 99), ms(20)),
+            (Point::new(151, 99), ms(31)),
+        ];
+        let run = |batches: &[&[(Point, Duration)]]| {
+            SESSION.with(|slot| {
+                *slot.borrow_mut() = Some(Session {
+                    context: GestureContext {
+                        output: OutputId::from_name("gesture-merge"),
+                        workspace: 0,
+                        view: 0.0,
+                        width: 1000.0,
+                        height: 800.0,
+                        snaps: vec![(0.0, 0), (500.0, 1)],
+                        workspaces: vec![0],
+                        workspace_index: 0,
+                    },
+                    gesture: SpatialGesture::default(),
+                    cursor: Point::new(100, 100),
+                    touchpad: false,
+                })
+            });
+            for batch in batches {
+                apply_motion(&service, batch);
+            }
+            SESSION.with(|slot| {
+                let s = slot.borrow_mut().take().unwrap();
+                let (x, y) = (&s.gesture.x, &s.gesture.y);
+                (
+                    s.cursor,
+                    s.gesture.axis,
+                    [x.position(), y.position(), x.velocity(), y.velocity()],
+                    [x.projected(), y.projected()],
+                )
+            })
+        };
+        let one_by_one: Vec<_> = samples.chunks(1).collect();
+        let merged = [&samples[..1], &samples[1..4], &samples[4..]];
+        let expected = run(&one_by_one);
+        assert_eq!(expected.1, Some(Axis::Horizontal));
+        assert_eq!(run(&merged), expected);
+
+        // Motion from a reconfigured service stays separate.
+        let mut pending = MiddleMotion {
+            service: service.clone(),
+            samples: samples[..2].to_vec(),
+        };
+        assert!(pending.merge(&MiddleMotion {
+            service: service.clone(),
+            samples: samples[2..].to_vec(),
+        }));
+        assert_eq!(pending.samples, samples);
+        let other = Service {
+            engine: Arc::new(RwLock::new(TilingEngine::new(Default::default()))),
+            backend: BackendHandle::default_for_test(),
+        };
+        assert!(!pending.merge(&MiddleMotion {
+            service: other,
+            samples: samples[..1].to_vec(),
+        }));
+    }
+
     #[test]
     fn axis_locks_after_eight_pixels_and_never_flips() {
         let mut g = SpatialGesture::default();

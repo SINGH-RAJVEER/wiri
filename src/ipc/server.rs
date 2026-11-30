@@ -309,13 +309,16 @@ impl IpcServer {
     /// to every pipe instance, not just the first.
     ///
     /// **Item 2 (Option A)** — `SECURITY_ATTRIBUTES` contains a raw
-    /// `*mut c_void` ACL pointer which is `!Send`.  We never hold one across
-    /// `.await`: every pipe instance is built by the synchronous helper
-    /// [`create_pipe_with_sa`] which builds the SA, calls
-    /// `ServerOptions::create_with_security_attributes_raw`, and drops the SA
-    /// before returning.  Each iteration of the accept loop runs the
-    /// synchronous build first, *then* awaits `connect`.  The resulting future
-    /// is `Send`, so plain `tokio::spawn` on the multi-thread runtime is fine.
+    /// `*mut c_void` descriptor pointer which is `!Send`.  It lives in a
+    /// `PipeSecurity`, built once for the whole server: the descriptor is
+    /// immutable and only read by `CreateNamedPipeW`, so sharing it across the
+    /// accept loop's `.await` points is sound, and the future stays `Send` for
+    /// plain `tokio::spawn` on the multi-thread runtime.
+    ///
+    /// The next instance is created as soon as a client connects, before that
+    /// client is handed to its task (tokio's documented accept pattern): a
+    /// client that arrives meanwhile finds an instance waiting instead of
+    /// `ERROR_PIPE_BUSY` and a `WaitNamedPipe` round trip.
     pub async fn run(self: Arc<Self>) -> Result<()> {
         // The pipe of this user in this session: another user logged in on the
         // same machine has a pipe of its own.
@@ -338,14 +341,27 @@ impl IpcServer {
             std::process::exit(2);
         }
 
+        self.serve(&pipe).await
+    }
+
+    /// The accept loop of [`Self::run`] on the pipe `pipe` (tests serve a pipe of their own,
+    /// without touching the environment or the pipe of a running wiri).
+    async fn serve(self: Arc<Self>, pipe: &str) -> Result<()> {
         const MAX_CREATE_RETRIES: u32 = 5;
         let mut retry_count = 0u32;
         let mut first_instance = true;
+        // One descriptor for every instance (see `PipeSecurity`).
+        let security = PipeSecurity::new();
+        // The instance that waits for the next client, created right after the previous
+        // client connected.  `None` when that failed (or at the start): the loop creates one
+        // with the retries below.
+        let mut listening: Option<tokio::net::windows::named_pipe::NamedPipeServer> = None;
 
         loop {
-            // Synchronous pipe creation — SECURITY_ATTRIBUTES is materialised
-            // and dropped entirely within this call, before any `.await` below.
-            let create_result = create_pipe_with_sa(first_instance, &pipe);
+            let create_result = match listening.take() {
+                Some(server) => Ok(server),
+                None => security.create(first_instance, pipe),
+            };
             let server = match create_result {
                 Ok(s) => {
                     retry_count = 0;
@@ -368,7 +384,7 @@ impl IpcServer {
                     // First-instance attempt failed for another reason — fall
                     // back to not requesting first_pipe_instance in case another
                     // (stale) handle exists.
-                    match create_pipe_with_sa(false, &pipe) {
+                    match security.create(false, pipe) {
                         Ok(s) => {
                             retry_count = 0;
                             first_instance = false;
@@ -420,15 +436,23 @@ impl IpcServer {
                 }
             };
 
-            // Wait for a client to connect.  `server` (a NamedPipeServer) is
-            // Send-safe; SECURITY_ATTRIBUTES has already been dropped.
+            // Wait for a client to connect.
             if let Err(e) = server.connect().await {
                 warn!("Pipe connect error: {}", e);
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 continue;
             }
 
-            info!("IPC client connected");
+            // Every `wiri-ctl` call (and a bar polling through it) is a connection: not
+            // worth a synchronous log write each at the default level.
+            debug!("IPC client connected");
+
+            // The next client's instance waits before this one is served.  A failure is
+            // retried, and logged, by the creation at the top of the loop.
+            match security.create(false, pipe) {
+                Ok(next) => listening = Some(next),
+                Err(e) => debug!("IPC: creating the next pipe instance failed: {}", e),
+            }
 
             // Spawn a task to handle this client
             let ipc = Arc::clone(&self);
@@ -552,14 +576,23 @@ impl IpcServer {
         event_types: &[String],
         dialect: super::wire::Dialect,
     ) -> Result<()> {
+        use broadcast::error::{RecvError, TryRecvError};
         use tokio::io::AsyncReadExt;
+
+        // The lines not written yet.  The replay, and the events that are already queued
+        // when one arrives, go out in one write instead of one write each; the bytes and
+        // their order are the same.
+        let mut batch = EventBatch::new(event_types, dialect);
         let Some((mut receiver, replay)) = self.subscribe_blocking().await else {
             return Ok(());
         };
         for event in &replay {
-            if !write_event(pipe, event_types, event, dialect).await {
+            if !batch.push(pipe, event).await {
                 return Ok(());
             }
+        }
+        if !batch.flush(pipe).await {
+            return Ok(());
         }
         let mut disconnected = [0u8; 1];
         loop {
@@ -567,24 +600,52 @@ impl IpcServer {
                 // A silent subscriber that closes must release its subscription
                 // immediately, not only when the next desktop event happens.
                 _ = pipe.read(&mut disconnected) => return Ok(()),
-                received = receiver.recv() => match received {
-                    Ok(event) => {
-                        if !write_event(pipe, event_types, &event, dialect).await {
-                            return Ok(());
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let Some((rx, replay)) = self.subscribe_blocking().await else {
-                            return Ok(());
-                        };
-                        receiver = rx;
-                        for event in &replay {
-                            if !write_event(pipe, event_types, event, dialect).await {
+                received = receiver.recv() => {
+                    let mut received = received;
+                    for count in 1..=EVENT_BATCH_EVENTS {
+                        match received {
+                            Ok(event) => {
+                                if !batch.push(pipe, &event).await {
+                                    return Ok(());
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                // What was received before the gap goes first, then the
+                                // state as it is now.
+                                if !batch.flush(pipe).await {
+                                    return Ok(());
+                                }
+                                let Some((rx, replay)) = self.subscribe_blocking().await else {
+                                    return Ok(());
+                                };
+                                receiver = rx;
+                                for event in &replay {
+                                    if !batch.push(pipe, event).await {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            Err(RecvError::Closed) => {
+                                let _ = batch.flush(pipe).await;
                                 return Ok(());
                             }
                         }
+                        // Reenter select even if a steady stream of filtered events keeps
+                        // the queue nonempty, so disconnect and other tasks can run.
+                        if count == EVENT_BATCH_EVENTS {
+                            tokio::task::yield_now().await;
+                            break;
+                        }
+                        received = match receiver.try_recv() {
+                            Ok(event) => Ok(event),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Lagged(missed)) => Err(RecvError::Lagged(missed)),
+                            Err(TryRecvError::Closed) => Err(RecvError::Closed),
+                        };
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    if !batch.flush(pipe).await {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2676,40 +2737,97 @@ mod window_target_tests {
     }
 }
 
-/// Write one event to a subscriber as a line of JSON, when its filter lets the type through.
-/// `false` when the client is gone.
-async fn write_event(
-    pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
-    event_types: &[String],
-    event: &IpcEvent,
+/// A subscriber's event lines that are not written yet.  Lines collect while events are
+/// already queued and go out in one write; a batch is written early once it holds this many
+/// bytes, so one write never asks a slow reader for much more than a pipe buffer within
+/// [`IPC_RESPONSE_BUDGET`] (each line used to be a write of its own with that budget).
+const EVENT_BATCH_BYTES: usize = 64 * 1024;
+const EVENT_BATCH_EVENTS: usize = 64;
+
+struct EventBatch<'a> {
+    event_types: &'a [String],
     dialect: super::wire::Dialect,
-) -> bool {
-    let value = match serde_json::to_value(event) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("IPC: Failed to encode event: {}", e);
+    bytes: Vec<u8>,
+}
+
+impl<'a> EventBatch<'a> {
+    fn new(event_types: &'a [String], dialect: super::wire::Dialect) -> Self {
+        Self {
+            event_types,
+            dialect,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Add `event` as a line of JSON, when the subscriber's filter lets its type through and
+    /// its dialect has it.  The event is serialized once: the filter, the dialect and the line
+    /// all read the same value (they used to serialize it three times).
+    fn encode(&mut self, event: &IpcEvent) {
+        let value = match serde_json::to_value(event) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("IPC: Failed to encode event: {}", e);
+                return;
+            }
+        };
+        if !subscription_allows_event(self.event_types, &value) {
+            return;
+        }
+        let Some(value) = super::wire::event_value(self.dialect, value) else {
+            return;
+        };
+        let start = self.bytes.len();
+        match serde_json::to_writer(&mut self.bytes, &value) {
+            Ok(()) => self.bytes.push(b'\n'),
+            Err(e) => {
+                self.bytes.truncate(start);
+                warn!("IPC: Failed to encode event: {}", e);
+            }
+        }
+    }
+
+    /// [`Self::encode`], writing the batch once it is big.  `false` when the client is gone.
+    async fn push(
+        &mut self,
+        pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+        event: &IpcEvent,
+    ) -> bool {
+        self.encode(event);
+        self.bytes.len() < EVENT_BATCH_BYTES || self.flush(pipe).await
+    }
+
+    /// Write what is pending.  `false` when the client is gone.
+    async fn flush(&mut self, pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer) -> bool {
+        if self.bytes.is_empty() {
             return true;
         }
-    };
-    if !subscription_allows_event(event_types, &value) {
-        return true;
+        let written = write_bytes(pipe, &self.bytes).await.is_ok();
+        self.bytes.clear();
+        // A long-lived subscription keeps a normal-sized buffer after one huge replay.
+        if self.bytes.capacity() > 4 * EVENT_BATCH_BYTES {
+            self.bytes.shrink_to(EVENT_BATCH_BYTES);
+        }
+        written
     }
-    let Some(value) = super::wire::event(dialect, event) else {
-        return true;
-    };
-    write_line(pipe, &value).await.is_ok()
 }
 
 async fn write_line(
     pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
     value: &serde_json::Value,
 ) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
+    write_bytes(pipe, &bytes).await
+}
+
+async fn write_bytes(
+    pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+    bytes: &[u8],
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     // A stalled client cannot hold a subscription forever. No clock is armed
     // until an actual write is pending.
-    tokio::time::timeout(IPC_RESPONSE_BUDGET, pipe.write_all(&bytes)).await??;
+    tokio::time::timeout(IPC_RESPONSE_BUDGET, pipe.write_all(bytes)).await??;
     Ok(())
 }
 
@@ -2755,50 +2873,75 @@ fn focus_window_by_hwnd(
     true
 }
 
-/// Item 2 (Option A): synchronously build a named-pipe instance with the
-/// Admins-only ACL applied, then drop the `SECURITY_ATTRIBUTES` before
-/// returning.  This guarantees the !Send `SECURITY_ATTRIBUTES` never crosses
-/// an `.await` point and the resulting `NamedPipeServer` is freely Send.
+/// The Admins+Owner security attributes of every instance of the pipe, built
+/// once per server.
 ///
-/// If `first_instance` is true, the call sets `first_pipe_instance(true)`
-/// (fails if another listener already holds the pipe — used as the
-/// single-instance probe).
-fn create_pipe_with_sa(
-    first_instance: bool,
-    path: &str,
-) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-    use tokio::net::windows::named_pipe::ServerOptions;
+/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` allocates the
+/// descriptor with `LocalAlloc`.  Building it for each instance parsed the SDDL
+/// again for every client and never freed that copy: one leaked descriptor per
+/// `wiri-ctl` call for the life of the daemon.  `CreateNamedPipeW` only reads
+/// the descriptor, so one is shared by every instance and freed with the server.
+struct PipeSecurity {
+    attributes: Option<windows::Win32::Security::SECURITY_ATTRIBUTES>,
+}
 
-    // Build SA inline so it lives only for this call.
-    let sa_opt = match build_pipe_security_attributes() {
-        Ok(s) => Some(s),
-        Err(e) => {
-            warn!(
-                "Failed to build pipe security attributes: {} — falling back to defaults",
-                e
-            );
-            None
+// SAFETY: the descriptor is a private heap block that nothing writes after it is
+// built; `CreateNamedPipeW` reads it from whichever thread polls the accept loop.
+unsafe impl Send for PipeSecurity {}
+
+impl PipeSecurity {
+    fn new() -> Self {
+        let attributes = match build_pipe_security_attributes() {
+            Ok(attributes) => Some(attributes),
+            Err(e) => {
+                warn!(
+                    "Failed to build pipe security attributes: {} — falling back to defaults",
+                    e
+                );
+                None
+            }
+        };
+        Self { attributes }
+    }
+
+    /// A new instance of the pipe at `path` with these attributes.  With
+    /// `first_instance` the call sets `first_pipe_instance(true)` (it fails if
+    /// another listener already holds the pipe — the single-instance probe).
+    fn create(
+        &self,
+        first_instance: bool,
+        path: &str,
+    ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let sa_ptr: *mut std::ffi::c_void = match &self.attributes {
+            Some(sa) => sa as *const _ as *mut std::ffi::c_void,
+            None => std::ptr::null_mut(),
+        };
+        // SAFETY: `sa_ptr` is null (defaults) or points at `self.attributes`, whose
+        // descriptor stays allocated until `self` is dropped, after this call.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first_instance)
+                .create_with_security_attributes_raw(path, sa_ptr)
         }
-    };
-    let sa_ptr: *mut std::ffi::c_void = match &sa_opt {
-        Some(sa) => sa as *const _ as *mut std::ffi::c_void,
-        None => std::ptr::null_mut(),
-    };
+    }
+}
 
-    // SAFETY: sa_ptr is null (defaults) or points to the local `sa_opt`,
-    // which is on this thread's stack and alive for the duration of the
-    // create call.  After `create_with_security_attributes_raw` returns,
-    // the OS has copied/duplicated whatever security info it needed.
-    // `SECURITY_ATTRIBUTES` is `Copy`, so `sa_opt` is dropped automatically
-    // when this synchronous function returns — strictly before any `.await`
-    // in the caller.
-    let server = unsafe {
-        ServerOptions::new()
-            .first_pipe_instance(first_instance)
-            .create_with_security_attributes_raw(path, sa_ptr)?
-    };
-    let _ = sa_opt; // keep alive until after the create call.
-    Ok(server)
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if let Some(attributes) = &self.attributes {
+            if !attributes.lpSecurityDescriptor.is_null() {
+                // SAFETY: allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+                // (`LocalAlloc`), owned by this value alone.
+                unsafe {
+                    let _ = windows::Win32::Foundation::LocalFree(
+                        windows::Win32::Foundation::HLOCAL(attributes.lpSecurityDescriptor),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Format a Win32 modifier bitmask + VK code as a "Ctrl+Alt+Space" style
@@ -2866,6 +3009,9 @@ pub fn format_chord(modifiers: u32, vk: u32) -> String {
 
 /// Build a SECURITY_ATTRIBUTES that grants full access only to
 /// BUILTIN\Administrators (BA) and the file owner (OW).
+///
+/// The caller owns `lpSecurityDescriptor` (a `LocalAlloc` block, freed with
+/// `LocalFree`); the IPC server keeps one for its lifetime (`PipeSecurity`).
 pub fn build_pipe_security_attributes() -> Result<windows::Win32::Security::SECURITY_ATTRIBUTES> {
     use windows::core::PCWSTR;
     use windows::Win32::Security::Authorization::{
@@ -4268,5 +4414,223 @@ mod tests {
         assert!(is_query(&IpcMessage::FocusedWindow));
         assert!(is_query(&IpcMessage::OverviewState));
         assert!(is_query(&IpcMessage::Version));
+    }
+
+    // ---- the pipe and the stream's bytes ---------------------------------------------------
+
+    /// Events of every shape the stream carries: the replay of a real engine, niri deltas and
+    /// wiri-only events (which the niri dialect leaves out).
+    fn sample_events() -> Vec<IpcEvent> {
+        let (server, _engine) = server_with_windows(&[100, 101, 102]);
+        let snapshot = server.snapshot_now().expect("engine");
+        let mut events = state::replay(&snapshot);
+        let window = snapshot.windows[1].clone();
+        events.extend([
+            IpcEvent::WindowOpenedOrChanged { window },
+            IpcEvent::WindowFocusChanged { id: Some(101) },
+            IpcEvent::WindowFocusChanged { id: None },
+            IpcEvent::WindowClosed {
+                window_hwnd: 102,
+                id: 102,
+            },
+            IpcEvent::WorkspaceActivated {
+                id: 1,
+                focused: true,
+            },
+            IpcEvent::KeyboardLayoutSwitched { idx: 1 },
+            IpcEvent::ScreenshotCaptured { path: None },
+            IpcEvent::ConfigLoaded {
+                config_path: "C:\\config.kdl".into(),
+                failed: true,
+                error: Some("config.kdl:3:5: error: \"quoted\" ünïcode".into()),
+                warnings: 2,
+            },
+            IpcEvent::WindowFocused { window_hwnd: 101 },
+            IpcEvent::MonitorChanged {
+                monitor_name: r"\\.\DISPLAY1".into(),
+            },
+        ]);
+        events
+    }
+
+    /// One line per event, written the way each event was written before batches: the
+    /// filter on wiri's value, then the dialect's own encoding.
+    fn per_event_lines(
+        events: &[IpcEvent],
+        event_types: &[String],
+        dialect: super::super::wire::Dialect,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for event in events {
+            let value = serde_json::to_value(event).unwrap();
+            if !subscription_allows_event(event_types, &value) {
+                continue;
+            }
+            let Some(line) = super::super::wire::event(dialect, event) else {
+                continue;
+            };
+            bytes.extend(serde_json::to_vec(&line).unwrap());
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_batch_carries_exactly_the_lines_of_the_per_event_writes() {
+        use super::super::wire::Dialect;
+        let events = sample_events();
+        let filters: [Vec<String>; 4] = [
+            vec![],
+            vec!["*".into()],
+            vec!["windows_changed".into(), "window_focused".into()],
+            vec!["no_such_event".into()],
+        ];
+        for dialect in [Dialect::Wiri, Dialect::Niri] {
+            for filter in &filters {
+                let mut batch = EventBatch::new(filter, dialect);
+                for event in &events {
+                    batch.encode(event);
+                }
+                assert_eq!(
+                    String::from_utf8(batch.bytes).unwrap(),
+                    String::from_utf8(per_event_lines(&events, filter, dialect)).unwrap(),
+                    "{dialect:?} {filter:?}"
+                );
+            }
+        }
+    }
+
+    impl IpcServer {
+        async fn serve_for_test(self: Arc<Self>, pipe: String) -> Result<()> {
+            self.serve(&pipe).await
+        }
+    }
+
+    /// A pipe name of this test alone: never the pipe of the wiri that may be running.
+    fn private_pipe(tag: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        format!(
+            r"\\.\pipe\wiri_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
+    async fn open_client(
+        name: &str,
+    ) -> tokio::io::BufReader<tokio::net::windows::named_pipe::NamedPipeClient> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        // Only the very first open may race the server creating the pipe.
+        for _ in 0..200 {
+            match ClientOptions::new().open(name) {
+                Ok(client) => return tokio::io::BufReader::new(client),
+                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("opening {name}: {e}"),
+            }
+        }
+        panic!("{name} was never created");
+    }
+
+    async fn request_line(
+        client: &mut tokio::io::BufReader<tokio::net::windows::named_pipe::NamedPipeClient>,
+        line: &str,
+    ) -> serde_json::Value {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        client
+            .get_mut()
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_line(&mut reply).await.unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[test]
+    fn every_client_after_a_reply_finds_an_instance_already_waiting() {
+        let runtime = crate::runtime::build().expect("runtime");
+        let name = private_pipe("accept");
+        let server = Arc::new(IpcServer::new());
+        runtime.block_on(async {
+            let serving = tokio::spawn(Arc::clone(&server).serve_for_test(name.clone()));
+            let mut first = open_client(&name).await;
+            let reply = request_line(&mut first, r#"{"type":"version"}"#).await;
+            assert_eq!(reply["success"], true);
+            // The next instance was created before the first client was served, so once a
+            // reply has come back every open succeeds at once: no ERROR_PIPE_BUSY, no wait.
+            let mut held = vec![first];
+            for i in 0..16 {
+                let client = tokio::net::windows::named_pipe::ClientOptions::new()
+                    .open(&name)
+                    .unwrap_or_else(|e| panic!("client {i} found no waiting instance: {e}"));
+                let mut client = tokio::io::BufReader::new(client);
+                let reply = request_line(&mut client, r#""Version""#).await;
+                assert!(reply["Ok"]["Version"].is_string(), "{reply}");
+                held.push(client);
+            }
+            serving.abort();
+        });
+    }
+
+    #[test]
+    fn a_subscriber_reads_the_replay_and_the_changes_byte_for_byte() {
+        use super::super::wire::Dialect;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let runtime = crate::runtime::build().expect("runtime");
+        let name = private_pipe("stream");
+        let (server, engine) = server_with_windows(&[100, 101]);
+        let server = Arc::new(server);
+        // The first subscription also takes the notices queued while nobody listened; the
+        // second is what every later subscriber is told while nothing changes.
+        drop(server.subscribe_with_replay());
+        let expected_replay = {
+            let (_rx, replay) = server.subscribe_with_replay();
+            per_event_lines(&replay, &[], Dialect::Niri)
+        };
+        assert!(!expected_replay.is_empty());
+        runtime.block_on(async {
+            let serving = tokio::spawn(Arc::clone(&server).serve_for_test(name.clone()));
+            let mut client = open_client(&name).await;
+            let ack = request_line(&mut client, r#""EventStream""#).await;
+            assert_eq!(ack, serde_json::json!({"Ok":"Handled"}));
+            let mut replay = vec![0u8; expected_replay.len()];
+            client.read_exact(&mut replay).await.unwrap();
+            assert_eq!(
+                String::from_utf8(replay).unwrap(),
+                String::from_utf8(expected_replay).unwrap()
+            );
+
+            // A burst of changes: what the state pass sends goes out in one batch, in order.
+            let mut probe = server.subscribe();
+            engine
+                .write()
+                .add_window(window(102), &BackendHandle::default_for_test());
+            engine.write().remove_window(
+                crate::utils::WindowId::new(100),
+                &BackendHandle::default_for_test(),
+            );
+            let synced = Arc::clone(&server);
+            tokio::task::spawn_blocking(move || synced.sync_state())
+                .await
+                .unwrap();
+            let changes = drain(&mut probe);
+            assert!(!changes.is_empty());
+            let expected = per_event_lines(&changes, &[], Dialect::Niri);
+            let mut lines = Vec::new();
+            while lines.len() < expected.len() {
+                let mut line = String::new();
+                assert!(client.read_line(&mut line).await.unwrap() > 0);
+                lines.extend(line.into_bytes());
+            }
+            assert_eq!(
+                String::from_utf8(lines).unwrap(),
+                String::from_utf8(expected).unwrap()
+            );
+            serving.abort();
+        });
     }
 }

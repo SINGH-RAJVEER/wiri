@@ -50,7 +50,7 @@ Screenshots come from the live desktop test harness on a 1366×768 display.
 
 ## Quick start
 
-**Download:** grab the zip for your machine from the [latest release](https://github.com/jolionlands/wiri/releases/latest) (`x86_64` for most PCs, `aarch64` for Windows on ARM), unzip it and run `wiri.exe`. Each zip has a `.sha256` file to check it against. The binaries are not code-signed yet, so SmartScreen may ask before the first start.
+**Download** the `WiriSetup` EXE for your machine (`x64` for most PCs, `arm64` for Windows on Arm). Setup adds **Wiri Settings** to Start and enables Wiri at your next sign-in. A portable ZIP and SHA-256 checksums are also available. Windows SmartScreen may prompt because the builds are unsigned. [Wiri releases](https://github.com/jolionlands/wiri/releases)
 
 **Build from source:** you need [Rust](https://rustup.rs) and Git. In PowerShell:
 
@@ -63,7 +63,7 @@ cargo build --release
 
 The build produces `wiri.exe` (the window manager), `wiri-ctl.exe` (the command-line client), and `wiri-settings.exe` (native configuration). Open Settings to configure Wiri before starting window management. You can also build a per-user installer with Start Menu shortcuts, repair, and removal. See [Windows setup](docs/WINDOWS-SETUP.md).
 
-A tray icon appears. New tiled windows fill the monitor's work area and join the workspace's scrollable strip. To quit, run `wiri-ctl quit`, use the tray menu, or press `Win+Shift+E`. To start wiri with Windows, run `wiri.exe --register-startup`. It writes only to your per-user Run key.
+A tray icon appears. New tiled windows fill the monitor's work area and join the workspace's scrollable strip. To quit, run `wiri-ctl quit`, use the tray menu, or press `Win+Shift+E`. Change **Start with Windows** in Wiri Settings, or enable it for a portable build with `wiri.exe --register-startup`.
 
 wiri normally reads `%APPDATA%\wiri\config.kdl`. Use [native Settings](docs/NATIVE-SETTINGS.md) for common changes, or edit the KDL directly. The full walkthrough is in [docs/QUICKSTART.md](docs/QUICKSTART.md).
 

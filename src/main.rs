@@ -122,12 +122,6 @@ fn offline_command(args: &Args) -> Option<bool> {
 }
 
 fn main() -> Result<()> {
-    // A bounded runtime (see `wiri::runtime`): `#[tokio::main]` would start one worker per
-    // logical CPU and an unbounded blocking pool.
-    wiri::runtime::build()?.block_on(run())
-}
-
-async fn run() -> Result<()> {
     // Declare DPI awareness so Windows doesn't virtualize coordinates
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
@@ -160,6 +154,11 @@ async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    // Help, version, validation and completion generation need no daemon workers.
+    wiri::runtime::build()?.block_on(run(args))
+}
+
+async fn run(args: Args) -> Result<()> {
     // Remember a console that only wiri is attached to (console-subsystem
     // builds) so it is never tiled.  Must run after the attach above.
     wiri::window::init_own_console();
@@ -585,13 +584,7 @@ async fn run() -> Result<()> {
 
     // Start IPC server — wire a shutdown channel so IPC Quit triggers graceful exit.
     //
-    // Item 2 (Option A): the server now builds the named pipe's
-    // SECURITY_ATTRIBUTES synchronously inside `IpcServer::run` *before* any
-    // `.await`, hands off only the prebuilt `NamedPipeServer` handles to the
-    // accept loop, and never holds a `SECURITY_ATTRIBUTES` (or its
-    // `*mut c_void` ACL pointer) across await points.  The future is therefore
-    // `Send`, so plain `tokio::spawn` on the multi-thread runtime is enough —
-    // no dedicated single-thread runtime required.
+    // The accept loop owns a security descriptor it reuses for every instance.
     let mut ipc_server = IpcServer::new();
     ipc_server.set_engine(engine.clone());
     ipc_server.set_backend(backend.handle());

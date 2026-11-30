@@ -8,7 +8,7 @@ use crate::layout::TilingEngine;
 use crate::utils::{OutputId, Point, WindowId};
 use parking_lot::{Mutex, RwLock};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::debug;
@@ -25,9 +25,18 @@ pub enum Target {
 #[derive(Default)]
 struct Detector {
     down: Option<(Point, u32, u32)>,
+    /// Whether the last motion handed to the service carried an active drag. An idle service
+    /// treats idle motion as a no-op, so only the active-to-idle edge is worth a dispatch.
+    sent_active: bool,
 }
-static DETECTOR: Mutex<Detector> = Mutex::new(Detector { down: None });
+static DETECTOR: Mutex<Detector> = Mutex::new(Detector {
+    down: None,
+    sent_active: false,
+});
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Bumped (under the detector lock) whenever the service is replaced: motion queued for an
+/// older service must not wake the new, idle one behind the detector's back.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 fn is_drag(start: Point, point: Point, held: bool, foreign_capture: bool, own_grab: bool) -> bool {
     held && foreign_capture
         && !own_grab
@@ -72,31 +81,62 @@ pub fn observe(message: u32, point: Point, own: bool) {
     if message == 0x202 || own {
         detector.down = None;
     }
-    let source = detector.down;
-    let active = source.is_some_and(|(start, tid, pid)| {
-        is_drag(
-            start,
-            point,
-            true,
-            unsafe { capture_matches(tid, pid) },
-            own,
-        )
+    // The capture query is two cross-thread system calls: only ask it once the held button,
+    // distance and ownership conditions already hold.
+    let source = detector.down.and_then(|(start, tid, pid)| {
+        (is_drag(start, point, true, true, own) && unsafe { capture_matches(tid, pid) })
+            .then_some((tid, pid))
     });
-    drop(detector);
-    super::dispatch::send_work(Box::new(move || {
-        SERVICE.with(|s| {
-            if let Some(s) = s.borrow_mut().as_mut() {
-                s.motion(
-                    point,
-                    if active {
-                        source.map(|(_, t, p)| (t, p))
-                    } else {
-                        None
-                    },
-                );
-            }
-        })
-    }));
+    if source.is_none() && !detector.sent_active {
+        // The service is idle (or about to be, once queued idle motion runs): plain pointer
+        // motion would only be dropped there, so it costs no allocation, post or wake-up.
+        return;
+    }
+    let generation = GENERATION.load(Ordering::Acquire);
+    let queued = match source {
+        Some(source) => super::dispatch::send_coalesced(
+            super::dispatch::Coalesce::Drag,
+            DragMotion {
+                point,
+                source,
+                generation,
+            },
+            DragMotion::merge,
+            |m: DragMotion| deliver(m.generation, m.point, Some(m.source)),
+        ),
+        None => super::dispatch::send_work(Box::new(move || deliver(generation, point, None))),
+    };
+    if queued {
+        detector.sent_active = source.is_some();
+    }
+}
+
+/// Active-drag motion waiting in the dispatch queue. Newer motion of the same drag replaces
+/// its point: each tick measures edge travel by elapsed time, so only the latest point counts.
+struct DragMotion {
+    point: Point,
+    source: (u32, u32),
+    generation: u64,
+}
+impl DragMotion {
+    fn merge(&mut self, next: &Self) -> bool {
+        if self.source != next.source || self.generation != next.generation {
+            return false;
+        }
+        self.point = next.point;
+        true
+    }
+}
+
+fn deliver(generation: u64, point: Point, source: Option<(u32, u32)>) {
+    if GENERATION.load(Ordering::Acquire) != generation {
+        return;
+    }
+    SERVICE.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.motion(point, source);
+        }
+    })
 }
 
 /// niri's one-screen threshold: a held drag travels 1500 units per workspace (one second at
@@ -382,7 +422,14 @@ pub fn configure(engine: Arc<RwLock<TilingEngine>>, backend: BackendHandle) {
 }
 pub fn shutdown() {
     ENABLED.store(false, Ordering::Release);
-    DETECTOR.lock().down = None;
+    {
+        // One critical section with the hook's: an observation is ordered entirely before
+        // (its queued motion is then stale) or after (it sees the fresh, idle detector).
+        let mut detector = DETECTOR.lock();
+        detector.down = None;
+        detector.sent_active = false;
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
     if let Some(s) = SERVICE.with(|s| s.borrow_mut().take()) {
         s.stop_timer();
         unsafe {
@@ -404,6 +451,70 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_state(s: &Service) -> impl PartialEq + std::fmt::Debug {
+        (
+            s.source,
+            (s.x.sign, s.x.entered, s.x.last),
+            (s.y.sign, s.y.entered, s.y.last),
+            s.hover,
+            s.steps.pending,
+            (s.stopped_x, s.stopped_y),
+        )
+    }
+
+    /// `observe` skips idle motion once the active-to-idle edge is queued. That is only sound
+    /// while an idle motion leaves an idle service exactly as it found it (bar the unused
+    /// point), which is what this pins down.
+    #[test]
+    fn idle_motion_resets_once_and_is_then_a_no_op() {
+        let now = Instant::now();
+        let mut service = Service {
+            hwnd: HWND::default(),
+            cfg: GesturesConfig::default(),
+            engine: Arc::new(RwLock::new(TilingEngine::new(Default::default()))),
+            backend: BackendHandle::default_for_test(),
+            // A drag the service itself saw end: source cleared by `tick`, clocks still set.
+            source: None,
+            point: Point::new(5, 5),
+            x: EdgeClock {
+                sign: 1,
+                entered: Some(now),
+                last: Some(now),
+            },
+            y: EdgeClock::default(),
+            hover: Some((Target::Window(WindowId::new(7)), now, false)),
+            steps: WorkspaceSteps { pending: 300.0 },
+            stopped_x: true,
+            stopped_y: false,
+        };
+        service.motion(Point::new(10, 10), None);
+        let reset = idle_state(&service);
+        assert_eq!(service.x.entered, None);
+        assert_eq!(service.hover, None);
+        assert_eq!(service.steps.pending, 0.0);
+        assert!(!service.stopped_x);
+        for point in [Point::new(11, 10), Point::new(900, 3)] {
+            service.motion(point, None);
+            assert_eq!(idle_state(&service), reset);
+        }
+    }
+
+    #[test]
+    fn queued_drag_motion_merges_only_within_one_drag_and_service() {
+        let motion = |x, source, generation| DragMotion {
+            point: Point::new(x, 0),
+            source,
+            generation,
+        };
+        let mut pending = motion(1, (10, 20), 3);
+        assert!(pending.merge(&motion(2, (10, 20), 3)));
+        assert_eq!(pending.point, Point::new(2, 0));
+        assert!(!pending.merge(&motion(3, (11, 20), 3)));
+        assert!(!pending.merge(&motion(4, (10, 20), 4)));
+        assert_eq!(pending.point, Point::new(2, 0));
+    }
+
     #[test]
     fn drag_needs_distance_held_foreign_capture_and_no_wiri_grab() {
         let a = Point::new(100, 100);

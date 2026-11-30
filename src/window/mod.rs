@@ -601,10 +601,9 @@ pub fn classify_skip(f: &SkipFacts) -> Option<&'static str> {
     if !has_tileable_area(f.width, f.height) {
         return Some("too small");
     }
-    let class = f.class_name.to_ascii_lowercase();
     if SKIP_CLASSES
         .iter()
-        .any(|skip| class.contains(&skip.to_ascii_lowercase()))
+        .any(|skip| contains_ignore_ascii_case(&f.class_name, skip))
     {
         return Some("system or hosted window class");
     }
@@ -613,6 +612,15 @@ pub fn classify_skip(f: &SkipFacts) -> Option<&'static str> {
 
 pub(crate) fn has_tileable_area(width: u32, height: u32) -> bool {
     width >= 80 && height >= 60
+}
+
+/// Case-insensitive ASCII substring match without allocating lowercase copies.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Dialog/parent hints correspond to niri's transient-parent auto-floating. An
@@ -683,10 +691,7 @@ pub fn gather_skip_facts(hwnd: HWND) -> SkipFacts {
     let owned_popup =
         owner.map(|owner| !owner.0.is_null()).unwrap_or(false) && ex_style & WS_EX_APPWINDOW.0 == 0;
 
-    let child = style & WS_CHILD.0 != 0 || {
-        let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
-        !parent.0.is_null() && parent != unsafe { GetDesktopWindow() }
-    };
+    let child = is_child_with_style(hwnd, style);
 
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -713,6 +718,25 @@ pub fn gather_skip_facts(hwnd: HWND) -> SkipFacts {
         width,
         height,
         class_name,
+    }
+}
+
+/// Whether `hwnd` is not a top-level window: `WS_CHILD`, or a parent other than the
+/// desktop. [`classify_skip`] never admits such a window, and the WinEvent hook drops the
+/// creation, show and name notices of uncached windows with this same test. A window that
+/// is already gone reads as top-level (no style, no parent), so its notices are delivered.
+pub(crate) fn is_child_window(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
+    is_child_with_style(hwnd, unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32)
+}
+
+fn is_child_with_style(hwnd: HWND, style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetDesktopWindow, GA_PARENT, WS_CHILD,
+    };
+    style & WS_CHILD.0 != 0 || {
+        let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
+        !parent.0.is_null() && parent != unsafe { GetDesktopWindow() }
     }
 }
 
@@ -1080,5 +1104,34 @@ mod tests {
         let mut facts = normal_window();
         facts.class_name = "WiriSettingsWindow".into();
         assert!(classify_skip(&facts).is_some());
+    }
+
+    #[test]
+    fn class_matching_is_the_lowercased_substring_test_it_replaces() {
+        let classes = [
+            "",
+            "progman",
+            "PROGMAN",
+            "xProgManx",
+            "Prog",
+            "Windows.UI.Core.CoreWindow",
+            "windows.ui.core.corewindowX",
+            "Microsoft.UI.Content.DesktopChildSiteBridge",
+            "PseudoConsoleWindow",
+            "pseudoconsolewindoW-éé",
+            "ÉProgman",
+            "Notepad",
+        ];
+        for class in classes {
+            for skip in SKIP_CLASSES.iter().copied().chain(["", "é"]) {
+                assert_eq!(
+                    contains_ignore_ascii_case(class, skip),
+                    class
+                        .to_ascii_lowercase()
+                        .contains(&skip.to_ascii_lowercase()),
+                    "{class:?} / {skip:?}"
+                );
+            }
+        }
     }
 }

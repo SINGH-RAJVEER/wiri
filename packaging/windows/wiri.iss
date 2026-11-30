@@ -24,6 +24,7 @@ AppPublisher=Wiri contributors
 AppPublisherURL=https://github.com/jolionlands/wiri
 AppSupportURL=https://github.com/jolionlands/wiri/issues
 AppUpdatesURL=https://github.com/jolionlands/wiri/releases
+SetupIconFile=..\..\resources\wiri.ico
 VersionInfoVersion={#ProductVersion}
 PrivilegesRequired=lowest
 #if PackageArch == "arm64"
@@ -349,7 +350,7 @@ begin
   WizardForm.WelcomeLabel2.Caption :=
     'Install or repair Wiri for this Windows account.' + #13#10#13#10 +
     'Setup adds Wiri and Wiri Settings to Start. It preserves existing configuration and backups.' + #13#10#13#10 +
-    'Setup does not start window management. Start with Windows keeps its current setting.';
+    'New installations start Wiri when you next sign in. Change this anytime in Wiri Settings.';
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
@@ -359,7 +360,7 @@ begin
     'CLI: one canonical application directory on the current user PATH.' + NewLine +
     'Migration: only SHA-256-verified older Wiri images are backed up and removed.' + NewLine +
     'Existing configuration, logs and user files remain in place.' + NewLine +
-    'Setup does not launch Wiri or enable startup.';
+    'Start with Windows: enabled on new installs. Repair and upgrades keep your choice.';
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -451,6 +452,9 @@ begin
         RunAfter.Value := '"' + ExpandConstant('{app}\wiri.exe') + '"' + Args
       else if not (IsRepair and SamePath(Target, ExpandConstant('{app}\wiri.exe'))) then
         RaiseException('The existing Wiri startup entry is not verified as owned. Preserve or resolve it before setup.');
+    end else if not IsRepair then begin
+      RunAfter.Exists := True;
+      RunAfter.Value := '"' + ExpandConstant('{app}\wiri.exe') + '"';
     end;
     Folder := RecoveryRoot + '\setup-' + GetDateTimeString('yyyymmdd-hhnnss', '-', ':');
     N := 0;

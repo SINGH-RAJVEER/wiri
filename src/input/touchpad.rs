@@ -126,6 +126,20 @@ struct Assembly {
     contacts: Vec<Contact>,
 }
 impl Assembly {
+    /// The scan time of a report that can contribute to a frame: one being tracked, one large
+    /// enough to start a frame, or the continuation of the frame being assembled. None means
+    /// the report is dropped. `scan` (a HID value lookup) is only asked when the answer needs
+    /// it, so the one- and two-finger pointer reports that make up most of the stream skip it.
+    fn admits(&self, tracking: bool, count: usize, scan: impl FnOnce() -> u32) -> Option<u32> {
+        if tracking || count >= 3 {
+            return Some(scan());
+        }
+        if count == 0 && self.scan.is_some() {
+            let scan = scan();
+            return (self.scan == Some(scan)).then_some(scan);
+        }
+        None
+    }
     fn push(&mut self, scan: u32, count: usize, contacts: Vec<Contact>) -> Option<Vec<Contact>> {
         if self.scan != Some(scan) || count > 0 {
             self.scan = Some(scan);
@@ -144,9 +158,21 @@ impl Assembly {
         }
     }
 }
+/// What the preparsed data says about one contact collection. It never changes for a device,
+/// so it is looked up once at load instead of for every contact of every report.
+struct ContactCaps {
+    report_id: u8,
+    link: u16,
+    /// The collection has a Confidence button (usage 0x47).
+    confidence: bool,
+    /// Logical range of X and Y, or None when absent or empty (the report is then rejected,
+    /// exactly as the per-report lookup did).
+    x: Option<(i32, i32)>,
+    y: Option<(i32, i32)>,
+}
 struct Device {
     data: Vec<usize>,
-    ids: Vec<HIDP_VALUE_CAPS>,
+    contacts: Vec<ContactCaps>,
     assembly: Assembly,
 }
 impl Device {
@@ -191,9 +217,40 @@ impl Device {
         if ids.is_empty() {
             return None;
         }
+        let range = |link, usage| {
+            let mut cap = HIDP_VALUE_CAPS::default();
+            let mut n = 1;
+            (HidP_GetSpecificValueCaps(HidP_Input, 1, link, usage, &mut cap, &mut n, ppd)
+                == HIDP_STATUS_SUCCESS
+                && cap.LogicalMax > cap.LogicalMin)
+                .then_some((cap.LogicalMin, cap.LogicalMax))
+        };
+        let contacts = ids
+            .iter()
+            .map(|cap| {
+                let link = cap.LinkCollection;
+                let mut confidence_cap = HIDP_BUTTON_CAPS::default();
+                let mut confidence_count = 1;
+                ContactCaps {
+                    report_id: cap.ReportID,
+                    link,
+                    confidence: HidP_GetSpecificButtonCaps(
+                        HidP_Input,
+                        0x0d,
+                        link,
+                        0x47,
+                        &mut confidence_cap,
+                        &mut confidence_count,
+                        ppd,
+                    ) == HIDP_STATUS_SUCCESS,
+                    x: range(link, 0x30),
+                    y: range(link, 0x31),
+                }
+            })
+            .collect();
         Some(Self {
             data,
-            ids,
+            contacts,
             assembly: Assembly::default(),
         })
     }
@@ -210,40 +267,36 @@ impl Device {
         ) == HIDP_STATUS_SUCCESS)
             .then_some(value)
     }
-    unsafe fn coordinate(&self, link: u16, usage: u16, report: &[u8]) -> Option<f64> {
-        let mut cap = HIDP_VALUE_CAPS::default();
-        let mut n = 1;
-        let ppd = PHIDP_PREPARSED_DATA(self.data.as_ptr() as isize);
-        if HidP_GetSpecificValueCaps(HidP_Input, 1, link, usage, &mut cap, &mut n, ppd)
-            != HIDP_STATUS_SUCCESS
-            || cap.LogicalMax <= cap.LogicalMin
-        {
-            return None;
-        }
+    unsafe fn coordinate(
+        &self,
+        link: u16,
+        usage: u16,
+        range: Option<(i32, i32)>,
+        report: &[u8],
+    ) -> Option<f64> {
+        let (min, max) = range?;
         let raw = self.value(1, link, usage, report)? as i64;
-        Some(
-            (raw - cap.LogicalMin as i64) as f64 * 300.0
-                / (cap.LogicalMax as i64 - cap.LogicalMin as i64) as f64,
-        )
+        Some((raw - min as i64) as f64 * 300.0 / (max as i64 - min as i64) as f64)
     }
     unsafe fn report(&mut self, report: &[u8], tracking: bool) -> Option<Vec<Contact>> {
         let count = self.value(0x0d, 0, 0x54, report)? as usize;
         if count > 32 {
             return None;
         }
-        let scan = self.value(0x0d, 0, 0x56, report).unwrap_or(0);
-        let continuation = count == 0 && self.assembly.scan == Some(scan);
-        if !tracking && count < 3 && !continuation {
+        let admitted = self.assembly.admits(tracking, count, || {
+            self.value(0x0d, 0, 0x56, report).unwrap_or(0)
+        });
+        let Some(scan) = admitted else {
             self.assembly = Assembly::default();
             return None;
-        }
-        let mut contacts = vec![];
+        };
+        let mut contacts = Vec::with_capacity(self.contacts.len());
         // Keep inactive entries until frame assembly is complete, then filter them.
-        for cap in &self.ids {
-            if cap.ReportID != 0 && report.first() != Some(&cap.ReportID) {
+        for cap in &self.contacts {
+            if cap.report_id != 0 && report.first() != Some(&cap.report_id) {
                 continue;
             }
-            let link = cap.LinkCollection;
+            let link = cap.link;
             let Some(id) = self.value(0x0d, link, 0x51, report) else {
                 continue;
             };
@@ -260,20 +313,9 @@ impl Device {
                     .iter()
                     .any(|u| u.UsagePage == 0x0d && u.Usage == usage)
             };
-            let mut confidence_cap = HIDP_BUTTON_CAPS::default();
-            let mut confidence_count = 1;
-            let has_confidence = HidP_GetSpecificButtonCaps(
-                HidP_Input,
-                0x0d,
-                link,
-                0x47,
-                &mut confidence_cap,
-                &mut confidence_count,
-                ppd,
-            ) == HIDP_STATUS_SUCCESS;
-            let active = has(0x42) && (!has_confidence || has(0x47));
-            let x = self.coordinate(link, 0x30, report)?;
-            let y = self.coordinate(link, 0x31, report)?;
+            let active = has(0x42) && (!cap.confidence || has(0x47));
+            let x = self.coordinate(link, 0x30, cap.x, report)?;
+            let y = self.coordinate(link, 0x31, cap.y, report)?;
             contacts.push(Contact {
                 id,
                 x: if active { x } else { f64::NAN },
@@ -511,27 +553,66 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     // Required for RIM_INPUT cleanup, also harmless for background RIM_INPUTSINK.
     DefWindowProcW(hwnd, message, wp, lp)
 }
-unsafe fn receive(raw: HRAWINPUT) {
-    let header_size = std::mem::size_of::<RAWINPUTHEADER>();
-    let mut len = 0;
-    if GetRawInputData(raw, RID_INPUT, None, &mut len, header_size as u32) == u32::MAX
-        || len < (header_size + 8) as u32
-        || len > 1_048_576
-    {
-        return;
+thread_local! {
+    /// The WM_INPUT copy buffer. A touchpad reports every frame while a finger is down, so it
+    /// is kept between reports instead of being allocated (and sized by an extra query) each time.
+    static RAW_BUFFER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+/// Larger buffers are not kept after the report that needed them.
+const RAW_BUFFER_KEEP: usize = 64 * 1024;
+const RAW_INPUT_MAX: u32 = 1_048_576;
+
+/// Copy one WM_INPUT payload into `words` and return its length in bytes. One call when the
+/// kept buffer fits; otherwise the size query, a resize and the copy, as before.
+unsafe fn read_raw_input(raw: HRAWINPUT, words: &mut Vec<usize>) -> Option<usize> {
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let word = std::mem::size_of::<usize>();
+    if !words.is_empty() {
+        let mut len = (words.len() * word) as u32;
+        let got = GetRawInputData(
+            raw,
+            RID_INPUT,
+            Some(words.as_mut_ptr().cast()),
+            &mut len,
+            header_size,
+        );
+        if got != u32::MAX {
+            return (got >= header_size + 8 && got as usize <= words.len() * word)
+                .then_some(got as usize);
+        }
+        // Too small for this report (or a bad handle, which the query below reports again).
     }
-    let mut words = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+    let mut len = 0;
+    if GetRawInputData(raw, RID_INPUT, None, &mut len, header_size) == u32::MAX
+        || len < header_size + 8
+        || len > RAW_INPUT_MAX
+    {
+        return None;
+    }
+    words.clear();
+    words.resize((len as usize).div_ceil(word), 0);
     let got = GetRawInputData(
         raw,
         RID_INPUT,
         Some(words.as_mut_ptr().cast()),
         &mut len,
-        header_size as u32,
+        header_size,
     );
-    if got == u32::MAX || got < (header_size + 8) as u32 || got > len {
-        return;
+    (got != u32::MAX && got >= header_size + 8 && got <= len && got as usize <= words.len() * word)
+        .then_some(got as usize)
+}
+unsafe fn receive(raw: HRAWINPUT) {
+    // Taken out rather than borrowed, so a re-entrant WM_INPUT simply uses a fresh buffer.
+    let mut words = RAW_BUFFER.with(|buffer| std::mem::take(&mut *buffer.borrow_mut()));
+    if let Some(got) = read_raw_input(raw, &mut words) {
+        receive_bytes(std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), got));
     }
-    let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), got as usize);
+    if words.capacity() * std::mem::size_of::<usize>() <= RAW_BUFFER_KEEP {
+        RAW_BUFFER.with(|buffer| *buffer.borrow_mut() = words);
+    }
+}
+unsafe fn receive_bytes(bytes: &[u8]) {
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>();
     let header = std::ptr::read_unaligned(bytes.as_ptr().cast::<RAWINPUTHEADER>());
     if header.dwType != RIM_TYPEHID.0 {
         return;
@@ -724,6 +805,45 @@ mod tests {
         assert!(a.push(2, 3, frame(0.0, 0.0, 1)).is_none());
         assert_eq!(a.push(3, 1, frame(0.0, 0.0, 1)).unwrap().len(), 1);
         assert!(a.push(4, 0, vec![]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn report_admission_matches_eager_scan_lookup_and_skips_it_for_pointer_reports() {
+        // The previous code always read the scan time, then dropped a report that was not
+        // tracked, had fewer than three contacts and did not continue the assembled frame.
+        let eager = |assembly: &Assembly, tracking: bool, count: usize, scan: u32| {
+            let continuation = count == 0 && assembly.scan == Some(scan);
+            (tracking || count >= 3 || continuation).then_some(scan)
+        };
+        for assembling in [None, Some(5), Some(7)] {
+            let assembly = Assembly {
+                scan: assembling,
+                ..Assembly::default()
+            };
+            for tracking in [false, true] {
+                for count in 0..=5 {
+                    for scan in [5, 7] {
+                        let asked = std::cell::Cell::new(0);
+                        let lazy = assembly.admits(tracking, count, || {
+                            asked.set(asked.get() + 1);
+                            scan
+                        });
+                        assert_eq!(
+                            lazy,
+                            eager(&assembly, tracking, count, scan),
+                            "assembling={assembling:?} tracking={tracking} count={count}"
+                        );
+                        assert!(asked.get() <= 1);
+                        if !tracking && (1..3).contains(&count) {
+                            assert_eq!(asked.get(), 0, "pointer reports skip the lookup");
+                        }
+                        if !tracking && count == 0 && assembling.is_none() {
+                            assert_eq!(asked.get(), 0, "nothing to continue");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

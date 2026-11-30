@@ -176,12 +176,42 @@ pub fn detach_message_thread() {
 
 #[derive(Default)]
 struct LayerState {
-    /// The specs of every output, in the order of the output keys.
+    /// The specs of every output, in the order of the output keys. Their concatenation is
+    /// what the worker was last told: each call that changes one output sends it again.
     per_output: BTreeMap<u64, Vec<DecorSpec>>,
-    /// What the worker was last told.
-    sent: Vec<DecorSpec>,
     /// The windows the sent specs are anchored to, for the hooks' cheap test.
     anchors: HashSet<isize>,
+}
+
+impl LayerState {
+    /// Replace the specs of `output`. False, and nothing touched, when they are unchanged:
+    /// the common layout pass compares one output's list instead of cloning every output.
+    fn replace(&mut self, output: u64, specs: Vec<DecorSpec>) -> bool {
+        let unchanged = match self.per_output.get(&output) {
+            Some(shown) => *shown == specs,
+            None => specs.is_empty(),
+        };
+        if unchanged {
+            return false;
+        }
+        if specs.is_empty() {
+            self.per_output.remove(&output);
+        } else {
+            self.per_output.insert(output, specs);
+        }
+        true
+    }
+
+    /// Every output's specs, for the worker, with the anchors of the hooks' test refreshed.
+    fn merged(&mut self) -> Vec<DecorSpec> {
+        let merged: Vec<DecorSpec> = self.per_output.values().flatten().cloned().collect();
+        self.anchors = merged
+            .iter()
+            .map(|s| s.anchor)
+            .filter(|a| *a != 0)
+            .collect();
+        merged
+    }
 }
 
 /// The overlay layer: see the module documentation.
@@ -211,22 +241,11 @@ impl Default for DecorLayer {
 impl DecorSink for DecorLayer {
     fn set_output(&self, output: u64, specs: Vec<DecorSpec>) {
         let mut st = self.state.lock();
-        if specs.is_empty() {
-            st.per_output.remove(&output);
-        } else {
-            st.per_output.insert(output, specs);
-        }
-        let merged: Vec<DecorSpec> = st.per_output.values().flatten().cloned().collect();
-        if merged == st.sent {
+        if !st.replace(output, specs) {
             return;
         }
-        send(Cmd::Set(merged.clone()));
-        st.anchors = merged
-            .iter()
-            .map(|s| s.anchor)
-            .filter(|a| *a != 0)
-            .collect();
-        st.sent = merged;
+        let merged = st.merged();
+        send(Cmd::Set(merged));
     }
 
     fn moved(&self, hwnd: isize) {
@@ -246,7 +265,6 @@ impl DecorSink for DecorLayer {
     fn shutdown(&self) {
         let mut st = self.state.lock();
         st.per_output.clear();
-        st.sent.clear();
         st.anchors.clear();
         send(Cmd::Set(Vec::new()));
         send(Cmd::TabHandler(None));
@@ -840,4 +858,48 @@ unsafe fn frame_bounds(hwnd: isize) -> Option<Rect> {
         (r.right - r.left) as u32,
         (r.bottom - r.top) as u32,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::decor::paint::{Paint, Rgba};
+    use crate::overlay::decor::HintSpec;
+
+    fn hint(x: i32) -> DecorSpec {
+        DecorSpec::hint(HintSpec {
+            rect: Rect::new(x, 0, 10, 10),
+            radius: 0.0,
+            paint: Paint::Solid(Rgba::new(1, 2, 3, 255)),
+            view: Rect::new(0, 0, 100, 100),
+        })
+    }
+
+    fn frame(anchor: isize) -> DecorSpec {
+        let mut spec = hint(anchor as i32);
+        spec.anchor = anchor;
+        spec
+    }
+
+    #[test]
+    fn only_a_changed_output_is_sent_and_the_merge_keeps_output_order() {
+        let mut st = LayerState::default();
+        // An empty output that was never shown is no change.
+        assert!(!st.replace(2, Vec::new()));
+        assert!(st.replace(2, vec![frame(20)]));
+        assert!(!st.replace(2, vec![frame(20)]), "the same specs again");
+        assert!(st.replace(1, vec![frame(10), hint(5)]));
+        let merged = st.merged();
+        assert_eq!(merged, vec![frame(10), hint(5), frame(20)]);
+        assert_eq!(
+            st.anchors,
+            HashSet::from([10, 20]),
+            "the hint has no anchor"
+        );
+        // Removing an output is a change once, and the merge forgets it.
+        assert!(st.replace(1, Vec::new()));
+        assert!(!st.replace(1, Vec::new()));
+        assert_eq!(st.merged(), vec![frame(20)]);
+        assert_eq!(st.anchors, HashSet::from([20]));
+    }
 }

@@ -162,6 +162,14 @@ fn run_winevent_message_loop() {
     }
 }
 
+/// A child window (see `window::is_child_window`) that is not in the window cache. Such a
+/// window can never be admitted, and its CREATE/SHOW/NAMECHANGE notices are the bulk of the
+/// hook's traffic (controls, labels, render hosts). A window cached while it was top-level
+/// and reparented afterwards keeps its notices, exactly as before.
+fn untracked_child(backend: &BackendHandle, hwnd: HWND) -> bool {
+    crate::window::is_child_window(hwnd) && !backend.has_window(hwnd.0 as isize)
+}
+
 /// USER reports top-level reorders on OBJID_WINDOW or the desktop's OBJID_CLIENT.
 /// Other accessibility controls/children must not turn into whole-desktop repairs.
 fn window_event_object(event: u32, object: i32, child: i32) -> bool {
@@ -277,6 +285,11 @@ unsafe extern "system" fn winevent_proc(
         }
         0x8000 => {
             // EVENT_OBJECT_CREATE
+            // A child window (every control, XAML island and render host of every
+            // application) is never managed: leave it out of the cache and the engine.
+            if untracked_child(&backend, hwnd) {
+                return;
+            }
             let info = WindowInfo::new(hwnd);
             track_waiting_for_size(&info);
             backend.send_event(BackendEvent::WindowCreated {
@@ -311,6 +324,11 @@ unsafe extern "system" fn winevent_proc(
             // created hidden and only now made visible), insert it fresh.
             let hwnd_isize = hwnd.0 as isize;
             super::hidden::acknowledge_show(hwnd_isize);
+            // Child windows show and hide with their host all the time; none can be
+            // admitted, so they do not reach the cache, the engine or the reconcile pass.
+            if untracked_child(&backend, hwnd) {
+                return;
+            }
             let mut info = WindowInfo::new(hwnd);
             track_waiting_for_size(&info);
             info.is_visible = true;
@@ -318,14 +336,10 @@ unsafe extern "system" fn winevent_proc(
             backend.send_event(BackendEvent::WindowShown { hwnd: hwnd_isize });
         }
         EVENT_OBJECT_HIDE => {
-            // EVENT_OBJECT_HIDE
-            WAITING_FOR_SIZE.lock().remove(&(hwnd.0 as isize));
-            if let Some(mut info) = backend.get_window(hwnd.0 as isize) {
-                info.is_visible = false;
-                backend.update_window(hwnd.0 as isize, info.clone());
-                backend.send_event(BackendEvent::WindowHidden {
-                    hwnd: hwnd.0 as isize,
-                });
+            let hwnd_isize = hwnd.0 as isize;
+            WAITING_FOR_SIZE.lock().remove(&hwnd_isize);
+            if backend.set_window_visible(hwnd_isize, false) {
+                backend.send_event(BackendEvent::WindowHidden { hwnd: hwnd_isize });
             }
         }
         EVENT_OBJECT_REORDER => {
@@ -341,6 +355,15 @@ unsafe extern "system" fn winevent_proc(
             // before the layout feedback guard. The layer never requests a layout itself.
             if let Some(decor) = crate::overlay::decor::global() {
                 decor.moved(hwnd_isize);
+            }
+
+            // Uncached windows need no throttled geometry updates. Preserve the admission
+            // signal for any window that was observed before it had a usable native size.
+            if !backend.has_window(hwnd_isize) {
+                if !backend.is_self_applied_recent(hwnd_isize) && take_first_usable_size(hwnd) {
+                    backend.send_event(BackendEvent::WindowSizeReady { hwnd: hwnd_isize });
+                }
+                return;
             }
 
             // Fast-path: if wiri itself just moved this window, skip the layout handler.
@@ -385,41 +408,48 @@ unsafe extern "system" fn winevent_proc(
                 process
             };
             if should_process {
-                if let Some(mut info) = backend.get_window(hwnd_isize) {
-                    // Capture previous rect before refresh so we can compare.
-                    let prev_rect = {
-                        let last = LAST_LOCATION.lock();
-                        last.get(&hwnd_isize).map(|(_, r)| *r)
-                    };
-                    info.refresh_bounds();
-                    let new_rect = info.bounds;
-                    // Store the updated rect for future comparisons.
-                    {
-                        let mut last = LAST_LOCATION.lock();
-                        if let Some(entry) = last.get_mut(&hwnd_isize) {
-                            entry.1 = new_rect;
-                        }
+                // Capture previous rect before refresh so we can compare.
+                let prev_rect = {
+                    let last = LAST_LOCATION.lock();
+                    last.get(&hwnd_isize).map(|(_, r)| *r)
+                };
+                // The same reading `WindowInfo::refresh_bounds` makes, without first
+                // copying the cached title and class only to write them back.
+                let new_rect = super::live_window_bounds(hwnd);
+                // Update the cache in place, before the event is consumed. As before, a
+                // window that is no longer cached (refresh found it destroyed) is neither
+                // put back nor reported.
+                if !backend.set_window_bounds(hwnd_isize, new_rect) {
+                    if size_ready {
+                        backend.send_event(BackendEvent::WindowSizeReady { hwnd: hwnd_isize });
                     }
-                    // Determine what changed and emit the right event(s).
-                    let size_changed = prev_rect.map_or(true, |pr| {
-                        pr.size.w != new_rect.size.w || pr.size.h != new_rect.size.h
-                    });
-                    let loc_changed = prev_rect.map_or(true, |pr| {
-                        pr.loc.x != new_rect.loc.x || pr.loc.y != new_rect.loc.y
-                    });
-                    if size_changed {
-                        // Size change is layout-relevant; emit WindowResized (subsumes move).
-                        backend.send_event(BackendEvent::WindowResized {
-                            hwnd: hwnd_isize,
-                            rect: new_rect,
-                        });
-                    } else if loc_changed {
-                        backend.send_event(BackendEvent::WindowMoved {
-                            hwnd: hwnd_isize,
-                            rect: new_rect,
-                        });
+                    return;
+                }
+                // Store the updated rect for future comparisons.
+                {
+                    let mut last = LAST_LOCATION.lock();
+                    if let Some(entry) = last.get_mut(&hwnd_isize) {
+                        entry.1 = new_rect;
                     }
-                    backend.update_window(hwnd_isize, info);
+                }
+                // Determine what changed and emit the right event(s).
+                let size_changed = prev_rect.map_or(true, |pr| {
+                    pr.size.w != new_rect.size.w || pr.size.h != new_rect.size.h
+                });
+                let loc_changed = prev_rect.map_or(true, |pr| {
+                    pr.loc.x != new_rect.loc.x || pr.loc.y != new_rect.loc.y
+                });
+                if size_changed {
+                    // Size change is layout-relevant; emit WindowResized (subsumes move).
+                    backend.send_event(BackendEvent::WindowResized {
+                        hwnd: hwnd_isize,
+                        rect: new_rect,
+                    });
+                } else if loc_changed {
+                    backend.send_event(BackendEvent::WindowMoved {
+                        hwnd: hwnd_isize,
+                        rect: new_rect,
+                    });
                 }
             }
             if size_ready {
@@ -434,8 +464,13 @@ unsafe extern "system" fn winevent_proc(
             // WindowShown (to retry classification): a window whose title was
             // empty at CREATE time is rejected by should_tile_window, and
             // NAMECHANGE is the signal that the title is now real.
+            //
+            // Child windows are skipped: every label, button and status bar text an
+            // application updates is a NAMECHANGE of a child HWND, and none can be admitted.
             let hwnd_isize = hwnd.0 as isize;
-            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() } {
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() }
+                && !untracked_child(&backend, hwnd)
+            {
                 let info = WindowInfo::new(hwnd);
                 track_waiting_for_size(&info);
                 backend.update_window(hwnd_isize, info);
@@ -535,20 +570,13 @@ pub fn covers_monitor(frame: UtilRect, monitor: UtilRect) -> bool {
 /// `BackendEvent::WindowSizeClassChanged` when its size class differs from the one seen last.
 /// A window seen for the first time that is nothing special sends nothing.
 ///
-/// `own_echo`: the change follows a move wiri just made.  The class wiri asked for is then
-/// learned without a report (the cache stays true to the window, so a fullscreen wiri made is
-/// known as covering its monitor); a class it did not ask for is reported as usual.
+/// On an echo of our own move, record the size class and report only changes the
+/// application made. The caller has checked the window cache without cloning its record.
 fn detect_size_class_change(backend: &BackendHandle, hwnd: HWND, own_echo: bool) {
     let hwnd_isize = hwnd.0 as isize;
-    let Some(info) = backend.get_window(hwnd_isize) else {
-        return; // not a window wiri tracks
-    };
     let zoomed = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() };
-    let monitor = backend
-        .monitor_for_window(hwnd_isize)
-        .and_then(|id| backend.get_monitor(id))
-        .map(|monitor| monitor.bounds);
-    let covers = match (info.get_dwm_bounds(), monitor) {
+    let monitor = backend.monitor_bounds_for_window(hwnd_isize);
+    let covers = match (super::get_dwm_window_bounds(hwnd), monitor) {
         (Some(frame), Some(bounds)) => covers_monitor(frame, bounds),
         _ => false,
     };

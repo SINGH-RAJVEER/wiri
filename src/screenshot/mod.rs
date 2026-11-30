@@ -46,6 +46,27 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
+/// Set the alpha byte of every BGRA pixel to 255: a word OR where the buffer allows it,
+/// which vectorises, rather than a strided byte store.
+pub(crate) fn make_opaque(pixels: &mut [u8]) {
+    if pixels.as_ptr().align_offset(std::mem::align_of::<u32>()) == 0 {
+        // SAFETY: every bit pattern is a valid u32, and the buffer is aligned for it.
+        let (head, words, tail) = unsafe { pixels.align_to_mut::<u32>() };
+        debug_assert!(head.is_empty());
+        let alpha = u32::from_ne_bytes([0, 0, 0, 255]);
+        for word in words {
+            *word |= alpha;
+        }
+        for pixel in tail.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    } else {
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
+}
+
 fn pixel_len(width: i32, height: i32) -> Result<usize> {
     ensure!(
         width > 0 && height > 0,
@@ -255,6 +276,24 @@ fn balloon(title: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opaque_sets_only_every_fourth_byte_whatever_the_alignment() {
+        let bytes: Vec<u8> = (0..64u8).collect();
+        for start in 0..4 {
+            let mut buffer = bytes.clone();
+            let pixels = &mut buffer[start..start + 40];
+            make_opaque(pixels);
+            for (i, &b) in pixels.iter().enumerate() {
+                let was = bytes[start + i];
+                assert_eq!(
+                    b,
+                    if i % 4 == 3 { 255 } else { was },
+                    "offset {start}, byte {i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn dimensions_are_checked_before_allocation() {
         assert!(pixel_len(0, 2).is_err());

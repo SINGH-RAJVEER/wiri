@@ -93,9 +93,7 @@ fn capture(rect: RECT, window: Option<HWND>) -> Result<Image> {
             ) == height,
             "GetDIBits failed"
         );
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
+        super::make_opaque(&mut pixels);
         Ok(Image {
             width: width as u32,
             height: height as u32,

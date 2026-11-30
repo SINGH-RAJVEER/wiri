@@ -730,7 +730,8 @@ mod win {
                 property(hwnd, &format!("{prefix}H"), rect.size.h as isize);
             }
             if background_changed && !self.session.closed.load(Ordering::Acquire) {
-                self.background = appearance::background(
+                appearance::background_into(
+                    &mut self.background,
                     self.bounds,
                     self.scene.context.workspaces.iter().map(|ws| ws.rect),
                     self.scene.appearance,

@@ -5,7 +5,7 @@ mod win;
 
 use crate::layout::animation::{Animation, AnimationKind};
 use crate::utils::Rect;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) use snapshot::capture;
 pub(crate) use snapshot::frame as source_frame;
@@ -15,6 +15,9 @@ pub use win::{
 };
 
 static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// [`Timeline`]s alive right now. Only a timeline reads the input epoch, so the mouse hook
+/// asks this before scanning the buttons for a drag on every bare move.
+static LIVE_TIMELINES: AtomicUsize = AtomicUsize::new(0);
 
 /// Hooks only record activity: never wait for an application or acquire the engine lock.
 pub fn input_activity() {
@@ -22,6 +25,11 @@ pub fn input_activity() {
 }
 pub fn input_epoch() -> u64 {
     INPUT_EPOCH.load(Ordering::Relaxed)
+}
+/// Whether input could end an animation now. With no timeline alive an epoch bump is
+/// observed by nobody: a timeline starts from the epoch current when it is made.
+pub fn timelines_live() -> bool {
+    LIVE_TIMELINES.load(Ordering::Acquire) != 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +76,9 @@ pub struct Timeline {
 }
 impl Timeline {
     pub fn new(kind: AnimationKind, slowdown: f64) -> Self {
+        // Counted before the epoch is read: input the hook skipped as unobserved came
+        // before this timeline began.
+        LIVE_TIMELINES.fetch_add(1, Ordering::AcqRel);
         Self {
             value: Animation::with_kind(0.0, 1.0, kind, slowdown),
             epoch: input_epoch(),
@@ -81,6 +92,11 @@ impl Timeline {
     }
     pub fn interrupted(&self) -> bool {
         self.epoch != input_epoch()
+    }
+}
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        LIVE_TIMELINES.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -177,10 +193,238 @@ pub(super) fn crop(dst: Rect, clip: Rect, width: u32, height: u32) -> Option<(Re
     ))
 }
 
+/// Draw `image`, scaled (nearest neighbour) into `dst` and clipped to `clip`, onto a
+/// canvas `width` pixels wide that shows the screen rectangle `origin`, blending it at
+/// `alpha` over what is there. Returns the screen rectangle that was written, so the
+/// caller can clear just that for the next frame.
+///
+/// The arithmetic is the one the per-pixel loop always used; source columns are worked out
+/// once per call rather than with a 64-bit division per pixel, and an opaque image is
+/// copied (at `alpha` 255 the blend of every channel is the source byte itself).
+pub(super) fn blit(
+    pixels: &mut [u32],
+    width: usize,
+    image: &Snapshot,
+    dst: Rect,
+    clip: Rect,
+    origin: Rect,
+    alpha: u8,
+) -> Option<Rect> {
+    if alpha == 0 {
+        return None;
+    }
+    let (visible, _) = crop(dst, clip, image.width, image.height)?;
+    let (visible, _) = crop(visible, origin, visible.size.w, visible.size.h)?;
+    let iw = image.width as usize;
+    let columns: Vec<usize> = (0..visible.size.w)
+        .map(|x| {
+            ((visible.loc.x as i64 + x as i64 - dst.loc.x as i64) * image.width as i64
+                / dst.size.w as i64) as usize
+        })
+        .collect();
+    // Unscaled (or merely clipped) rows map to consecutive source columns.
+    let consecutive = columns.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    let tx = (visible.loc.x - origin.loc.x) as usize;
+    let w = columns.len();
+    for y in 0..visible.size.h {
+        let sy = ((visible.loc.y as i64 + y as i64 - dst.loc.y as i64) * image.height as i64
+            / dst.size.h as i64) as usize;
+        let ty = (visible.loc.y - origin.loc.y) as usize + y as usize;
+        let row = &image.pixels[sy * iw..];
+        let target = &mut pixels[ty * width + tx..ty * width + tx + w];
+        if alpha == 255 {
+            if consecutive {
+                target.copy_from_slice(&row[columns[0]..columns[0] + w]);
+            } else {
+                for (t, &sx) in target.iter_mut().zip(&columns) {
+                    *t = row[sx];
+                }
+            }
+            continue;
+        }
+        let a = alpha as u32;
+        for (t, &sx) in target.iter_mut().zip(&columns) {
+            let src = row[sx];
+            let blend = |shift: u32| {
+                (((src >> shift) & 255) * a / 255) + (((*t >> shift) & 255) * (255 - a) / 255)
+            };
+            *t = (blend(24) << 24) | (blend(16) << 16) | (blend(8) << 8) | blend(0);
+        }
+    }
+    Some(visible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::layout::animation::{Easing, Spring};
+
+    /// The per-pixel loop the canvas used before `blit`: the oracle for exactness.
+    fn reference_blit(
+        pixels: &mut [u32],
+        width: usize,
+        image: &Snapshot,
+        dst: Rect,
+        clip: Rect,
+        origin: Rect,
+        alpha: u8,
+    ) {
+        if alpha == 0 {
+            return;
+        }
+        let Some((visible, _)) = crop(dst, clip, image.width, image.height) else {
+            return;
+        };
+        let Some((visible, _)) = crop(visible, origin, visible.size.w, visible.size.h) else {
+            return;
+        };
+        for y in 0..visible.size.h {
+            let sy = ((visible.loc.y as i64 + y as i64 - dst.loc.y as i64) * image.height as i64
+                / dst.size.h as i64) as usize;
+            let ty = (visible.loc.y - origin.loc.y) as usize + y as usize;
+            for x in 0..visible.size.w {
+                let sx = ((visible.loc.x as i64 + x as i64 - dst.loc.x as i64) * image.width as i64
+                    / dst.size.w as i64) as usize;
+                let tx = (visible.loc.x - origin.loc.x) as usize + x as usize;
+                let src = image.pixels[sy * image.width as usize + sx];
+                let target = &mut pixels[ty * width + tx];
+                let blend = |shift: u32| {
+                    (((src >> shift) & 255) * alpha as u32 / 255)
+                        + (((*target >> shift) & 255) * (255 - alpha as u32) / 255)
+                };
+                *target = (blend(24) << 24) | (blend(16) << 16) | (blend(8) << 8) | blend(0);
+            }
+        }
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % (hi - lo + 1) as u32) as i32
+        }
+    }
+
+    #[test]
+    fn blit_matches_the_per_pixel_loop_and_reports_what_it_wrote() {
+        let mut g = Lcg(5);
+        for case in 0..3_000 {
+            let origin = Rect::new(g.range(-60, 20), g.range(-60, 20), 97, 71);
+            let (iw, ih) = (g.range(1, 40) as u32, g.range(1, 40) as u32);
+            let image = Snapshot {
+                width: iw,
+                height: ih,
+                pixels: (0..iw * ih).map(|_| g.next()).collect(),
+            };
+            // Half of the cases are unscaled, as a workspace slide is.
+            let (dw, dh) = if g.range(0, 1) == 0 {
+                (iw, ih)
+            } else {
+                (g.range(1, 90) as u32, g.range(1, 90) as u32)
+            };
+            let dst = Rect::new(g.range(-90, 120), g.range(-90, 120), dw, dh);
+            let clip = Rect::new(
+                g.range(-80, 60),
+                g.range(-80, 60),
+                g.range(0, 150) as u32,
+                g.range(0, 150) as u32,
+            );
+            let alpha = [0, 1, 128, 254, 255, 255][g.range(0, 5) as usize];
+            let backdrop: Vec<u32> = (0..97 * 71).map(|_| g.next()).collect();
+            let mut expected = backdrop.clone();
+            let mut actual = backdrop.clone();
+            reference_blit(&mut expected, 97, &image, dst, clip, origin, alpha);
+            let written = blit(&mut actual, 97, &image, dst, clip, origin, alpha);
+            assert!(expected == actual, "case {case} differs");
+            // Nothing outside the reported rectangle changed.
+            for (i, (&before, &after)) in backdrop.iter().zip(&actual).enumerate() {
+                if before != after {
+                    let p = (
+                        origin.loc.x + (i % 97) as i32,
+                        origin.loc.y + (i / 97) as i32,
+                    );
+                    let r = written.expect("a change without a written rectangle");
+                    assert!(
+                        p.0 >= r.loc.x && p.0 < r.right() && p.1 >= r.loc.y && p.1 < r.bottom(),
+                        "case {case}: {p:?} outside {r:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release --lib overlay::compositor::tests::bench_ -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing report, not a check"]
+    fn bench_workspace_slide_frame() {
+        use std::time::Instant;
+        // One 1920x1080 output, two half-width windows sliding vertically at mid-way: the
+        // canvas spans the output and the tiles together cover it, unscaled and opaque.
+        let origin = Rect::new(0, 0, 1920, 1080);
+        let (w, h) = (1920usize, 1080usize);
+        let image = Snapshot {
+            width: 960,
+            height: 1080,
+            pixels: vec![0xff20_4060; 960 * 1080],
+        };
+        let tiles = [
+            Rect::new(0, -540, 960, 1080),
+            Rect::new(960, -540, 960, 1080),
+            Rect::new(0, 540, 960, 1080),
+            Rect::new(960, 540, 960, 1080),
+        ];
+        let mut canvas = vec![0u32; w * h];
+        let runs = 30;
+        let start = Instant::now();
+        for _ in 0..runs {
+            canvas.fill(0);
+            for t in tiles {
+                reference_blit(&mut canvas, w, &image, t, origin, origin, 255);
+            }
+        }
+        let old = start.elapsed().as_secs_f64() * 1e3 / runs as f64;
+        let start = Instant::now();
+        let mut drawn: Vec<Rect> = Vec::new();
+        for _ in 0..runs {
+            for r in drawn.drain(..) {
+                for y in r.loc.y..r.bottom() {
+                    let row = y as usize * w;
+                    canvas[row + r.loc.x as usize..row + r.right() as usize].fill(0);
+                }
+            }
+            for t in tiles {
+                drawn.extend(blit(&mut canvas, w, &image, t, origin, origin, 255));
+            }
+        }
+        let new = start.elapsed().as_secs_f64() * 1e3 / runs as f64;
+        println!("workspace frame 1920x1080: full clear + per-pixel {old:.2} ms, dirty clear + blit {new:.2} ms ({:.1}x)", old / new);
+        // An open/close fade of one 960x1080 window at half opacity and 0.75 scale.
+        let dst = Rect::new(120, 135, 720, 810);
+        let start = Instant::now();
+        for _ in 0..runs {
+            canvas.fill(0);
+            reference_blit(&mut canvas, w, &image, dst, origin, origin, 128);
+        }
+        let old = start.elapsed().as_secs_f64() * 1e3 / runs as f64;
+        let start = Instant::now();
+        for _ in 0..runs {
+            for r in drawn.drain(..) {
+                for y in r.loc.y..r.bottom() {
+                    let row = y as usize * w;
+                    canvas[row + r.loc.x as usize..row + r.right() as usize].fill(0);
+                }
+            }
+            drawn.extend(blit(&mut canvas, w, &image, dst, origin, origin, 128));
+        }
+        let new = start.elapsed().as_secs_f64() * 1e3 / runs as f64;
+        println!("open fade 720x810 on 1920x1080: full clear + per-pixel {old:.2} ms, dirty clear + blit {new:.2} ms ({:.1}x)", old / new);
+    }
     #[test]
     fn niri_open_and_close_are_centred_and_fade() {
         let r = Rect::new(-800, 20, 400, 600);
@@ -242,6 +486,17 @@ mod tests {
         let mut spring = Timeline::new(AnimationKind::Spring(Spring::default()), 1.0);
         spring.tick(60_000);
         assert!(spring.finished());
+    }
+    #[test]
+    fn a_living_timeline_keeps_pointer_input_observed() {
+        // Other tests make timelines in parallel, so only the held one can be asserted on.
+        let held = Timeline::new(AnimationKind::Off, 1.0);
+        assert!(timelines_live());
+        // Dropping another timeline releases only its own count.
+        drop(Timeline::new(AnimationKind::Off, 1.0));
+        assert!(timelines_live());
+        input_activity();
+        assert!(held.interrupted() && held.finished());
     }
     #[test]
     fn overshoot_cannot_produce_invalid_alpha_or_size() {

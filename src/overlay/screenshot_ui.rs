@@ -182,8 +182,22 @@ struct State {
     show_pointer: bool,
     toolbar_down: bool,
     outcome: Option<bool>,
+    /// The frame on show with every pixel dimmed, and which frame that is (`show_pointer`).
+    /// Made once per frame rather than on every paint of a drag.
+    dimmed: Option<(bool, Vec<u8>)>,
 }
 impl State {
+    fn image(&self) -> &crate::screenshot::Image {
+        if self.show_pointer {
+            &self.pointed
+        } else {
+            &self.clean
+        }
+    }
+    /// What a paint shows depends on these alone (the image size is fixed).
+    fn look(&self) -> (Region, bool) {
+        (self.selection.region(), self.show_pointer)
+    }
     fn save_button(&self) -> RECT {
         let w = self.clean.width as i32;
         let h = self.clean.height as i32;
@@ -223,6 +237,7 @@ fn run(
         show_pointer: options.show_pointer,
         toolbar_down: false,
         outcome: None,
+        dimmed: None,
     });
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -298,6 +313,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let state = &mut *ptr;
+    let before = state.look();
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => {
@@ -400,30 +416,76 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
-    let _ = InvalidateRect(hwnd, None, false);
+    invalidate_changes(hwnd, state, before);
     LRESULT(0)
 }
 
-unsafe fn paint(hwnd: HWND, state: &State) {
+/// The rectangle of the selection's white border, which holds the selection itself.
+fn border_rect(r: Region) -> RECT {
+    RECT {
+        left: r.x - 1,
+        top: r.y - 1,
+        right: r.x + r.width + 1,
+        bottom: r.y + r.height + 1,
+    }
+}
+
+/// The toolbar panel: its text shows the selection size and the pointer state.
+fn panel_rect(state: &State) -> RECT {
+    let button = state.save_button();
+    RECT {
+        left: button.left,
+        top: button.top,
+        right: (button.left + 680).min(state.clean.width as i32),
+        bottom: button.bottom,
+    }
+}
+
+/// Repaint what a change of selection or pointer can alter, not the whole output. A
+/// moved selection only changes pixels inside its old and new borders (dimming and the
+/// frame) and the panel text; everything else would be painted exactly as it is.
+unsafe fn invalidate_changes(hwnd: HWND, state: &State, before: (Region, bool)) {
+    let after = state.look();
+    if after == before {
+        return;
+    }
+    if after.1 != before.1 {
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
+    for rect in [
+        border_rect(before.0),
+        border_rect(after.0),
+        panel_rect(state),
+    ] {
+        let _ = InvalidateRect(hwnd, Some(&rect), false);
+    }
+}
+
+/// Every pixel with its blue, green and red halved and its alpha kept: the dimming the UI
+/// gives everything outside the selection. Four bytes at a time, like the frame's BGRA.
+fn dimmed(pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len());
+    for p in pixels.chunks_exact(4) {
+        let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+        // A byte shifted right is that byte halved; the mask drops the bit each channel
+        // would receive from the one above it.
+        let half = ((v >> 1) & 0x007f_7f7f) | (v & 0xff00_0000);
+        out.extend_from_slice(&half.to_le_bytes());
+    }
+    out.extend_from_slice(pixels.chunks_exact(4).remainder());
+    out
+}
+
+unsafe fn paint(hwnd: HWND, state: &mut State) {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
-    let image = if state.show_pointer {
-        &state.pointed
-    } else {
-        &state.clean
-    };
-    let r = state.selection.region();
-    let mut pixels = image.pixels.clone();
-    for y in 0..image.height as i32 {
-        for x in 0..image.width as i32 {
-            if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
-                let pos = (y as usize * image.width as usize + x as usize) * 4;
-                for c in &mut pixels[pos..pos + 3] {
-                    *c /= 2;
-                }
-            }
-        }
+    if state.dimmed.as_ref().map(|(p, _)| *p) != Some(state.show_pointer) {
+        state.dimmed = Some((state.show_pointer, dimmed(&state.image().pixels)));
     }
+    let image = state.image();
+    let shade = &state.dimmed.as_ref().expect("made above").1;
+    let r = state.selection.region();
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -435,21 +497,34 @@ unsafe fn paint(hwnd: HWND, state: &State) {
         },
         ..Default::default()
     };
-    StretchDIBits(
-        dc,
-        0,
-        0,
-        image.width as i32,
-        image.height as i32,
-        0,
-        0,
-        image.width as i32,
-        image.height as i32,
-        Some(pixels.as_ptr().cast()),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
+    // The dimmed frame outside the selection and the frame itself inside it: the same
+    // pixels as dimming a copy outside the selection, without a copy per paint. GDI clips
+    // both to the invalid area too, so a drag only redraws what moved.
+    for (pixels, inside) in [(shade, false), (&image.pixels, true)] {
+        let saved = SaveDC(dc);
+        let (left, top, right, bottom) = (r.x, r.y, r.x + r.width, r.y + r.height);
+        if inside {
+            IntersectClipRect(dc, left, top, right, bottom);
+        } else {
+            ExcludeClipRect(dc, left, top, right, bottom);
+        }
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            image.width as i32,
+            image.height as i32,
+            0,
+            0,
+            image.width as i32,
+            image.height as i32,
+            Some(pixels.as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        let _ = RestoreDC(dc, saved);
+    }
     let border = RECT {
         left: r.x - 1,
         top: r.y - 1,
@@ -518,6 +593,24 @@ mod tests {
             assert!(Options::parse(&words(bad)).is_none());
         }
     }
+    #[test]
+    fn dimming_halves_every_colour_byte_and_keeps_alpha() {
+        let pixels: Vec<u8> = (0..=255u8)
+            .chain((0..=255u8).rev())
+            .cycle()
+            .take(4096)
+            .collect();
+        let mut expected = pixels.clone();
+        // The loop the paint used per pixel outside the selection.
+        for pixel in expected.chunks_exact_mut(4) {
+            for c in &mut pixel[..3] {
+                *c /= 2;
+            }
+        }
+        assert_eq!(dimmed(&pixels), expected);
+        assert_eq!(dimmed(&[]), Vec::<u8>::new());
+    }
+
     #[test]
     fn capture_button_hit_test_has_exclusive_right_bottom_edges() {
         let r = RECT {

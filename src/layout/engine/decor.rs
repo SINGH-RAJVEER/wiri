@@ -1,23 +1,25 @@
 //! What the overlay layer is asked to draw after a layout pass: the focus ring, the border
 //! band and the shadow of every tile that is on a screen.
 //!
-//! The decisions are in [`frame_specs`], a pure function of the tiles and the style, so that
-//! they are tested without a desktop; [`TilingEngine::refresh_decorations`] collects the
-//! inputs from the engine and hands the result to the layer.
+//! The decisions are in [`frame_specs_styled`], a pure function of the tiles and the style,
+//! so that they are tested without a desktop; [`TilingEngine::refresh_decorations`] collects
+//! the inputs from the engine and hands the result to the layer.
 //!
 //! niri's rules (docs/wiki/Configuration:-Layout.md): the focus ring is drawn around the
 //! active window of each monitor only (in the inactive colour when that monitor is not the one
 //! with the keyboard focus), the border around every window; an urgent window uses the urgent
 //! colour; a fullscreen window and a window maximized to the edges have neither.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{DrawMode, LayoutConfig, TilingEngine};
-use crate::config::RingStyle;
+use crate::config::{Effects, RingStyle};
 use crate::overlay::decor::paint::{Paint, Rgba};
 use crate::overlay::decor::{paint_of, DecorSink, DecorSpec, FrameSpec, ShadowSpec};
 use crate::utils::{OutputId, Rect, WindowId};
+use crate::window::rule_effects::{RingOverride, RuleEffects, ShadowOverride};
 
 /// What `frame_specs` needs to know about the monitor.
 pub(super) struct FrameInputs<'a> {
@@ -55,19 +57,71 @@ fn paint_for(
     paint_of(which, accent)
 }
 
+/// The part of a [`LayoutConfig`] a frame's look is decided from. A window's rules change
+/// only its effects and its band, so a per-window style borrows everything else (and the
+/// effects too when no rule overrides the ring, the border or the shadow) instead of
+/// cloning the whole configuration for every tile of every layout pass.
+struct FrameStyle<'a> {
+    effects: &'a Effects,
+    /// The output scale the ring and shadow metrics are projected with.
+    scale: f64,
+    /// The physical border band (`LayoutConfig::border_inset`).
+    band: i32,
+    smart_borders: bool,
+}
+
+impl<'a> FrameStyle<'a> {
+    fn of(cfg: &'a LayoutConfig) -> Self {
+        Self {
+            effects: &cfg.effects,
+            scale: cfg.output_scale(),
+            band: cfg.border_inset(),
+            smart_borders: cfg.smart_borders,
+        }
+    }
+}
+
+/// True when `rule` changes something [`frame_specs`] reads: the focus ring, the border or
+/// the shadow. (Its tab-indicator paints and corner geometry are applied elsewhere.)
+fn overrides_frame(rule: &RuleEffects) -> bool {
+    rule.focus_ring != RingOverride::default()
+        || rule.border != RingOverride::default()
+        || rule.shadow != ShadowOverride::default()
+}
+
+/// The effects a window's frame is drawn with: the layout's own, or, when the window's rule
+/// overrides part of the frame, a copy with the rule applied. Every managed window has a
+/// rule state, and most have no decoration override.
+fn frame_effects<'a>(cfg: &'a LayoutConfig, rule: Option<&RuleEffects>) -> Cow<'a, Effects> {
+    match rule {
+        Some(rule) if overrides_frame(rule) => Cow::Owned(rule.apply_to(&cfg.effects)),
+        _ => Cow::Borrowed(&cfg.effects),
+    }
+}
+
 /// The decoration of each tile in `tiles` (the tile rectangle includes the border band).
 /// Sorted by window, so that the same input gives the same list.
+#[cfg(test)]
 pub(super) fn frame_specs(
     inputs: &FrameInputs,
     tiles: &[(WindowId, Rect, DrawMode)],
 ) -> Vec<DecorSpec> {
-    let fx = &inputs.cfg.effects;
+    frame_specs_styled(&FrameStyle::of(inputs.cfg), inputs, tiles)
+}
+
+/// [`frame_specs`] with the look taken from `style` rather than from `inputs.cfg`.
+fn frame_specs_styled(
+    style: &FrameStyle,
+    inputs: &FrameInputs,
+    tiles: &[(WindowId, Rect, DrawMode)],
+) -> Vec<DecorSpec> {
+    let fx = style.effects;
     // The band is already physical (the view is projected per output); the ring and shadow
     // metrics are logical and are projected here with the same output scale.
-    let scale = inputs.cfg.output_scale();
-    let band = inputs.cfg.border_inset();
+    let scale = style.scale;
+    let band = style.band;
     let mut out = Vec::new();
-    if inputs.lone_tile && inputs.cfg.smart_borders {
+    if inputs.lone_tile && style.smart_borders {
         return out;
     }
     for &(wid, tile, mode) in tiles {
@@ -305,18 +359,22 @@ fn tab_specs(
                 .iter()
                 .enumerate()
                 .map(|(i, tile)| {
-                    let mut style = style.clone();
-                    if let Some(state) = rule_states.and_then(|s| s.get(&tile.window_id)) {
-                        state.resolved.effects.tab_indicator.apply(&mut style);
-                    }
+                    // A rule's tab paint replaces the layout's (`TabOverride::apply`), read
+                    // in place rather than applied to a clone of the whole style per tab.
+                    let rule = rule_states
+                        .and_then(|s| s.get(&tile.window_id))
+                        .map(|state| &state.resolved.effects.tab_indicator);
                     let is_urgent = urgent.contains(&tile.window_id);
                     let is_selected = i == active_tab;
                     let paint = if is_urgent {
-                        style.urgent.as_ref()
+                        rule.and_then(|r| r.urgent.as_ref())
+                            .or(style.urgent.as_ref())
                     } else if is_selected {
-                        style.active.as_ref()
+                        rule.and_then(|r| r.active.as_ref())
+                            .or(style.active.as_ref())
                     } else {
-                        style.inactive.as_ref()
+                        rule.and_then(|r| r.inactive.as_ref())
+                            .or(style.inactive.as_ref())
                     };
                     let paint = paint
                         .and_then(|s| paint_of(s, accent))
@@ -461,15 +519,9 @@ impl TilingEngine {
         }
         let mut specs = Vec::new();
         for tile in &tiles {
-            let mut per_window = cfg.clone();
-            if let Some(state) = self.rule_state.get(&tile.0) {
-                per_window.effects = state.resolved.effects.apply_to(&cfg.effects);
-            }
-            per_window.border_width = self.rule_border_inset(tile.0, cfg);
-            let radius = self
-                .rule_state
-                .get(&tile.0)
-                .and_then(|s| s.resolved.effects.geometry_corner_radius)
+            let rule = self.rule_state.get(&tile.0).map(|s| &s.resolved.effects);
+            let radius = rule
+                .and_then(|r| r.geometry_corner_radius)
                 .map_or(inputs.radius, |r| r[0] * monitor.scale_factor as f32);
             let active = if self
                 .os_foreground
@@ -480,17 +532,20 @@ impl TilingEngine {
                 inputs.active
             };
             let window_inputs = FrameInputs {
-                cfg: &per_window,
                 radius,
                 active,
                 ..inputs
             };
-            let mut frames = frame_specs(&window_inputs, std::slice::from_ref(tile));
-            if let Some(corners) = self
-                .rule_state
-                .get(&tile.0)
-                .and_then(|s| s.resolved.effects.geometry_corner_radius)
-            {
+            // The monitor's style with this window's rule applied to it.
+            let effects = frame_effects(window_inputs.cfg, rule);
+            let style = FrameStyle {
+                effects: &effects,
+                // `border_inset` of a configuration whose `border_width` is this.
+                band: self.rule_border_inset(tile.0, cfg).max(0),
+                ..FrameStyle::of(window_inputs.cfg)
+            };
+            let mut frames = frame_specs_styled(&style, &window_inputs, std::slice::from_ref(tile));
+            if let Some(corners) = rule.and_then(|r| r.geometry_corner_radius) {
                 for frame in &mut frames {
                     if let crate::overlay::decor::DecorContent::Frame(spec) = &mut frame.content {
                         spec.corners = Some(corners.map(|r| r * monitor.scale_factor as f32));
@@ -957,6 +1012,166 @@ mod tests {
             }
             other => panic!("expected a gradient ring, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_borrowed_window_style_draws_what_a_cloned_window_config_drew() {
+        let mut plain = Effects::default();
+        plain.shadow.on = true;
+        // `depth {}` reads the shadow and lights the ring and border from the same effects.
+        let mut depth = plain.clone();
+        depth.depth.on = true;
+        for fx in [plain, depth] {
+            check_borrowed_window_style(fx);
+        }
+    }
+
+    fn check_borrowed_window_style(fx: Effects) {
+        use crate::window::rule_effects::{RuleEffects, TabOverride};
+        let mut base = cfg_with(fx);
+        base.projection_scale = Some(1.5);
+        let urgent = HashSet::from([wid(3)]);
+        let tiles = [tile(1, 8), tile(2, 424), tile(3, 840)];
+        let mut variants = vec![RuleEffects::default()];
+        let mut rule = RuleEffects::default();
+        rule.tab_indicator = TabOverride {
+            active: Some(PaintStyle::color("#123456")),
+            ..Default::default()
+        };
+        rule.geometry_corner_radius = Some([3.0, 0.0, 6.0, 9.0]);
+        variants.push(rule);
+        let mut rule = RuleEffects::default();
+        rule.border.width = Some(2.5);
+        rule.border.inactive = Some(PaintStyle::color("#ff0000"));
+        variants.push(rule);
+        let mut rule = RuleEffects::default();
+        rule.border.off = Some(true);
+        variants.push(rule);
+        let mut rule = RuleEffects::default();
+        rule.focus_ring.width = Some(1.2);
+        rule.focus_ring.active = Some(PaintStyle::color("#00ff00"));
+        variants.push(rule);
+        let mut rule = RuleEffects::default();
+        rule.shadow.softness = Some(10.0);
+        rule.shadow.inactive_color = Some("#00000040".into());
+        variants.push(rule);
+        for rule in &variants {
+            let band = base.border_inset_with(&rule.border);
+            // What each tile used to cost: the whole configuration cloned and overridden.
+            let mut per_window = base.clone();
+            per_window.effects = rule.apply_to(&base.effects);
+            per_window.border_width = band;
+            let cloned = frame_specs(&inputs(&per_window, &urgent), &tiles);
+            let effects = frame_effects(&base, Some(rule));
+            assert_eq!(
+                matches!(effects, Cow::Owned(_)),
+                rule.focus_ring != Default::default()
+                    || rule.border != Default::default()
+                    || rule.shadow != Default::default()
+            );
+            let style = FrameStyle {
+                effects: &effects,
+                band: band.max(0),
+                ..FrameStyle::of(&base)
+            };
+            let borrowed = frame_specs_styled(&style, &inputs(&base, &urgent), &tiles);
+            assert_eq!(borrowed, cloned, "{rule:?}");
+        }
+        // Without any rule state the layout's own style is used as it is.
+        assert!(matches!(frame_effects(&base, None), Cow::Borrowed(_)));
+    }
+
+    /// `cargo test --release --lib layout::engine::decor::tests::bench_ -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing report, not a check"]
+    fn bench_per_tile_frame_style() {
+        use crate::window::rule_effects::RuleEffects;
+        use std::time::Instant;
+        let config = crate::config::Config::default();
+        let base = LayoutConfig::from_config_at_scale(&config, 1.25);
+        let urgent = HashSet::new();
+        // Six tiles, each with the empty rule state every managed window carries.
+        let tiles: Vec<_> = (1..=6).map(|n| tile(n, 8 + 416 * (n as i32 - 1))).collect();
+        let rule = RuleEffects::default();
+        let runs = 20_000;
+        let start = Instant::now();
+        for _ in 0..runs {
+            for t in &tiles {
+                let mut per_window = base.clone();
+                per_window.effects = rule.apply_to(&base.effects);
+                per_window.border_width = base.border_inset_with(&rule.border);
+                std::hint::black_box(frame_specs(
+                    &inputs(&per_window, &urgent),
+                    std::slice::from_ref(t),
+                ));
+            }
+        }
+        let old = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+        let start = Instant::now();
+        for _ in 0..runs {
+            for t in &tiles {
+                let effects = frame_effects(&base, Some(&rule));
+                let style = FrameStyle {
+                    effects: &effects,
+                    band: base.border_inset_with(&rule.border).max(0),
+                    ..FrameStyle::of(&base)
+                };
+                std::hint::black_box(frame_specs_styled(
+                    &style,
+                    &inputs(&base, &urgent),
+                    std::slice::from_ref(t),
+                ));
+            }
+        }
+        let new = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+        println!(
+            "frame specs for 6 tiles per layout pass: cloned config {old:.2} us, borrowed style {new:.2} us ({:.1}x)",
+            old / new
+        );
+    }
+
+    #[test]
+    fn rule_tab_paints_replace_the_layouts_without_a_style_clone() {
+        use crate::layout::engine::rules::RuleState;
+        let mut cfg = cfg_with(Effects::default());
+        cfg.effects.tab_indicator.active = Some(PaintStyle::color("#102030"));
+        cfg.effects.tab_indicator.inactive = Some(PaintStyle::color("#405060"));
+        let workspace = tab_workspace();
+        let mut resolved = crate::window::ResolvedWindowRules::default();
+        resolved.effects.tab_indicator.inactive = Some(PaintStyle::color("#a0b0c0"));
+        resolved.effects.tab_indicator.urgent = Some(PaintStyle::color("#d0e0f0"));
+        let states = HashMap::from([(
+            wid(3),
+            RuleState {
+                resolved,
+                process_name: None,
+                aumid: None,
+            },
+        )]);
+        let area = Rect::new(30, 40, 400, 600);
+        let positions = (1..=3).map(|n| (wid(n), area)).collect();
+        let specs = tab_specs(
+            &cfg,
+            &workspace,
+            &positions,
+            &HashMap::new(),
+            &HashSet::new(),
+            true,
+            Some(wid(2)),
+            Rect::new(0, 0, 1366, 768),
+            None,
+            Some(&states),
+        );
+        let DecorContent::Tabs(tabs) = &specs[0].content else {
+            panic!("expected tabs");
+        };
+        let paint = |text: &str| paint_of(&PaintStyle::color(text), None).unwrap();
+        // Tab 1 keeps the layout's inactive paint, tab 2 is selected, tab 3's rule
+        // replaces the inactive paint (its urgent paint is unused while it is not urgent).
+        assert_eq!(
+            tabs.tabs,
+            vec![paint("#405060"), paint("#102030"), paint("#a0b0c0")]
+        );
     }
 
     #[test]

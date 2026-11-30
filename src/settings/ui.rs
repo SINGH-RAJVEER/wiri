@@ -23,7 +23,7 @@ use std::{
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -102,6 +102,9 @@ const CARD_BASE: usize = 3000;
 const WORKER_REPLY: u32 = WM_APP + 31;
 /// Rebuild the page (the shortcut guide needs a different number of columns).
 const REBUILD: u32 = WM_APP + 32;
+/// Window property marking a posted REBUILD that has not run yet.  A property,
+/// not App state: it must clear even when REBUILD arrives while App is borrowed.
+const REBUILD_PENDING: PCWSTR = w!("WiriSettingsRebuildPending");
 const SS_OWNERDRAW_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0d);
 const SS_RIGHT_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x02);
 const SS_NOTIFY_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x100);
@@ -598,9 +601,67 @@ struct App {
     /// was built; a resize that changes the wrapping rebuilds the page.
     wrap_texts: Vec<(String, String)>,
     wrap_key: Vec<(i32, i32)>,
+    /// The panel width the page's wrapping and guide columns were last found
+    /// right for; a resize that keeps it (height only) skips measuring text.
+    checked_width: i32,
+    /// The guide card as last painted.  Scrolling repaints it often, and its
+    /// layout and antialiased text cost far more than one copy.
+    guide_cache: RefCell<Option<(GuideKey, Surface)>>,
+}
+/// Pages that show the running manager (Home, Displays, Diagnostics): they have
+/// the Refresh button and are rebuilt when the IPC worker replies.
+fn shows_runtime(page: usize) -> bool {
+    matches!(page, 0 | 4 | 5)
+}
+/// Whether a REBUILD is posted to `hwnd` and has not run yet.
+unsafe fn rebuild_pending(hwnd: HWND) -> bool {
+    !GetPropW(hwnd, REBUILD_PENDING).0.is_null()
+}
+/// Post one REBUILD.  A resize drag sends many WM_SIZE messages; each page
+/// rebuild already uses the width current when it runs, so one is enough.
+unsafe fn request_rebuild(hwnd: HWND) {
+    if rebuild_pending(hwnd) {
+        return;
+    }
+    // Same thread, no message pump in between: REBUILD cannot run before the mark.
+    if PostMessageW(hwnd, REBUILD, WPARAM(0), LPARAM(0)).is_ok() {
+        let _ = SetPropW(hwnd, REBUILD_PENDING, HANDLE(1 as _));
+    }
+}
+/// The largest guide card bitmap kept between paints, in bytes (32-bit pixels).
+/// The card is as tall as the configuration's shortcut list, so without this a
+/// very large configuration could keep up to `Surface`'s own 40 M-pixel limit
+/// (160 MB) alive.  32 MiB holds e.g. a 2000 x 4000 px card; anything larger is
+/// painted per WM_DRAWITEM as before and not retained.
+const GUIDE_CACHE_MAX_BYTES: usize = 32 << 20;
+fn guide_cacheable(w: i32, h: i32) -> bool {
+    (w.max(0) as usize)
+        .saturating_mul(h.max(0) as usize)
+        .saturating_mul(4)
+        <= GUIDE_CACHE_MAX_BYTES
+}
+/// What a cached guide card bitmap was painted for.  The sections themselves
+/// change only when the page is built, which drops the cache.
+#[derive(Clone, Copy, PartialEq)]
+struct GuideKey {
+    hwnd: HWND,
+    id: usize,
+    w: i32,
+    h: i32,
+    bg: u32,
+    dpi: u32,
+    cols: usize,
+    theme: Theme,
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+/// `set_text`, skipped when the text is already `s`.  Retitling a top-level
+/// window repaints its caption and notifies the shell, so it is worth avoiding.
+unsafe fn set_text_if_changed(hwnd: HWND, s: &str) {
+    if text(hwnd) != s {
+        set_text(hwnd, s);
+    }
 }
 unsafe fn text(hwnd: HWND) -> String {
     let mut b = vec![0u16; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
@@ -725,6 +786,8 @@ impl App {
             guide_y: 0,
             wrap_texts: Vec::new(),
             wrap_key: Vec::new(),
+            checked_width: 0,
+            guide_cache: RefCell::new(None),
             form_y: 0,
             cards: 0,
             wide: true,
@@ -885,12 +948,14 @@ impl App {
         let _ = SetWindowTheme(hwnd, name, PCWSTR::null());
     }
     unsafe fn refresh_theme(&mut self) -> Result<()> {
+        // A system setting change (fonts, text smoothing) may change the guide's
+        // pixels without changing its key: paint it afresh next time.
+        *self.guide_cache.get_mut() = None;
         let next = Theme::load(self.appearance);
         if next == self.theme {
             return Ok(());
         }
         self.capture();
-        let scroll = self.scroll;
         self.theme = next;
         self.paint = Some(Paint::new(next));
         next.apply_titlebar(self.hwnd);
@@ -903,9 +968,7 @@ impl App {
         ] {
             self.theme_control(control);
         }
-        self.build_page()?;
-        self.scroll = scroll;
-        self.layout()?;
+        self.rebuild_keeping_scroll()?;
         for hwnd in [
             self.hwnd,
             self.panel,
@@ -1462,6 +1525,20 @@ impl App {
         }
     }
     unsafe fn build_page(&mut self) -> Result<()> {
+        self.build_controls()?;
+        self.layout()
+    }
+    /// Build the page and lay it out once, keeping the scroll position
+    /// (clamped to the new page).
+    unsafe fn rebuild_keeping_scroll(&mut self) -> Result<()> {
+        let scroll = self.scroll;
+        self.build_controls()?;
+        self.scroll = scroll;
+        self.layout()
+    }
+    /// Create the page's controls, scrolled to the top, without laying them out:
+    /// callers that scroll somewhere else lay out once, at the final position.
+    unsafe fn build_controls(&mut self) -> Result<()> {
         self.rebuilding = true;
         for c in self.children.drain(..) {
             let _ = DestroyWindow(c.hwnd);
@@ -1476,6 +1553,8 @@ impl App {
         self.scroll = 0;
         self.cards = 0;
         self.wide = self.is_wide();
+        self.checked_width = self.panel_width_px();
+        *self.guide_cache.get_mut() = None;
         self.guide = self.document.as_ref().map(|d| {
             let prefix = crate::input::mod_key_flags(&d.config.input.mod_key)
                 .unwrap_or(crate::input::DEFAULT_MOD_KEY);
@@ -1491,7 +1570,7 @@ impl App {
         set_text(self.subtitle, DESCRIPTIONS[self.page]);
         let _ = ShowWindow(
             self.refresh_button,
-            if matches!(self.page, 0 | 4 | 5) {
+            if shows_runtime(self.page) {
                 SW_SHOW
             } else {
                 SW_HIDE
@@ -1500,8 +1579,7 @@ impl App {
         let result = self.page_contents();
         self.order_decorations();
         self.rebuilding = false;
-        result?;
-        self.layout()
+        result
     }
     /// Cards at the bottom of the z-order, input frames just above them, every
     /// other control above both.  The decorations clip their siblings
@@ -2293,7 +2371,7 @@ impl App {
             None => String::new(),
         };
         self.rule_form_baseline = self.rule_form();
-        self.build_page()?;
+        self.build_controls()?;
         self.scroll = self.scale(self.form_y);
         self.layout()
     }
@@ -2341,7 +2419,7 @@ impl App {
         } else {
             self.status.as_str()
         };
-        set_text(self.status_label, status);
+        set_text_if_changed(self.status_label, status);
         let _ = EnableWindow(
             self.save_button,
             self.document.is_some() && !self.busy && dirty,
@@ -2364,7 +2442,7 @@ impl App {
                 let _ = InvalidateRect(*control, None, false);
             }
         }
-        set_text(
+        set_text_if_changed(
             self.hwnd,
             if dirty {
                 "Wiri Settings (unsaved changes)"
@@ -2429,6 +2507,38 @@ impl App {
         } else {
             self.background_of(item.hwndItem)
         };
+        if item.CtlType == ODT_STATIC && matches!(id, GUIDE_HOME | GUIDE_FULL) {
+            // The guide card has no state of its own (focus, hover, press), so
+            // the same key always paints the same pixels.
+            let key = GuideKey {
+                hwnd: item.hwndItem,
+                id,
+                w,
+                h,
+                bg,
+                dpi: self.dpi,
+                cols: self.guide_cols,
+                theme: self.theme,
+            };
+            let mut cache = self.guide_cache.borrow_mut();
+            if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+                *cache = None;
+                let Some(mut s) = Surface::new(w, h, bg) else {
+                    return;
+                };
+                self.paint_static(&mut s, item, &c);
+                if !guide_cacheable(w, h) {
+                    // Too large to keep: paint it this once, as any other control.
+                    s.blit(item.hDC, r.left, r.top);
+                    return;
+                }
+                *cache = Some((key, s));
+            }
+            if let Some((_, s)) = cache.as_ref() {
+                s.blit(item.hDC, r.left, r.top);
+            }
+            return;
+        }
         let Some(mut s) = Surface::new(w, h, bg) else {
             return;
         };
@@ -2962,7 +3072,7 @@ impl App {
             false,
         )?;
         let refresh_w = self.scale(104);
-        let header_w = if matches!(self.page, 0 | 4 | 5) {
+        let header_w = if shows_runtime(self.page) {
             content_w - refresh_w - self.scale(12)
         } else {
             content_w
@@ -3052,30 +3162,7 @@ impl App {
         // Showing or hiding the scroll bar changes the panel's client width, but
         // not the width the controls use: the bar has its own gutter.
         GetClientRect(self.panel, &mut panel)?;
-        let inner = inner.min(panel.right.max(1));
-        for c in &self.children {
-            let width = if c.width < 0 {
-                (inner - self.scale(c.x + c.width.abs())).max(1)
-            } else if c.right {
-                self.scale(c.width).min((inner - self.scale(c.x)).max(1))
-            } else {
-                self.scale(c.width)
-                    .min((inner - self.scale(c.x + 8)).max(1))
-            };
-            let left = if c.right {
-                (inner - self.scale(c.x) - width).max(0)
-            } else {
-                self.scale(c.x)
-            };
-            MoveWindow(
-                c.hwnd,
-                left,
-                self.scale(c.y) - self.scroll,
-                width,
-                self.scale(if c.combo { 260 } else { c.height }),
-                false,
-            )?;
-        }
+        self.place_children(inner.min(panel.right.max(1)))?;
         let _ = RedrawWindow(
             self.hwnd,
             None,
@@ -3083,6 +3170,87 @@ impl App {
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
         self.update_status();
+        Ok(())
+    }
+    /// Where each page control sits in the panel at the current scroll position,
+    /// as (x, y, width, height) in device pixels; `inner` is the layout width.
+    fn child_rects(&self, inner: i32) -> Vec<(HWND, i32, i32, i32, i32)> {
+        self.children
+            .iter()
+            .map(|c| {
+                let width = if c.width < 0 {
+                    (inner - self.scale(c.x + c.width.abs())).max(1)
+                } else if c.right {
+                    self.scale(c.width).min((inner - self.scale(c.x)).max(1))
+                } else {
+                    self.scale(c.width)
+                        .min((inner - self.scale(c.x + 8)).max(1))
+                };
+                let left = if c.right {
+                    (inner - self.scale(c.x) - width).max(0)
+                } else {
+                    self.scale(c.x)
+                };
+                (
+                    c.hwnd,
+                    left,
+                    self.scale(c.y) - self.scroll,
+                    width,
+                    self.scale(if c.combo { 260 } else { c.height }),
+                )
+            })
+            .collect()
+    }
+    /// Move every page control in one batched window-position pass (the same
+    /// moves as `MoveWindow(.., false)` each, which remains the fallback).
+    unsafe fn place_children(&self, inner: i32) -> Result<()> {
+        let rects = self.child_rects(inner);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        let batched = (|| -> Result<()> {
+            let mut hdwp = BeginDeferWindowPos(rects.len() as i32)?;
+            for &(hwnd, x, y, w, h) in &rects {
+                // On failure the system frees the batch; nothing has moved yet.
+                hdwp = DeferWindowPos(hdwp, hwnd, None, x, y, w, h, flags)?;
+            }
+            EndDeferWindowPos(hdwp)?;
+            Ok(())
+        })();
+        if batched.is_err() {
+            for &(hwnd, x, y, w, h) in &rects {
+                MoveWindow(hwnd, x, y, w, h, false)?;
+            }
+        }
+        Ok(())
+    }
+    /// Scroll the page to `scroll` (clamped).  Only the page's controls move and
+    /// only the panel repaints: the header, navigation and footer stay put.
+    unsafe fn scroll_to(&mut self, scroll: i32) -> Result<()> {
+        let mut panel = RECT::default();
+        GetClientRect(self.panel, &mut panel)?;
+        let scroll = scroll.clamp(0, (self.scale(self.content_height) - panel.bottom).max(0));
+        if scroll == self.scroll {
+            return Ok(());
+        }
+        self.scroll = scroll;
+        SetScrollInfo(
+            self.panel,
+            SB_VERT,
+            &SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                nPos: scroll,
+                ..Default::default()
+            },
+            true,
+        );
+        // The range is unchanged, so the bar (and the panel's width) is too.
+        self.place_children(self.panel_width_px().min(panel.right.max(1)))?;
+        let _ = RedrawWindow(
+            self.panel,
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
         Ok(())
     }
     unsafe fn queue(&mut self, work: Work) {
@@ -3107,14 +3275,10 @@ impl App {
             GetClientRect(self.panel, &mut r)?;
             let top = self.scale(c.y - 8);
             let bottom = self.scale(c.y + c.height + 8);
-            let before = self.scroll;
             if top < self.scroll {
-                self.scroll = top.max(0);
+                self.scroll_to(top.max(0))?;
             } else if bottom > self.scroll + r.bottom {
-                self.scroll = bottom - r.bottom;
-            }
-            if self.scroll != before {
-                self.layout()?;
+                self.scroll_to(bottom - r.bottom)?;
             }
         }
         Ok(())
@@ -3179,10 +3343,7 @@ impl App {
                 self.queue(Work::Reload(id.pid));
             }
         }
-        let scroll = self.scroll;
-        self.build_page()?;
-        self.scroll = scroll;
-        self.layout()
+        self.rebuild_keeping_scroll()
     }
     unsafe fn revert(&mut self) -> Result<()> {
         let d = SettingsDocument::load(&self.path)?;
@@ -3268,7 +3429,7 @@ impl App {
             if self.has_dependents(id) {
                 // The settings that need this switch appear or go with it.  Posted:
                 // the switch is still inside its own click notification.
-                let _ = PostMessageW(self.hwnd, REBUILD, WPARAM(0), LPARAM(0));
+                request_rebuild(self.hwnd);
             }
         } else if n == BN_CLICKED as u16 {
             match id {
@@ -3276,7 +3437,7 @@ impl App {
                     self.capture();
                     self.page = 2;
                     SendMessageW(self.nav, LB_SETCURSEL, WPARAM(self.page), LPARAM(0));
-                    self.build_page()?;
+                    self.build_controls()?;
                     // The guide follows the input settings; reveal it without
                     // changing any draft values.
                     self.scroll = self.scale(self.guide_y);
@@ -3353,10 +3514,7 @@ impl App {
                     self.replace = false;
                     self.status =
                         "Shortcut added. Save changes applies it with your other edits.".into();
-                    let scroll = self.scroll;
-                    self.build_page()?;
-                    self.scroll = scroll;
-                    self.layout()?;
+                    self.rebuild_keeping_scroll()?;
                 }
                 ADD_RULE => {
                     self.capture();
@@ -3384,10 +3542,7 @@ impl App {
                     }
                     self.status =
                         "Rule added. Save changes applies it with your other edits.".into();
-                    let scroll = self.scroll;
-                    self.build_page()?;
-                    self.scroll = scroll;
-                    self.layout()?;
+                    self.rebuild_keeping_scroll()?;
                 }
                 EDIT_COMMON => self.begin_common_edit()?,
                 NEW_RULE => {
@@ -3397,7 +3552,7 @@ impl App {
                         "Choose Update rule, or Revert, before starting a new rule."
                     );
                     self.reset_rule_form();
-                    self.build_page()?;
+                    self.build_controls()?;
                     self.scroll = self.scale(self.form_y);
                     self.layout()?;
                 }
@@ -3578,8 +3733,14 @@ unsafe fn close_with_prompt(
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // Destruction needs no App state, including cleanup after state detachment.
     if msg == WM_DESTROY {
+        let _ = RemovePropW(hwnd, REBUILD_PENDING);
         PostQuitMessage(0);
         return LRESULT(0);
+    }
+    // Cleared before any borrow: if App is busy, this REBUILD is dropped as
+    // before, and the next resize can ask again.
+    if msg == REBUILD {
+        let _ = RemovePropW(hwnd, REBUILD_PENDING);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
     if ptr.is_null() {
@@ -3657,16 +3818,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }),
         WM_COMMAND => app.command(wp.0 & 0xffff, ((wp.0 >> 16) & 0xffff) as u16),
+        // A minimized window has no client area; laying the page out (or
+        // rebuilding it) for that would only be undone on restore.
+        WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => Ok(()),
         WM_SIZE => {
             let result = app.layout();
-            if app.guide_needs_rebuild() || app.wrapping_changed() {
-                let _ = PostMessageW(hwnd, REBUILD, WPARAM(0), LPARAM(0));
+            // Wrapping and guide columns depend only on the panel's width.
+            let width = app.panel_width_px();
+            if width != app.checked_width && !rebuild_pending(hwnd) {
+                if app.guide_needs_rebuild() || app.wrapping_changed() {
+                    request_rebuild(hwnd);
+                } else {
+                    app.checked_width = width;
+                }
             }
             result
         }
         REBUILD => {
             app.capture();
-            let scroll = app.scroll;
             // Keyboard focus stays on the same control across the rebuild.
             let focus = GetFocus();
             let focused = app
@@ -3675,16 +3844,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 .any(|c| c.hwnd == focus)
                 .then(|| GetDlgCtrlID(focus).max(0) as usize)
                 .filter(|id| *id != 0);
-            app.build_page()
-                .and_then(|()| {
-                    app.scroll = scroll;
-                    app.layout()
-                })
-                .map(|()| {
-                    if let Some(control) = focused.and_then(|id| app.controls.get(&id)) {
-                        let _ = SetFocus(*control);
-                    }
-                })
+            app.rebuild_keeping_scroll().map(|()| {
+                if let Some(control) = focused.and_then(|id| app.controls.get(&id)) {
+                    let _ = SetFocus(*control);
+                }
+            })
         }
         // The manager asks an open Settings to show a page (the shortcut guide's
         // "Open Wiri Settings", the `open-settings` action); draft values are kept.
@@ -3716,13 +3880,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 7 => info.nMax - app.scroll,
                 _ => 0,
             };
-            app.scroll += delta;
-            app.layout()
+            let scroll = app.scroll + delta;
+            app.scroll_to(scroll)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) as u16 as i16) as i32;
-            app.scroll -= delta * app.scale(90) / 120;
-            app.layout()
+            let scroll = app.scroll - delta * app.scale(90) / 120;
+            app.scroll_to(scroll)
         }
         WORKER_REPLY => {
             let replies = app
@@ -3739,12 +3903,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 };
                 app.busy = false;
             }
-            app.capture();
-            let scroll = app.scroll;
-            app.build_page().and_then(|()| {
-                app.scroll = scroll;
-                app.layout()
-            })
+            if shows_runtime(app.page) {
+                app.capture();
+                app.rebuild_keeping_scroll()
+            } else {
+                // Nothing on this page shows the runtime; keep its controls
+                // (and focus) and refresh only the footer and buttons.
+                app.update_status();
+                Ok(())
+            }
         }
         WM_DPICHANGED if !app.forced_dpi => {
             app.capture();
@@ -4718,5 +4885,117 @@ mod tests {
         assert_eq!(wrap_extra((1, 1)), 0);
         assert_eq!(wrap_extra((1, 2)), 20);
         assert_eq!(wrap_extra((2, 3)), 62);
+    }
+
+    /// The kept guide bitmap is capped well below `Surface`'s own limit; larger
+    /// cards still paint (uncached), and degenerate sizes are harmless.
+    #[test]
+    fn guide_cache_is_bounded() {
+        // A full guide at 200% on a 4K-wide window stays cached.
+        assert!(guide_cacheable(2000, 4000));
+        assert!(guide_cacheable(2048, 4096));
+        assert!(!guide_cacheable(2048, 4097));
+        // A configuration with thousands of shortcuts is painted, not kept.
+        assert!(!guide_cacheable(1800, 60_000));
+        assert!(!guide_cacheable(i32::MAX, i32::MAX));
+        assert!(guide_cacheable(0, 0) && guide_cacheable(-5, 10));
+    }
+
+    #[test]
+    fn runtime_pages_are_home_displays_and_diagnostics() {
+        let pages: Vec<_> = (0..PAGES.len())
+            .filter(|p| shows_runtime(*p))
+            .map(|p| PAGES[p])
+            .collect();
+        assert_eq!(pages, ["Home", "Displays & workspaces", "Diagnostics"]);
+    }
+
+    /// A resize drag sends WM_SIZE many times before the posted REBUILD runs;
+    /// only one REBUILD may be queued, and a new one once it has run.
+    #[test]
+    fn resize_queues_one_rebuild_until_it_runs() {
+        unsafe {
+            // Message-only: never shown, never on the desktop or in any window list.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .expect("message-only window");
+            let queued = || {
+                let mut n = 0;
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, REBUILD, REBUILD, PM_REMOVE).as_bool() {
+                    n += 1;
+                }
+                n
+            };
+            for _ in 0..5 {
+                request_rebuild(hwnd);
+            }
+            assert!(rebuild_pending(hwnd));
+            assert_eq!(queued(), 1);
+            // What window_proc does when REBUILD arrives, before any borrow.
+            let _ = RemovePropW(hwnd, REBUILD_PENDING);
+            assert!(!rebuild_pending(hwnd));
+            request_rebuild(hwnd);
+            request_rebuild(hwnd);
+            assert_eq!(queued(), 1);
+            let _ = RemovePropW(hwnd, REBUILD_PENDING);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Scrolling moves only the page controls, by exactly the scroll offset;
+    /// widths and right alignment do not depend on it.
+    #[test]
+    fn child_rects_follow_scroll_and_alignment() {
+        let mut app = App::new(
+            &Options {
+                config: std::env::temp_dir().join("wiri-settings-test-missing.kdl"),
+                render: None,
+                page: 1,
+                dpi: 192,
+                width: 0,
+                height: 0,
+                appearance: Appearance::Light,
+            },
+            true,
+        );
+        let child = |x, y, width, height, combo, right| Child {
+            hwnd: HWND::default(),
+            x,
+            y,
+            width,
+            height,
+            combo,
+            card: false,
+            right,
+        };
+        app.children = vec![
+            child(18, 100, -262, 22, false, false),
+            child(26, 120, 220, 32, true, true),
+            child(26, 300, 900, 40, false, false),
+        ];
+        let at = |app: &App| app.child_rects(1000);
+        let top = at(&app);
+        assert_eq!(
+            top.iter().map(|r| (r.1, r.2, r.3, r.4)).collect::<Vec<_>>(),
+            [(36, 200, 440, 44), (508, 240, 440, 520), (52, 600, 932, 80)]
+        );
+        app.scroll = 150;
+        let scrolled = at(&app);
+        for (a, b) in top.iter().zip(&scrolled) {
+            assert_eq!((a.1, a.2 - 150, a.3, a.4), (b.1, b.2, b.3, b.4));
+        }
     }
 }

@@ -170,7 +170,13 @@ pub fn shutdown() {
     }
 }
 /// None is ordinary mouse input or a disabled/unclaimed promoted sequence.
-pub fn handle(message: u32, point: Point, extra: usize, mods: u32) -> Option<bool> {
+/// `mods` is only asked for a claimable press: it costs several system calls.
+pub fn handle(
+    message: u32,
+    point: Point,
+    extra: usize,
+    mods: impl FnOnce() -> u32,
+) -> Option<bool> {
     let contact = source(extra)?;
     let busy = !is_active() && super::low_level_hook::is_grab_active();
     let mut state = STATE.lock();
@@ -179,7 +185,7 @@ pub fn handle(message: u32, point: Point, extra: usize, mods: u32) -> Option<boo
     if !busy
         && state.contacts.primary.is_none()
         && message == 0x201
-        && mods == super::pointer::ENGINE.lock().mod_key
+        && mods() == super::pointer::ENGINE.lock().mod_key
     {
         if let Some(s) = service.as_ref().filter(|s| match contact {
             Source::Touch(_) => s.touch,

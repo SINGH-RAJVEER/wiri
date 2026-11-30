@@ -301,6 +301,100 @@ fn nudge_foreground_lock() {
     }
 }
 
+/// How long `SwitchToThisWindow`, the last activation step, gets to take effect before the
+/// request counts as refused (the former fixed sleep).
+const SWITCH_SETTLE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(40);
+/// How often the foreground window is read again while that step settles.
+const SWITCH_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Wait until `is_foreground` reports the requested switch, for at most `deadline` by
+/// `elapsed`, reading it every `poll`. The first read is immediate and one more always
+/// follows the deadline, so a refused switch is judged exactly when the old fixed sleep
+/// judged it, while an accepted one returns as soon as it is visible: the caller holds the
+/// engine lock for this whole wait.
+fn await_foreground_switch(
+    deadline: std::time::Duration,
+    poll: std::time::Duration,
+    mut is_foreground: impl FnMut() -> bool,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> bool {
+    loop {
+        if is_foreground() {
+            return true;
+        }
+        let spent = elapsed();
+        if spent >= deadline {
+            return false;
+        }
+        sleep(poll.min(deadline - spent));
+    }
+}
+
+#[cfg(test)]
+mod switch_settle_tests {
+    use super::await_foreground_switch;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// Runs the wait against a fake clock; returns (observed, reads, time slept).
+    fn run(deadline_ms: u64, poll_ms: u64, switch_at_ms: Option<u64>) -> (bool, u32, Duration) {
+        let now = Cell::new(Duration::ZERO);
+        let reads = Cell::new(0);
+        let observed = await_foreground_switch(
+            Duration::from_millis(deadline_ms),
+            Duration::from_millis(poll_ms),
+            || {
+                reads.set(reads.get() + 1);
+                switch_at_ms.is_some_and(|at| now.get() >= Duration::from_millis(at))
+            },
+            || now.get(),
+            |step| now.set(now.get() + step),
+        );
+        (observed, reads.get(), now.get())
+    }
+
+    #[test]
+    fn an_immediate_switch_does_not_wait() {
+        assert_eq!(run(40, 1, Some(0)), (true, 1, Duration::ZERO));
+    }
+
+    #[test]
+    fn an_accepted_switch_returns_at_the_first_read_that_sees_it() {
+        let (observed, reads, slept) = run(40, 1, Some(7));
+        assert!(observed);
+        assert_eq!(slept, Duration::from_millis(7));
+        assert_eq!(reads, 8);
+    }
+
+    #[test]
+    fn a_refused_switch_waits_exactly_the_deadline_and_reads_once_after_it() {
+        let (observed, reads, slept) = run(40, 1, None);
+        assert!(!observed);
+        assert_eq!(
+            slept,
+            Duration::from_millis(40),
+            "never sleeps past the deadline"
+        );
+        assert_eq!(
+            reads, 41,
+            "the last read happens at the deadline, like the old sleep"
+        );
+    }
+
+    #[test]
+    fn a_switch_that_lands_at_the_deadline_still_counts() {
+        assert_eq!(run(40, 1, Some(40)), (true, 41, Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn a_coarse_poll_is_clipped_to_the_deadline() {
+        let (observed, _, slept) = run(40, 15, None);
+        assert!(!observed);
+        assert_eq!(slept, Duration::from_millis(40));
+    }
+}
+
 /// Ask a window to repaint after a tile move. Fixes apps (Cascadia/Windows
 /// Terminal, Edge, some Electron) that show a black client area after
 /// SetWindowPos because they don't process WM_SIZE eagerly.
@@ -523,15 +617,20 @@ impl WindowInfo {
     }
 
     pub fn refresh_bounds(&mut self) {
-        self.bounds = self
-            .get_dwm_bounds()
-            .or_else(|| crate::window::get_window_bounds(self.hwnd()))
-            .unwrap_or_default();
+        self.bounds = live_window_bounds(self.hwnd());
     }
 
     pub fn get_dwm_bounds(&self) -> Option<Rect> {
         get_dwm_window_bounds(self.hwnd())
     }
+}
+
+/// The window's visible bounds now: DWM's extended frame, else `GetWindowRect` (an empty
+/// rectangle when both fail). The native rectangle is read only when DWM has no answer.
+pub(crate) fn live_window_bounds(hwnd: HWND) -> Rect {
+    get_dwm_window_bounds(hwnd)
+        .or_else(|| crate::window::get_window_bounds(hwnd))
+        .unwrap_or_default()
 }
 
 pub(crate) fn get_dwm_window_bounds(hwnd: HWND) -> Option<Rect> {
@@ -551,6 +650,13 @@ pub(crate) fn get_dwm_window_bounds(hwnd: HWND) -> Option<Rect> {
         (rect.right - rect.left) as u32,
         (rect.bottom - rect.top) as u32,
     ))
+}
+
+/// `String::from_utf16_lossy(device) == name`, decoded in place instead of allocated.
+fn device_name_is(name: &str, device: &[u16]) -> bool {
+    char::decode_utf16(device.iter().copied())
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .eq(name.chars())
 }
 
 fn should_cache_window_info(info: &WindowInfo) -> bool {
@@ -854,22 +960,57 @@ impl BackendHandle {
         self.windows.read().get(&hwnd).cloned()
     }
 
+    /// Whether `hwnd` is in the window cache. Unlike [`Self::get_window`] this copies
+    /// nothing (no title or class string), so per-event hook filters can afford it.
+    pub fn has_window(&self, hwnd: isize) -> bool {
+        self.windows.read().contains_key(&hwnd)
+    }
+
+    /// The cached bounds of `hwnd`, without copying the rest of its cached information.
+    pub fn window_bounds(&self, hwnd: isize) -> Option<Rect> {
+        self.windows.read().get(&hwnd).map(|info| info.bounds)
+    }
+
+    /// Update the cached bounds of `hwnd` in place. False when it is not cached: a window
+    /// that left the cache is not put back by a late location notice.
+    pub(crate) fn set_window_bounds(&self, hwnd: isize, bounds: Rect) -> bool {
+        match self.windows.write().get_mut(&hwnd) {
+            Some(info) => {
+                info.bounds = bounds;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Update the cached visibility of `hwnd` in place. False when it is not cached.
+    pub(crate) fn set_window_visible(&self, hwnd: isize, visible: bool) -> bool {
+        match self.windows.write().get_mut(&hwnd) {
+            Some(info) => {
+                info.is_visible = visible;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Refresh the backend cache from currently visible top-level windows and
     /// return the visible snapshot. Hidden valid HWNDs remain cached so wiri can
     /// keep tracking windows it hid on inactive workspaces.
     pub fn refresh_visible_windows(&self) -> Vec<WindowInfo> {
-        let visible = Arc::new(RwLock::new(Vec::<WindowInfo>::new()));
+        // EnumWindows runs the callback synchronously on this thread: a plain vector is
+        // enough, and the snapshot is returned as collected instead of copied once more.
+        let mut visible_windows = Vec::<WindowInfo>::new();
         let result = unsafe {
             EnumWindows(
                 Some(Self::visible_window_enum_callback),
-                LPARAM(&*visible as *const _ as isize),
+                LPARAM(&mut visible_windows as *mut Vec<WindowInfo> as isize),
             )
         };
         if let Err(e) = result {
             warn!("EnumWindows refresh failed: {:?}", e);
         }
 
-        let visible_windows = visible.read().clone();
         let mut cached = self.windows.write();
         cached.retain(|hwnd, _| {
             let hwnd_win = HWND(*hwnd as *mut std::ffi::c_void);
@@ -883,12 +1024,14 @@ impl BackendHandle {
     }
 
     unsafe extern "system" fn visible_window_enum_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let visible = &*(lparam.0 as *const RwLock<Vec<WindowInfo>>);
+        // SAFETY: `refresh_visible_windows` passes a live, exclusively borrowed vector and
+        // EnumWindows calls back synchronously before it returns.
+        let visible = &mut *(lparam.0 as *mut Vec<WindowInfo>);
 
         if IsWindowVisible(hwnd).as_bool() {
             let info = WindowInfo::new(hwnd);
             if should_cache_window_info(&info) {
-                visible.write().push(info);
+                visible.push(info);
             }
         }
 
@@ -1413,10 +1556,22 @@ impl BackendHandle {
 
             // 5. Alt+Tab's own entry point.
             SwitchToThisWindow(hwnd_win, windows::Win32::Foundation::BOOL(1));
-            // It takes effect asynchronously; give it a moment before judging.
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            if GetForegroundWindow() == hwnd_win {
-                debug!("activate_window: SwitchToThisWindow OK hwnd={}", hwnd);
+            // It takes effect asynchronously; give it at most a moment before judging, but
+            // stop waiting (and release the engine lock the caller holds) as soon as the
+            // switch is visible instead of always sleeping the whole moment.
+            let started = std::time::Instant::now();
+            if await_foreground_switch(
+                SWITCH_SETTLE_DEADLINE,
+                SWITCH_SETTLE_POLL,
+                || GetForegroundWindow() == hwnd_win,
+                || started.elapsed(),
+                std::thread::sleep,
+            ) {
+                debug!(
+                    "activate_window: SwitchToThisWindow OK hwnd={} after {:?}",
+                    hwnd,
+                    started.elapsed()
+                );
                 return Ok(());
             }
         }
@@ -1640,6 +1795,22 @@ impl BackendHandle {
     /// Find the monitor a window is currently on by calling `MonitorFromWindow` and
     /// matching the result against the cached monitor list by device name.
     pub fn monitor_for_window(&self, hwnd: isize) -> Option<crate::utils::OutputId> {
+        self.with_window_monitor(hwnd, |m| m.id)
+    }
+
+    /// The bounds of the cached monitor `hwnd` is on, found exactly like
+    /// [`Self::monitor_for_window`] finds it but without copying the monitor or its name:
+    /// the WinEvent hook asks this for every application-driven location change.
+    pub(crate) fn monitor_bounds_for_window(&self, hwnd: isize) -> Option<Rect> {
+        self.with_window_monitor(hwnd, |m| m.bounds)
+    }
+
+    /// `MonitorFromWindow` (nearest), then the cached monitor with that device name.
+    fn with_window_monitor<T>(
+        &self,
+        hwnd: isize,
+        read: impl FnOnce(&MonitorInfo) -> T,
+    ) -> Option<T> {
         let hmon = unsafe {
             MonitorFromWindow(
                 HWND(hwnd as *mut std::ffi::c_void),
@@ -1647,27 +1818,22 @@ impl BackendHandle {
             )
         };
         // Retrieve the device name from the HMONITOR and look it up in the cache.
-        let name = unsafe {
-            let mut info: MONITORINFOEXW = std::mem::zeroed();
-            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            let info_ptr = &mut info as *mut MONITORINFOEXW as *mut MONITORINFO;
-            if GetMonitorInfoW(hmon, info_ptr).as_bool() {
-                Some(String::from_utf16_lossy(
-                    &info.szDevice[..info
-                        .szDevice
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(info.szDevice.len())],
-                ))
-            } else {
-                None
-            }
-        }?;
+        let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let info_ptr = &mut info as *mut MONITORINFOEXW as *mut MONITORINFO;
+        if !unsafe { GetMonitorInfoW(hmon, info_ptr) }.as_bool() {
+            return None;
+        }
+        let device = &info.szDevice[..info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len())];
         self.monitors
             .read()
             .values()
-            .find(|m| m.name == name)
-            .map(|m| m.id)
+            .find(|m| device_name_is(&m.name, device))
+            .map(read)
     }
 
     /// Minimize the window identified by `hwnd`.
@@ -1859,6 +2025,71 @@ impl LayoutRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_name_comparison_matches_the_lossy_string_it_replaces() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for (name, device) in [
+            (r"\\.\DISPLAY1", wide(r"\\.\DISPLAY1")),
+            (r"\\.\DISPLAY1", wide(r"\\.\DISPLAY10")),
+            (r"\\.\DISPLAY10", wide(r"\\.\DISPLAY1")),
+            (r"\\.\DISPLAY2", wide(r"\\.\DISPLAY1")),
+            ("", Vec::new()),
+            ("", wide("x")),
+            ("\u{FFFD}", vec![0xD800]), // a lone surrogate decodes lossily
+            ("\u{FFFD}", vec![0xDC00, 0xD800]),
+            ("\u{FFFD}\u{FFFD}", vec![0xDC00, 0xD800]),
+            ("é", wide("é")),
+        ] {
+            assert_eq!(
+                device_name_is(name, &device),
+                String::from_utf16_lossy(&device) == name,
+                "{name:?} vs {device:?}"
+            );
+        }
+    }
+
+    fn cached(hwnd: isize, bounds: Rect) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            title: "cached".into(),
+            class_name: "Fixture".into(),
+            process_id: 7,
+            bounds,
+            state: WindowState::Normal,
+            is_visible: true,
+        }
+    }
+
+    #[test]
+    fn in_place_cache_updates_never_resurrect_a_window() {
+        let handle = BackendHandle::default_for_test();
+        let before = Rect::new(1, 2, 300, 200);
+        let after = Rect::new(5, 6, 310, 210);
+        assert!(!handle.has_window(41));
+        assert!(!handle.set_window_bounds(41, after));
+        assert!(!handle.set_window_visible(41, false));
+        assert!(
+            !handle.has_window(41),
+            "a late notice must not add the window"
+        );
+
+        handle.add_window(41, cached(41, before));
+        assert!(handle.has_window(41));
+        assert_eq!(handle.window_bounds(41), Some(before));
+        assert!(handle.set_window_bounds(41, after));
+        assert!(handle.set_window_visible(41, false));
+        let info = handle.get_window(41).unwrap();
+        assert_eq!((info.bounds, info.is_visible), (after, false));
+        assert_eq!(
+            (info.title.as_str(), info.class_name.as_str()),
+            ("cached", "Fixture")
+        );
+
+        handle.remove_window(41);
+        assert_eq!(handle.window_bounds(41), None);
+        assert!(!handle.set_window_bounds(41, before));
+    }
 
     /// Verify that `BackendHandle` can be used as `&dyn BackendApi` and that
     /// the delegating methods don't panic on an empty (test) handle.

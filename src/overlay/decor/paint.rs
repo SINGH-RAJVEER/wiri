@@ -230,6 +230,39 @@ impl RRect {
         (0.5 - self.sdf(px, py)).clamp(0.0, 1.0)
     }
 
+    /// Which coordinate [`Self::sdf`] reads at the pixel centre `(px, py)`.
+    ///
+    /// Away from the corner squares, `sdf` is `max(ax, 0).hypot(max(ay, 0)) + min(max(ax,
+    /// ay), 0)` of the two edge distances. With `ay` negative and below `ax` that is
+    /// `max(ax, 0).hypot(0) + min(ax, 0)`: the same operations on the same `ax` for every
+    /// such pixel of a column ([`Axis::X`]). With `ax` negative and below `ay` it is the
+    /// row's value ([`Axis::Y`]). The tests check this pixel by pixel.
+    fn axis(&self, px: f32, py: f32) -> Axis {
+        // The expressions `sdf` itself evaluates, so the decision is the one it takes.
+        let x = px - self.x;
+        let y = py - self.y;
+        for (r, dx, dy) in [
+            (self.r[0], x, y),
+            (self.r[1], self.w - x, y),
+            (self.r[2], self.w - x, self.h - y),
+            (self.r[3], x, self.h - y),
+        ] {
+            if r > 0.0 && dx < r && dy < r {
+                return Axis::Both;
+            }
+        }
+        let ax = (-x).max(x - self.w);
+        let ay = (-y).max(y - self.h);
+        // Strict comparisons: no signed zero reaches a `max`, and NaN gives `Both`.
+        if ay < 0.0 && ay < ax {
+            Axis::X
+        } else if ax < 0.0 && ax < ay {
+            Axis::Y
+        } else {
+            Axis::Both
+        }
+    }
+
     /// The largest corner radius.
     fn max_radius(&self) -> f32 {
         self.r.iter().cloned().fold(0.0, f32::max)
@@ -319,28 +352,158 @@ pub fn shadow_reach(softness: f32, spread: f32, offset_x: f32, offset_y: f32) ->
     (3.0 * sigma + spread.max(0.0) + offset_x.abs().max(offset_y.abs())).ceil() as i32
 }
 
-/// Paint `rr` (the shape of the ring's inner edge is `inner`) and everything between: a
-/// filled shape when `inner` is `None`.  The visited area is clipped to the surface.
-fn visit_rows(surf: &Surface, outer: &RRect, skip: Option<&RRect>, mut f: impl FnMut(i32, i32)) {
+/// Which coordinate of a pixel a value computed there depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    /// Neither (a solid paint).
+    Any,
+    /// Only its column: equal for every pixel of the column that is also `X`.
+    X,
+    /// Only its row: equal for every pixel of the row that is also `Y`.
+    Y,
+    Both,
+}
+
+impl Axis {
+    /// What a value computed from two such values depends on.
+    fn and(self, other: Axis) -> Axis {
+        match (self, other) {
+            (Axis::Any, a) | (a, Axis::Any) => a,
+            (a, b) if a == b => a,
+            _ => Axis::Both,
+        }
+    }
+}
+
+impl PaintSampler<'_> {
+    fn axis(&self) -> Axis {
+        match self {
+            Self::Solid(_) => Axis::Any,
+            Self::Gradient(..) => Axis::Both,
+        }
+    }
+}
+
+/// A pixel's colour (`None`: nothing is drawn there), remembered per column for values
+/// that depend on the column alone and per row for those that depend on the row alone.
+/// The straight sides of a frame or shadow are then computed once per column, and the
+/// middle of its top and bottom rows once per row, instead of once per pixel: the same
+/// operations on the same numbers, so the same bits.
+struct Memo {
+    columns: Vec<Option<Option<[f32; 4]>>>,
+    row: Option<(i32, Option<[f32; 4]>)>,
+}
+
+impl Memo {
+    fn new(w: i32) -> Self {
+        Self {
+            columns: vec![None; w.max(0) as usize],
+            row: None,
+        }
+    }
+
+    fn get(
+        &mut self,
+        axis: Axis,
+        x: i32,
+        y: i32,
+        compute: impl FnOnce() -> Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        match axis {
+            Axis::X => *self.columns[x as usize].get_or_insert_with(compute),
+            Axis::Y => match self.row {
+                Some((row, value)) if row == y => value,
+                _ => {
+                    let value = compute();
+                    self.row = Some((y, value));
+                    value
+                }
+            },
+            Axis::Any | Axis::Both => compute(),
+        }
+    }
+}
+
+/// An empty run of pixels.
+const NO_SPAN: (i32, i32) = (i32::MAX, i32::MIN);
+
+/// The pixels of the row centred on `yc` whose centres lie at least a pixel inside `s` and
+/// outside the squares of its round corners, as `[from, to)`.  Their signed distance is at
+/// most -1, so `s.coverage` is exactly 1 there (see the tests); every other pixel is left out.
+fn interior_span(s: &RRect, yc: f32) -> (i32, i32) {
+    let top = yc - s.y;
+    let bottom = s.bottom() - yc;
+    // Also false for NaN geometry.
+    if !(top >= 1.0 && bottom >= 1.0) {
+        return NO_SPAN;
+    }
+    let [tl, tr, br, bl] = s.r;
+    // A corner square contains centres with both distances below its radius; one more pixel
+    // of margin keeps this a strict superset whatever the rounding.
+    let corner = |r: f32, d: f32| if r > 0.0 && d < r + 1.0 { r } else { 0.0 };
+    let left = corner(tl, top).max(corner(bl, bottom));
+    let right = corner(tr, top).max(corner(br, bottom));
+    let from = (s.x + left + 1.0).ceil();
+    let to = (s.right() - right - 1.0).floor();
+    if !(from < to) {
+        return NO_SPAN;
+    }
+    (from as i32, to as i32)
+}
+
+/// Visit every pixel of `outer`, grown by the anti-aliasing margin and clipped to a `w` by
+/// `h` surface, row by row, except pixels that cannot change:
+///
+/// * the straight stretch of `skip` (the historical rule, kept exactly), and
+/// * pixels that every shape in `covered` covers completely ([`interior_span`]): the
+///   callers pass shapes whose full coverage makes a pixel's contribution zero.
+///
+/// Leaving out pixels whose contribution is zero never changes the result.
+fn visit_rows(
+    w: i32,
+    h: i32,
+    outer: &RRect,
+    skip: Option<&RRect>,
+    covered: &[&RRect],
+    mut f: impl FnMut(i32, i32),
+) {
     let margin = 1.0;
     let y0 = ((outer.y - margin).floor() as i32).max(0);
-    let y1 = ((outer.bottom() + margin).ceil() as i32).min(surf.h);
+    let y1 = ((outer.bottom() + margin).ceil() as i32).min(h);
     let x0 = ((outer.x - margin).floor() as i32).max(0);
-    let x1 = ((outer.right() + margin).ceil() as i32).min(surf.w);
+    let x1 = ((outer.right() + margin).ceil() as i32).min(w);
     for y in y0..y1 {
         let yc = y as f32 + 0.5;
         // The straight stretch of the skipped shape: its inside is fully covered there, so
         // the pixels between its edges need no visit.
-        let (skip_from, skip_to) = match skip {
+        let straight = match skip {
             Some(s) => {
                 let r = s.max_radius();
                 if yc >= s.y + r && yc <= s.bottom() - r {
                     ((s.x + 1.0).ceil() as i32, (s.right() - 1.0).floor() as i32)
                 } else {
-                    (i32::MAX, i32::MIN)
+                    NO_SPAN
                 }
             }
-            None => (i32::MAX, i32::MIN),
+            None => NO_SPAN,
+        };
+        // Rows that cross round corners still have a fully covered middle.
+        let inside = if covered.is_empty() {
+            NO_SPAN
+        } else {
+            covered.iter().fold((i32::MIN, i32::MAX), |(a, b), s| {
+                let (c, d) = interior_span(s, yc);
+                (a.max(c), b.min(d))
+            })
+        };
+        let (skip_from, skip_to) = if inside.0 >= inside.1 {
+            straight
+        } else if straight.0 >= straight.1 {
+            inside
+        } else if inside.0 <= straight.1 && straight.0 <= inside.1 {
+            (straight.0.min(inside.0), straight.1.max(inside.1))
+        } else {
+            straight
         };
         let mut x = x0;
         while x < x1 {
@@ -379,12 +542,14 @@ pub fn draw_frame(surf: &mut Surface, f: &FramePaint) {
     }
     let ring_paint = f.ring.map(|(_, paint)| paint.sampler());
     let border_paint = f.border.map(Paint::sampler);
-    let mut cells: Vec<(i32, i32, [f32; 4])> = Vec::new();
-    visit_rows(surf, &outer, Some(&f.window), |x, y| {
-        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let paints = ring_paint
+        .as_ref()
+        .map_or(Axis::Any, PaintSampler::axis)
+        .and(border_paint.as_ref().map_or(Axis::Any, PaintSampler::axis));
+    let colour = |px: f32, py: f32| -> Option<[f32; 4]> {
         let cov_out = outer.coverage(px, py);
         if cov_out <= 0.0 {
-            return;
+            return None;
         }
         let cov_tile = f.tile.coverage(px, py);
         let cov_win = f.window.coverage(px, py);
@@ -407,13 +572,35 @@ pub fn draw_frame(surf: &mut Surface, f: &FramePaint) {
                 }
             }
         }
-        if color[3] > 0.0 {
-            cells.push((x, y, color));
-        }
-    });
-    for (x, y, c) in cells {
-        surf.over(x, y, c);
-    }
+        (color[3] > 0.0).then_some(color)
+    };
+    // A pixel that both the window and the tile cover completely gets no ring and no band.
+    // Each pixel is visited once and its colour never reads the surface, so it is written
+    // straight away rather than collected first.
+    let (w, h) = (surf.w, surf.h);
+    let mut memo = Memo::new(w);
+    visit_rows(
+        w,
+        h,
+        &outer,
+        Some(&f.window),
+        &[&f.window, &f.tile],
+        |x, y| {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            // A gradient reads both coordinates everywhere: nothing to share then.
+            let axis = if paints == Axis::Both {
+                Axis::Both
+            } else {
+                paints
+                    .and(outer.axis(px, py))
+                    .and(f.tile.axis(px, py))
+                    .and(f.window.axis(px, py))
+            };
+            if let Some(color) = memo.get(axis, x, y, || colour(px, py)) {
+                surf.over(x, y, color);
+            }
+        },
+    );
 }
 
 /// A box shadow like CSS: the box (`shape`, already grown by the spread and moved by the
@@ -432,9 +619,9 @@ pub fn draw_shadow(
     let area = shape.outset(reach);
     let src = color.premultiplied();
     let skip = if behind_window { None } else { Some(hole) };
-    let mut cells: Vec<(i32, i32, [f32; 4])> = Vec::new();
-    visit_rows(surf, &area, skip, |x, y| {
-        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    // Where the hole covers a pixel completely the shadow is multiplied by zero.
+    let covered: &[&RRect] = if behind_window { &[] } else { &[hole] };
+    let colour = |px: f32, py: f32| -> Option<[f32; 4]> {
         let d = shape.sdf(px, py);
         let mut a = if sigma < 0.05 {
             (0.5 - d).clamp(0.0, 1.0)
@@ -444,13 +631,21 @@ pub fn draw_shadow(
         if !behind_window {
             a *= 1.0 - hole.coverage(px, py);
         }
-        if a > 0.002 {
-            cells.push((x, y, [src[0] * a, src[1] * a, src[2] * a, src[3] * a]));
+        (a > 0.002).then(|| [src[0] * a, src[1] * a, src[2] * a, src[3] * a])
+    };
+    let (w, h) = (surf.w, surf.h);
+    let mut memo = Memo::new(w);
+    visit_rows(w, h, &area, skip, covered, |x, y| {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let axis = if behind_window {
+            shape.axis(px, py)
+        } else {
+            shape.axis(px, py).and(hole.axis(px, py))
+        };
+        if let Some(color) = memo.get(axis, x, y, || colour(px, py)) {
+            surf.over(x, y, color);
         }
     });
-    for (x, y, c) in cells {
-        surf.over(x, y, c);
-    }
 }
 
 /// Fill a rounded shape with a paint, measuring local gradients against that shape.
@@ -471,22 +666,33 @@ pub fn fill_relative(
         return;
     }
     let paint = paint.sampler();
-    let mut cells: Vec<(i32, i32, [f32; 4])> = Vec::new();
-    visit_rows(surf, shape, None, |x, y| {
-        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let colour = |px: f32, py: f32| -> Option<[f32; 4]> {
         let cov = shape.coverage(px, py);
-        if cov > 0.0 {
+        (cov > 0.0).then(|| {
             let c = paint.sample(px, py, relative, view);
-            cells.push((x, y, [c[0] * cov, c[1] * cov, c[2] * cov, c[3] * cov]));
+            [c[0] * cov, c[1] * cov, c[2] * cov, c[3] * cov]
+        })
+    };
+    let solid = paint.axis() == Axis::Any;
+    let (w, h) = (surf.w, surf.h);
+    let mut memo = Memo::new(w);
+    visit_rows(w, h, shape, None, &[], |x, y| {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        // The inside of a solid fill (a backdrop or an insert hint) is one value per row or
+        // column; a gradient is sampled at every pixel.
+        let axis = if solid {
+            shape.axis(px, py)
+        } else {
+            Axis::Both
+        };
+        if let Some(color) = memo.get(axis, x, y, || colour(px, py)) {
+            surf.over(x, y, color);
         }
     });
-    for (x, y, c) in cells {
-        surf.over(x, y, c);
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::effects::{GradientHue, GradientSpace};
 
@@ -926,5 +1132,504 @@ mod tests {
         assert_eq!(shadow_reach(30.0, 5.0, 0.0, 5.0), 55);
         assert_eq!(shadow_reach(0.0, 0.0, 0.0, 0.0), 0);
         assert_eq!(shadow_reach(10.0, -3.0, -2.0, 1.0), 17);
+    }
+
+    /// The rasterizer as it was before pixels were written in place and before rows that
+    /// cross round corners skipped their covered middle: the oracle for the exactness tests.
+    pub(crate) mod reference {
+        use super::super::*;
+
+        fn visit_rows(
+            surf: &Surface,
+            outer: &RRect,
+            skip: Option<&RRect>,
+            mut f: impl FnMut(i32, i32),
+        ) {
+            let margin = 1.0;
+            let y0 = ((outer.y - margin).floor() as i32).max(0);
+            let y1 = ((outer.bottom() + margin).ceil() as i32).min(surf.h);
+            let x0 = ((outer.x - margin).floor() as i32).max(0);
+            let x1 = ((outer.right() + margin).ceil() as i32).min(surf.w);
+            for y in y0..y1 {
+                let yc = y as f32 + 0.5;
+                let (skip_from, skip_to) = match skip {
+                    Some(s) => {
+                        let r = s.max_radius();
+                        if yc >= s.y + r && yc <= s.bottom() - r {
+                            ((s.x + 1.0).ceil() as i32, (s.right() - 1.0).floor() as i32)
+                        } else {
+                            (i32::MAX, i32::MIN)
+                        }
+                    }
+                    None => (i32::MAX, i32::MIN),
+                };
+                let mut x = x0;
+                while x < x1 {
+                    if x >= skip_from && x < skip_to {
+                        x = skip_to;
+                        continue;
+                    }
+                    f(x, y);
+                    x += 1;
+                }
+            }
+        }
+
+        pub fn draw_frame(surf: &mut Surface, f: &FramePaint) {
+            let ring_w = f.ring.map_or(0.0, |(w, _)| w);
+            let outer = f.tile.outset(ring_w);
+            if outer.w <= 0.0 || outer.h <= 0.0 {
+                return;
+            }
+            let ring_paint = f.ring.map(|(_, paint)| paint.sampler());
+            let border_paint = f.border.map(Paint::sampler);
+            let mut cells: Vec<(i32, i32, [f32; 4])> = Vec::new();
+            visit_rows(surf, &outer, Some(&f.window), |x, y| {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let cov_out = outer.coverage(px, py);
+                if cov_out <= 0.0 {
+                    return;
+                }
+                let cov_tile = f.tile.coverage(px, py);
+                let cov_win = f.window.coverage(px, py);
+                let mut color = [0.0f32; 4];
+                if let Some(ring) = &ring_paint {
+                    let share = (cov_out - cov_tile).max(0.0);
+                    if share > 0.0 {
+                        let c = ring.sample(px, py, &outer, &f.view);
+                        for i in 0..4 {
+                            color[i] += c[i] * share;
+                        }
+                    }
+                }
+                if let Some(border) = &border_paint {
+                    let share = (cov_tile - cov_win).max(0.0);
+                    if share > 0.0 {
+                        let c = border.sample(px, py, &f.tile, &f.view);
+                        for i in 0..4 {
+                            color[i] += c[i] * share;
+                        }
+                    }
+                }
+                if color[3] > 0.0 {
+                    cells.push((x, y, color));
+                }
+            });
+            for (x, y, c) in cells {
+                surf.over(x, y, c);
+            }
+        }
+
+        pub fn draw_shadow(
+            surf: &mut Surface,
+            shape: &RRect,
+            hole: &RRect,
+            softness: f32,
+            color: Rgba,
+            behind_window: bool,
+        ) {
+            let sigma = softness.max(0.0) / 2.0;
+            let reach = (3.0 * sigma).ceil() + 1.0;
+            let area = shape.outset(reach);
+            let src = color.premultiplied();
+            let skip = if behind_window { None } else { Some(hole) };
+            let mut cells: Vec<(i32, i32, [f32; 4])> = Vec::new();
+            visit_rows(surf, &area, skip, |x, y| {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = shape.sdf(px, py);
+                let mut a = if sigma < 0.05 {
+                    (0.5 - d).clamp(0.0, 1.0)
+                } else {
+                    0.5 * erfc(d / (sigma * std::f32::consts::SQRT_2))
+                };
+                if !behind_window {
+                    a *= 1.0 - hole.coverage(px, py);
+                }
+                if a > 0.002 {
+                    cells.push((x, y, [src[0] * a, src[1] * a, src[2] * a, src[3] * a]));
+                }
+            });
+            for (x, y, c) in cells {
+                surf.over(x, y, c);
+            }
+        }
+
+        pub fn fill_relative(
+            surf: &mut Surface,
+            shape: &RRect,
+            paint: &Paint,
+            relative: &RRect,
+            view: &RRect,
+        ) {
+            if paint.is_invisible() {
+                return;
+            }
+            let paint = paint.sampler();
+            let mut cells: Vec<(i32, i32, [f32; 4])> = Vec::new();
+            visit_rows(surf, shape, None, |x, y| {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let cov = shape.coverage(px, py);
+                if cov > 0.0 {
+                    let c = paint.sample(px, py, relative, view);
+                    cells.push((x, y, [c[0] * cov, c[1] * cov, c[2] * cov, c[3] * cov]));
+                }
+            });
+            for (x, y, c) in cells {
+                surf.over(x, y, c);
+            }
+        }
+    }
+
+    /// A small deterministic generator: the exactness tests replay the same cases.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % (hi - lo + 1) as u32) as i32
+        }
+        fn float(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * (self.next() % 10_001) as f32 / 10_000.0
+        }
+        fn paint(&mut self) -> Paint {
+            let colour = |g: &mut Lcg| {
+                Rgba::new(
+                    g.next() as u8,
+                    g.next() as u8,
+                    g.next() as u8,
+                    [255, 255, 128, 1, 0][g.range(0, 4) as usize],
+                )
+            };
+            if self.range(0, 2) == 0 {
+                Paint::Gradient(Gradient {
+                    from: colour(self),
+                    to: colour(self),
+                    angle: self.float(-360.0, 360.0),
+                    relative_to_view: self.range(0, 1) == 0,
+                    space: GradientSpace::Oklab,
+                    hue: GradientHue::Shorter,
+                })
+            } else {
+                Paint::Solid(colour(self))
+            }
+        }
+        fn radii(&mut self) -> [f32; 4] {
+            match self.range(0, 3) {
+                0 => [0.0; 4],
+                1 => [self.float(0.0, 40.0); 4],
+                _ => [
+                    self.float(0.0, 60.0),
+                    self.float(0.0, 60.0),
+                    self.float(0.0, 60.0),
+                    self.float(0.0, 60.0),
+                ],
+            }
+        }
+        /// A surface already holding something, so `over` compositing is compared too.
+        fn backdrop(&mut self, w: i32, h: i32) -> Vec<u32> {
+            let fill = if self.range(0, 1) == 0 {
+                0
+            } else {
+                0x8040_2010
+            };
+            vec![fill; (w * h) as usize]
+        }
+    }
+
+    #[test]
+    fn interior_spans_only_hold_fully_covered_pixels() {
+        let mut g = Lcg(7);
+        for _ in 0..600 {
+            let rect = Rect::new(
+                g.range(-30, 30),
+                g.range(-30, 30),
+                g.range(0, 120) as u32,
+                g.range(0, 120) as u32,
+            );
+            let mut rr = RRect::of_corners(rect, (0, 0), g.radii());
+            if g.range(0, 1) == 0 {
+                rr = rr
+                    .outset(g.float(-6.0, 6.0))
+                    .moved(g.float(-3.0, 3.0), g.float(-3.0, 3.0));
+            }
+            for y in -40..160 {
+                let yc = y as f32 + 0.5;
+                let (from, to) = interior_span(&rr, yc);
+                for x in from.max(-40)..to.min(200) {
+                    assert_eq!(rr.coverage(x as f32 + 0.5, yc), 1.0, "{rr:?} at ({x}, {y})");
+                }
+            }
+        }
+        // A row through the middle of a plain rectangle keeps nearly all of its width.
+        let rr = RRect::of(Rect::new(10, 10, 100, 50), (0, 0), 0.0);
+        assert_eq!(interior_span(&rr, 30.5), (11, 109));
+        assert_eq!(interior_span(&rr, 10.5), NO_SPAN);
+        // A row through round corners keeps its middle, beyond the corner squares.
+        let rr = RRect::of(Rect::new(0, 0, 100, 100), (0, 0), 20.0);
+        assert_eq!(interior_span(&rr, 5.5), (21, 79));
+    }
+
+    #[test]
+    fn a_column_or_row_classification_means_one_distance_per_column_or_row() {
+        use std::collections::HashMap;
+        let mut g = Lcg(31);
+        for _ in 0..300 {
+            let rect = Rect::new(
+                g.range(-20, 40),
+                g.range(-20, 40),
+                g.range(0, 90) as u32,
+                g.range(0, 90) as u32,
+            );
+            let rr = RRect::of_corners(rect, (0, 0), g.radii())
+                .outset(g.float(-4.0, 4.0))
+                .moved(g.float(-2.0, 2.0), g.float(-2.0, 2.0));
+            let mut columns: HashMap<i32, u32> = HashMap::new();
+            for y in -30..140 {
+                let mut row: Option<u32> = None;
+                for x in -30..140 {
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let d = rr.sdf(px, py).to_bits();
+                    match rr.axis(px, py) {
+                        Axis::X => assert_eq!(*columns.entry(x).or_insert(d), d, "{rr:?} {x},{y}"),
+                        Axis::Y => assert_eq!(*row.get_or_insert(d), d, "{rr:?} {x},{y}"),
+                        Axis::Both => {}
+                        Axis::Any => panic!("a shape always depends on the pixel"),
+                    }
+                }
+            }
+        }
+        // The straight sides and the middle of the top and bottom are shared.
+        let rr = RRect::of(Rect::new(10, 10, 100, 50), (0, 0), 8.0);
+        assert_eq!(
+            rr.axis(5.5, 30.5),
+            Axis::X,
+            "left of the shape, beside its side"
+        );
+        assert_eq!(rr.axis(12.5, 30.5), Axis::X, "just inside the left side");
+        assert_eq!(rr.axis(60.5, 4.5), Axis::Y, "above the middle of the top");
+        assert_eq!(rr.axis(11.5, 11.5), Axis::Both, "in a round corner");
+        assert_eq!(
+            rr.axis(4.5, 4.5),
+            Axis::Both,
+            "beyond the corner, diagonally"
+        );
+        assert_eq!(Axis::X.and(Axis::Any), Axis::X);
+        assert_eq!(Axis::X.and(Axis::Y), Axis::Both);
+        assert_eq!(Axis::Y.and(Axis::Y), Axis::Y);
+    }
+
+    #[test]
+    fn frames_match_the_reference_rasterizer_bit_for_bit() {
+        check_frames(11, 600);
+    }
+
+    fn check_frames(seed: u64, cases: u32) {
+        let mut g = Lcg(seed);
+        for case in 0..cases {
+            let (w, h) = (g.range(1, 140), g.range(1, 140));
+            let tile = Rect::new(
+                g.range(-40, 100),
+                g.range(-40, 100),
+                g.range(0, 160) as u32,
+                g.range(0, 160) as u32,
+            );
+            let origin = (g.range(-20, 20), g.range(-20, 20));
+            let band = g.range(0, 12) as f32;
+            let radii = g.radii();
+            let tile_radii = radii.map(|r| if r > 0.0 { r + band } else { 0.0 });
+            let tile_rr = RRect::of_corners(tile, origin, tile_radii);
+            let window = tile_rr.outset(-band);
+            let window = if g.range(0, 1) == 0 {
+                RRect { r: radii, ..window }
+            } else {
+                window
+            };
+            let ring_paint = g.paint();
+            let border_paint = g.paint();
+            let view = RRect::of(
+                Rect::new(g.range(-50, 0), g.range(-50, 0), 300, 200),
+                origin,
+                0.0,
+            );
+            let frame = FramePaint {
+                tile: tile_rr,
+                window,
+                ring: (g.range(0, 3) != 0).then(|| (g.range(1, 10) as f32, &ring_paint)),
+                border: (g.range(0, 3) != 0).then_some(&border_paint),
+                view,
+            };
+            let mut expected = g.backdrop(w, h);
+            let mut actual = expected.clone();
+            reference::draw_frame(&mut Surface::new(w, h, &mut expected), &frame);
+            draw_frame(&mut Surface::new(w, h, &mut actual), &frame);
+            assert!(expected == actual, "frame case {case} differs");
+        }
+    }
+
+    #[test]
+    fn shadows_and_fills_match_the_reference_rasterizer_bit_for_bit() {
+        check_shadows_and_fills(23, 600);
+    }
+
+    fn check_shadows_and_fills(seed: u64, cases: u32) {
+        let mut g = Lcg(seed);
+        for case in 0..cases {
+            let (w, h) = (g.range(1, 160), g.range(1, 160));
+            let rect = Rect::new(
+                g.range(-40, 120),
+                g.range(-40, 120),
+                g.range(0, 160) as u32,
+                g.range(0, 160) as u32,
+            );
+            let hole = RRect::of_corners(rect, (0, 0), g.radii());
+            let shape = hole
+                .outset(g.float(-8.0, 8.0))
+                .moved(g.float(-10.0, 10.0), g.float(-10.0, 10.0));
+            let softness = [0.0, 0.05, 1.0, g.float(0.0, 40.0)][g.range(0, 3) as usize];
+            let colour = Rgba::new(g.next() as u8, g.next() as u8, g.next() as u8, 200);
+            let behind = g.range(0, 2) == 0;
+            let mut expected = g.backdrop(w, h);
+            let mut actual = expected.clone();
+            reference::draw_shadow(
+                &mut Surface::new(w, h, &mut expected),
+                &shape,
+                &hole,
+                softness,
+                colour,
+                behind,
+            );
+            draw_shadow(
+                &mut Surface::new(w, h, &mut actual),
+                &shape,
+                &hole,
+                softness,
+                colour,
+                behind,
+            );
+            assert!(expected == actual, "shadow case {case} differs");
+
+            let paint = g.paint();
+            reference::fill_relative(
+                &mut Surface::new(w, h, &mut expected),
+                &shape,
+                &paint,
+                &hole,
+                &hole,
+            );
+            fill_relative(
+                &mut Surface::new(w, h, &mut actual),
+                &shape,
+                &paint,
+                &hole,
+                &hole,
+            );
+            assert!(expected == actual, "fill case {case} differs");
+        }
+    }
+
+    /// `cargo test --release --lib decor::paint::tests::exactness_soak -- --ignored`
+    #[test]
+    #[ignore = "long: many more random cases than the regular run"]
+    fn exactness_soak() {
+        for seed in 100..150 {
+            check_frames(seed, 2_000);
+            check_shadows_and_fills(seed, 2_000);
+        }
+    }
+
+    /// `cargo test --release --lib decor::paint::tests::bench_ -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing report, not a check"]
+    fn bench_frames_and_shadows_against_the_reference() {
+        use std::time::Instant;
+        fn time(label: &str, runs: u32, mut f: impl FnMut()) -> f64 {
+            f();
+            let start = Instant::now();
+            for _ in 0..runs {
+                f();
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+            println!("{label:<52} {us:>10.1} us");
+            us
+        }
+        // One of three columns on 1366x768 (the PERF-memory-notes geometry), at 96 DPI with
+        // the shipped style: 4 px band, 3 px ring, 8 px window corners.
+        let tile = Rect::new(5, 5, 449, 722);
+        let (w, h) = (459, 732);
+        let tile_rr = RRect::of(tile, (0, 0), 12.0);
+        let window = RRect::of(Rect::new(9, 9, 441, 714), (0, 0), 8.0);
+        let ring = Paint::Solid(Rgba::new(127, 200, 255, 255));
+        let border = Paint::Solid(Rgba::new(80, 80, 80, 255));
+        let frame = FramePaint {
+            tile: tile_rr,
+            window,
+            ring: Some((3.0, &ring)),
+            border: Some(&border),
+            view: tile_rr,
+        };
+        let mut px = vec![0u32; (w * h) as usize];
+        let old = time("frame 449x722, reference", 200, || {
+            reference::draw_frame(&mut Surface::new(w, h, &mut px), &frame)
+        });
+        let new = time("frame 449x722, current", 200, || {
+            draw_frame(&mut Surface::new(w, h, &mut px), &frame)
+        });
+        println!("  -> {:.2}x", old / new);
+        // niri's default window shadow (softness 30, spread 5, offset 0,5).
+        let (sw, sh) = (459 + 120, 732 + 120);
+        let hole = RRect::of(Rect::new(65, 65, 449, 722), (0, 0), 12.0);
+        let shape = hole.outset(5.0).moved(0.0, 5.0);
+        let mut px = vec![0u32; (sw * sh) as usize];
+        let colour = Rgba::new(0, 0, 0, 119);
+        let old = time("window shadow, reference", 50, || {
+            reference::draw_shadow(
+                &mut Surface::new(sw, sh, &mut px),
+                &shape,
+                &hole,
+                30.0,
+                colour,
+                false,
+            )
+        });
+        let new = time("window shadow, current", 50, || {
+            draw_shadow(
+                &mut Surface::new(sw, sh, &mut px),
+                &shape,
+                &hole,
+                30.0,
+                colour,
+                false,
+            )
+        });
+        println!("  -> {:.2}x", old / new);
+        // A fullscreen backdrop: one solid rectangle over a 1920x1040 view.
+        let (bw, bh) = (1920, 1040);
+        let rect = RRect::of(Rect::new(0, 0, 1920, 1040), (0, 0), 0.0);
+        let paint = Paint::Solid(Rgba::new(16, 16, 16, 255));
+        let mut px = vec![0u32; (bw * bh) as usize];
+        let old = time("backdrop fill 1920x1040, reference", 5, || {
+            reference::fill_relative(
+                &mut Surface::new(bw, bh, &mut px),
+                &rect,
+                &paint,
+                &rect,
+                &rect,
+            )
+        });
+        let new = time("backdrop fill 1920x1040, shared rows/columns", 5, || {
+            fill_relative(
+                &mut Surface::new(bw, bh, &mut px),
+                &rect,
+                &paint,
+                &rect,
+                &rect,
+            )
+        });
+        println!("  -> {:.2}x", old / new);
     }
 }

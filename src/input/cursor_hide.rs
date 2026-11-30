@@ -8,9 +8,11 @@
 //! the machine, so the safety rules below are part of the feature, not a nicety:
 //!
 //! * **nothing at rest**: the state machine owns *one* one-shot `SetTimer` timer on the existing
-//!   low-level mouse-hook thread.  It is re-armed by the hook on every pointer event, exists
-//!   only while the pointer is visible and the option is set, and is consumed by firing.  No
-//!   thread, poll or wake-up is added.
+//!   low-level mouse-hook thread.  The first pointer event arms it; later events only note
+//!   their time (a timer call per event was two system calls on the hook's critical path), and
+//!   a firing that finds newer movement re-arms it for the rest of the timeout.  It exists only
+//!   while the pointer is visible and the option is set, and is consumed by firing.  No thread,
+//!   poll or wake-up is added.
 //! * **always restored**: the user's cursors are put back on a graceful quit, on a reload that
 //!   drops the option, from the panic hook, and once at startup (in case a previous run died
 //!   while hidden).
@@ -25,6 +27,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
@@ -79,6 +82,11 @@ pub struct CursorHider {
     timeout_ms: Option<u32>,
     hidden: bool,
     armed: bool,
+    /// The timeout the armed timer counts towards; a reload to another timeout re-arms on the
+    /// next movement, as it did when every movement re-armed.
+    armed_for: Option<u32>,
+    /// The latest pointer movement or click.
+    last_activity: Option<Instant>,
 }
 
 impl CursorHider {
@@ -88,6 +96,8 @@ impl CursorHider {
             timeout_ms: None,
             hidden: false,
             armed: false,
+            armed_for: None,
+            last_activity: None,
         }
     }
 
@@ -116,8 +126,7 @@ impl CursorHider {
                 Err(error) => warn!("cursor: could not reload the Windows cursors: {}", error),
             },
             Effect::Arm(ms) => {
-                arm_timer(ms);
-                self.armed = true;
+                self.armed = arm_timer(ms);
             }
             Effect::Disarm => {
                 // Only a timer of ours counts as an effect: a quit that had nothing armed
@@ -127,6 +136,7 @@ impl CursorHider {
                 }
                 cancel_timer();
                 self.armed = false;
+                self.armed_for = None;
             }
         }
         out.push(effect);
@@ -152,25 +162,47 @@ impl CursorHider {
         out
     }
 
-    /// Any pointer movement or click: show the pointer again and re-arm the timer.
-    pub fn activity(&mut self) -> Vec<Effect> {
+    /// Any pointer movement or click: show the pointer again and make sure the timer runs.
+    /// While it already runs for this timeout only the time is noted: [`Self::timer`] measures
+    /// the stillness from the latest movement, so nothing is re-armed per event.
+    pub fn activity(&mut self, now: Instant) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(ms) = self.timeout_ms else {
             return out;
         };
+        self.last_activity = Some(now);
         if self.hidden {
             self.effect(Effect::Show, &mut out);
         }
-        self.effect(Effect::Arm(ms), &mut out);
+        if !self.armed || self.armed_for != Some(ms) {
+            self.effect(Effect::Arm(ms), &mut out);
+            self.armed_for = Some(ms);
+        }
         out
     }
 
-    /// The one-shot timer fired: the pointer has been still for the configured time.
-    pub fn timer(&mut self) -> Vec<Effect> {
+    /// The one-shot timer fired. The pointer is hidden once it has been still for the
+    /// configured time since its latest movement; after a newer movement the timer is armed
+    /// again for the rest of that time.
+    pub fn timer(&mut self, now: Instant) -> Vec<Effect> {
         let mut out = Vec::new();
         // One shot: a fired timer is gone, whatever happens next.
         self.armed = false;
-        if self.timeout_ms.is_none() || self.hidden {
+        let Some(configured) = self.timeout_ms else {
+            return out;
+        };
+        if self.hidden {
+            return out;
+        }
+        // A timeout changed by a reload takes effect when pointer activity re-arms it.
+        let ms = self.armed_for.unwrap_or(configured);
+        let timeout = Duration::from_millis(u64::from(ms));
+        let still = self
+            .last_activity
+            .map_or(timeout, |at| now.saturating_duration_since(at));
+        if still < timeout {
+            let rest = (timeout - still).as_micros().div_ceil(1000);
+            self.effect(Effect::Arm(rest.min(u128::from(u32::MAX)) as u32), &mut out);
             return out;
         }
         self.effect(Effect::Hide, &mut out);
@@ -245,13 +277,15 @@ pub fn pointer_activity() {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let effects = with_hider(CursorHider::activity);
-    debug!("cursor: activity -> {:?}", effects);
+    let effects = with_hider(|hider| hider.activity(Instant::now()));
+    if !effects.is_empty() {
+        debug!("cursor: activity -> {:?}", effects);
+    }
 }
 
 /// The one-shot timer armed on the mouse-hook thread fired.
 pub fn on_timer() {
-    let effects = with_hider(CursorHider::timer);
+    let effects = with_hider(|hider| hider.timer(Instant::now()));
     debug!("cursor: timer -> {:?}", effects);
 }
 
@@ -291,12 +325,13 @@ pub fn restore_at_startup() {
 /// killed reliably by the thread whose message queue owns it, and `wParam` carries the id.
 pub const CANCEL_MESSAGE: u32 = 0x8000 + 0x5749;
 
-fn arm_timer(ms: u32) {
+fn arm_timer(ms: u32) -> bool {
     #[cfg(target_os = "windows")]
     if !cfg!(test) {
         return windows_timer::arm(ms);
     }
     let _ = ms;
+    true
 }
 
 fn cancel_timer() {
@@ -344,7 +379,7 @@ mod windows_timer {
     /// Arm the single one-shot timer.  Only the thread that pumps messages can own a timer and
     /// the low-level mouse hook runs its callback on this thread, so this is always called from
     /// the hook thread.
-    pub fn arm(ms: u32) {
+    pub fn arm(ms: u32) -> bool {
         let thread = unsafe { GetCurrentThreadId() };
         let previous = TIMER_ID.swap(0, Ordering::AcqRel);
         if previous != 0 {
@@ -358,10 +393,11 @@ mod windows_timer {
                 "cursor: SetTimer({} ms) failed; the pointer will stay visible",
                 ms
             );
-            return;
+            return false;
         }
         TIMER_THREAD.store(thread, Ordering::Release);
         TIMER_ID.store(id, Ordering::Release);
+        true
     }
 
     /// Kill the timer, on its own thread or (through [`super::CANCEL_MESSAGE`]) by asking the
@@ -625,6 +661,55 @@ mod tests {
         CursorHider::new(fake.clone())
     }
 
+    thread_local! {
+        static CLOCK: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+
+    /// An hour after the previous call: a firing always finds the pointer still for longer
+    /// than any timeout these tests configure.
+    fn later() -> Instant {
+        CLOCK.with(|clock| {
+            let next = clock.get() + Duration::from_secs(3600);
+            clock.set(next);
+            next
+        })
+    }
+
+    #[test]
+    fn movement_while_armed_only_notes_the_time_and_an_early_firing_waits_out_the_rest() {
+        let fake = Arc::new(Fake::default());
+        let mut hider = hider_for(&fake);
+        hider.configure(Some(400));
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert_eq!(hider.activity(at(0)), vec![Effect::Arm(400)]);
+        // A stream of movement: no timer call per event.
+        for ms in [1, 2, 50, 250] {
+            assert!(hider.activity(at(ms)).is_empty());
+        }
+        // The timer armed at 0 fires at 400, but the pointer last moved at 250: it has been
+        // still for 150 of the 400 ms, so the rest is 250.
+        assert_eq!(hider.timer(at(400)), vec![Effect::Arm(250)]);
+        assert!(fake.calls().is_empty());
+        // Sub-millisecond remainders round up, so a firing never comes back early again.
+        assert!(hider.activity(at(251)).is_empty());
+        let fire = at(651) - Duration::from_micros(300);
+        assert_eq!(hider.timer(fire), vec![Effect::Arm(1)]);
+        // Still since 251 for the full 400 ms: hidden, exactly as with a re-arm per movement.
+        assert_eq!(hider.timer(at(651)), vec![Effect::Hide]);
+        assert_eq!(fake.calls(), vec!["hide"]);
+        // A reload to another timeout re-arms on the next movement.
+        assert_eq!(
+            hider.activity(at(700)),
+            vec![Effect::Show, Effect::Arm(400)]
+        );
+        assert!(hider.configure(Some(900)).is_empty());
+        assert_eq!(hider.activity(at(710)), vec![Effect::Arm(900)]);
+        assert!(hider.activity(at(720)).is_empty());
+        assert_eq!(hider.timer(at(1610)), vec![Effect::Arm(10)]);
+        assert_eq!(hider.timer(at(1620)), vec![Effect::Hide]);
+    }
+
     #[test]
     fn a_movement_arms_one_timer_and_firing_it_hides_the_pointer() {
         let fake = Arc::new(Fake::default());
@@ -633,14 +718,28 @@ mod tests {
             hider.configure(Some(400)).is_empty(),
             "nothing until movement"
         );
-        assert_eq!(hider.activity(), vec![Effect::Arm(400)]);
+        assert_eq!(hider.activity(later()), vec![Effect::Arm(400)]);
         assert_eq!(fake.calls(), Vec::<&'static str>::new(), "only arming");
-        assert_eq!(hider.timer(), vec![Effect::Hide]);
+        assert_eq!(hider.timer(later()), vec![Effect::Hide]);
         assert_eq!(fake.calls(), vec!["hide"]);
         assert!(hider.hidden());
         // The timer was one shot: a second firing without movement does nothing.
-        assert!(hider.timer().is_empty());
+        assert!(hider.timer(later()).is_empty());
         assert_eq!(fake.calls(), vec!["hide"]);
+    }
+
+    #[test]
+    fn an_armed_timer_keeps_its_timeout_if_reloaded_without_movement() {
+        let fake = Arc::new(Fake::default());
+        let mut hider = hider_for(&fake);
+        let start = Instant::now();
+        hider.configure(Some(400));
+        assert_eq!(hider.activity(start), vec![Effect::Arm(400)]);
+        assert!(hider.configure(Some(900)).is_empty());
+        assert_eq!(
+            hider.timer(start + Duration::from_millis(400)),
+            vec![Effect::Hide]
+        );
     }
 
     #[test]
@@ -648,13 +747,16 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
         hider.configure(Some(400));
-        hider.activity();
-        hider.timer();
-        assert_eq!(hider.activity(), vec![Effect::Show, Effect::Arm(400)]);
+        hider.activity(later());
+        hider.timer(later());
+        assert_eq!(
+            hider.activity(later()),
+            vec![Effect::Show, Effect::Arm(400)]
+        );
         assert_eq!(fake.calls(), vec!["hide", "show"]);
         assert!(!hider.hidden());
         // Every later hide is a fresh hide/show pair, never two hides in a row.
-        hider.timer();
+        hider.timer(later());
         assert_eq!(fake.calls(), vec!["hide", "show", "hide"]);
     }
 
@@ -662,8 +764,8 @@ mod tests {
     fn an_unconfigured_hider_never_hides_or_calls_the_backend() {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
-        assert!(hider.activity().is_empty());
-        assert!(hider.timer().is_empty());
+        assert!(hider.activity(later()).is_empty());
+        assert!(hider.timer(later()).is_empty());
         assert!(fake.calls().is_empty());
     }
 
@@ -672,8 +774,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
         hider.configure(Some(250));
-        hider.activity();
-        hider.timer();
+        hider.activity(later());
+        hider.timer(later());
         assert_eq!(
             hider.shutdown(),
             // The timer was consumed by firing when it hid the pointer, so there is nothing to
@@ -692,7 +794,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
         hider.configure(Some(5000));
-        hider.activity();
+        hider.activity(later());
         assert_eq!(hider.shutdown(), vec![Effect::Disarm, Effect::Restore]);
         assert_eq!(fake.calls(), vec!["restore"]);
     }
@@ -702,8 +804,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
         hider.configure(Some(400));
-        hider.activity();
-        hider.timer();
+        hider.activity(later());
+        hider.timer(later());
         assert!(hider.hidden());
         assert_eq!(hider.configure(None), vec![Effect::Show, Effect::Restore]);
         assert_eq!(fake.calls(), vec!["hide", "show", "restore"]);
@@ -717,8 +819,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
         hider.configure(Some(400));
-        hider.activity();
-        hider.timer();
+        hider.activity(later());
+        hider.timer(later());
         assert_eq!(hider.panic_restore(), vec![Effect::Restore]);
         assert_eq!(fake.calls(), vec!["hide", "restore"]);
         assert!(!hider.hidden());
@@ -729,12 +831,15 @@ mod tests {
         });
         let mut refusing = hider_for(&failing);
         refusing.configure(Some(400));
-        refusing.activity();
-        refusing.timer();
+        refusing.activity(later());
+        refusing.timer(later());
         // The failed hide is reported but does not claim to be hidden.
         assert!(!refusing.hidden());
         assert_eq!(failing.calls(), vec!["hide"]);
-        assert!(refusing.activity().iter().all(|e| *e != Effect::Show));
+        assert!(refusing
+            .activity(later())
+            .iter()
+            .all(|e| *e != Effect::Show));
     }
 
     #[test]
@@ -752,8 +857,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let mut hider = hider_for(&fake);
         assert!(hider.configure(Some(0)).is_empty());
-        assert_eq!(hider.activity(), vec![Effect::Arm(0)]);
-        assert_eq!(hider.timer(), vec![Effect::Hide]);
+        assert_eq!(hider.activity(later()), vec![Effect::Arm(0)]);
+        assert_eq!(hider.timer(later()), vec![Effect::Hide]);
     }
 
     /// The real bitmap behind a hide, but only the private handle: `blank_icon` creates and

@@ -320,10 +320,8 @@ fn read_frame(
                 row_bytes,
             );
         }
-        for pixel in row.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
     }
+    super::make_opaque(&mut pixels);
     Ok(Image {
         width: size.Width as u32,
         height: size.Height as u32,

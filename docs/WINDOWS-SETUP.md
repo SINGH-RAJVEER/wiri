@@ -1,9 +1,10 @@
 # Windows setup
 
 Wiri installs for the current user at `%LOCALAPPDATA%\Programs\Wiri`. Open
-**Wiri Settings** from Start to configure it. Open **Wiri** only when you want
-to start window management. Setup and repair do not start the daemon or enable
-Start with Windows. No administrator rights or additional UI runtime are required.
+**Wiri Settings** from Start to configure it. Wiri starts automatically the next
+time you sign in after a fresh install. To start it right away, open **Wiri**
+from Start. You can turn off **Start with Windows** in Wiri Settings.
+No administrator rights or additional UI runtime are required.
 
 Configuration stays at its existing location (normally `%APPDATA%\wiri`), and
 logs stay under `%LOCALAPPDATA%\wiri`. Setup never recursively removes either
@@ -16,7 +17,8 @@ directory to the current user's PATH without removing other entries or changing
 the registry value kind. Open a new terminal for the PATH change. Existing
 terminals can use the full path to `wiri-ctl.exe`. An existing enabled Wiri Run
 entry is redirected only when its executable is verified as Wiri-owned; arguments
-and registry kind are preserved. Disabled startup stays disabled. Unknown existing
+and registry kind are preserved. Repair and upgrades preserve your startup choice.
+Unknown existing
 images or startup targets make setup stop before migration.
 Unknown or modified shortcuts and setup metadata also stop replacement. A
 registered installation must be repaired at its existing location; uninstall it
@@ -48,7 +50,7 @@ $env:CARGO_TARGET_DIR = 'C:\path\to\target'
 cargo build --release --target aarch64-pc-windows-msvc --bins -j2
 .\scripts\package-windows.ps1 -Bin "$env:CARGO_TARGET_DIR\aarch64-pc-windows-msvc\release" `
   -Out .\.scratch\packages -Target aarch64-pc-windows-msvc -Version 0.2.0 `
-  -BuildCommit (git rev-parse HEAD) -Compiler 'C:\path\to\Inno Setup\ISCC.exe'
+  -BuildCommit (jj log -r '@' --no-graph -T 'commit_id') -Compiler 'C:\path\to\Inno Setup\ISCC.exe'
 ```
 
 Use `x86_64-pc-windows-msvc` for x64. Every component's PE architecture is checked.

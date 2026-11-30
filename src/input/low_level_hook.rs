@@ -804,7 +804,11 @@ unsafe extern "system" fn mouse_hook_callback(
     }
     let msg = w_param.0 as u32;
     let event = &*(l_param.0 as *const MSLLHOOKSTRUCT);
-    if pointer_ends_animations(msg, msg == WM_MOUSEMOVE && any_mouse_button_held()) {
+    // At idle no timeline reads the epoch: skip the five-key button scan every bare move
+    // would make (and the unobserved bump). While one runs, a drag still ends it.
+    if crate::overlay::compositor::timelines_live()
+        && pointer_ends_animations(msg, msg == WM_MOUSEMOVE && any_mouse_button_held())
+    {
         crate::overlay::compositor::input_activity();
     }
     // niri `cursor { hide-after-inactive-ms }`: any pointer event shows the pointer again and
@@ -886,8 +890,9 @@ unsafe extern "system" fn mouse_hook_callback(
             CallNextHookEx(None, n_code, w_param, l_param)
         };
     }
+    // Modifiers are only read for a promoted touch/pen press, never for ordinary mouse input.
     if let Some(consume) =
-        crate::input::touchpen::handle(msg, cursor, event.dwExtraInfo, pointer_modifiers())
+        crate::input::touchpen::handle(msg, cursor, event.dwExtraInfo, pointer_modifiers)
     {
         super::scroll_emulation::cancel();
         if consume && msg == WM_LBUTTONDOWN {
@@ -910,25 +915,34 @@ unsafe extern "system" fn mouse_hook_callback(
     // This mutex protects only a snapshot; no layout work holds it. Do not let
     // contention leak the release of a button whose down was consumed.
     if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) {
-        // Event-driven fallback when a keyboard hook could not observe Mod-up.
-        let modifiers = pointer_modifiers();
-        cancel_grab_if(
-            |grab| matches!(grab, GrabState::Move(g) if g.modifiers_released(modifiers)),
-        );
-    }
-    let (grab, disposition, engine, backend) = {
-        let mut state = HOOK_STATE.lock();
-        let grab = state.grab.clone();
-        let disposition = grab_message(&grab, msg);
-        if disposition.is_some() && msg != WM_MOUSEMOVE {
-            state.grab = GrabState::None;
+        // Event-driven fallback when a keyboard hook could not observe Mod-up. The modifier
+        // query is six system calls, and only a held move can be cancelled by it.
+        if matches!(HOOK_STATE.lock().grab, GrabState::Move(_)) {
+            let modifiers = pointer_modifiers();
+            cancel_grab_if(
+                |grab| matches!(grab, GrabState::Move(g) if g.modifiers_released(modifiers)),
+            );
         }
-        (
-            grab,
-            disposition,
-            state.engine.clone(),
-            state.backend.clone(),
-        )
+    }
+    let (grab, disposition, services) = {
+        let mut state = HOOK_STATE.lock();
+        if matches!(state.grab, GrabState::None) {
+            // The common case: plain pointer input. No snapshot, no engine/backend clones.
+            (GrabState::None, None, None)
+        } else {
+            let grab = state.grab.clone();
+            let disposition = grab_message(&grab, msg);
+            if disposition.is_some() && msg != WM_MOUSEMOVE {
+                state.grab = GrabState::None;
+            }
+            let services = match (&state.engine, &state.backend) {
+                (Some(engine), Some(backend)) if disposition.is_some() => {
+                    Some((engine.clone(), backend.clone()))
+                }
+                _ => None,
+            };
+            (grab, disposition, services)
+        }
     };
     crate::input::dnd::observe(msg, cursor, !matches!(grab, GrabState::None));
     if !matches!(grab, GrabState::None) {
@@ -957,10 +971,14 @@ unsafe extern "system" fn mouse_hook_callback(
                     Instant::now(),
                 );
             }
-            if let (Some(engine), Some(backend)) = (engine, backend) {
-                crate::input::dispatch::send_work(Box::new(move || {
-                    process_grab(grab, msg, cursor, &engine, &backend)
-                }));
+            if let Some((engine, backend)) = services {
+                if msg == WM_MOUSEMOVE {
+                    queue_grab_motion(GrabMotion::new(grab, cursor, engine, backend));
+                } else {
+                    crate::input::dispatch::send_work(Box::new(move || {
+                        process_grab(grab, msg, cursor, cursor, &engine, &backend)
+                    }));
+                }
             }
             // LL motion runs before Windows updates the cursor. Consuming it
             // freezes the real pointer and makes button-up report the drag's
@@ -1217,11 +1235,107 @@ fn validate_move(grab: &MoveGrab, engine: &mut TilingEngine) -> bool {
     false
 }
 
+/// One queued grab-preview motion. While it waits at the tail of the dispatch queue, newer
+/// motion of the same gesture replaces its cursor (each preview frame only shows where the
+/// pointer is now) and widens `reach`, the sample farthest from where the grab started, so a
+/// pull-out threshold crossed by a superseded sample still latches.
+struct GrabMotion {
+    grab: GrabState,
+    cursor: Point,
+    reach: Point,
+    engine: Arc<parking_lot::RwLock<TilingEngine>>,
+    backend: BackendHandle,
+}
+
+impl GrabMotion {
+    fn new(
+        grab: GrabState,
+        cursor: Point,
+        engine: Arc<parking_lot::RwLock<TilingEngine>>,
+        backend: BackendHandle,
+    ) -> Self {
+        Self {
+            grab,
+            cursor,
+            reach: cursor,
+            engine,
+            backend,
+        }
+    }
+
+    fn merge(&mut self, next: &Self) -> bool {
+        if !same_grab(&self.grab, &next.grab) {
+            return false;
+        }
+        if let Some(origin) = grab_origin(&self.grab) {
+            if distance_squared(next.cursor, origin) > distance_squared(self.reach, origin) {
+                self.reach = next.cursor;
+            }
+        }
+        self.cursor = next.cursor;
+        true
+    }
+}
+
+fn grab_origin(grab: &GrabState) -> Option<Point> {
+    match grab {
+        GrabState::Move(g) => Some(g.initial_cursor),
+        GrabState::Resize(g) => Some(g.initial_cursor),
+        GrabState::ColumnReorder(g) => Some(g.initial_cursor),
+        GrabState::None => None,
+    }
+}
+
+fn distance_squared(a: Point, b: Point) -> f64 {
+    let dx = f64::from(a.x) - f64::from(b.x);
+    let dy = f64::from(a.y) - f64::from(b.y);
+    dx * dx + dy * dy
+}
+
+fn same_grab(a: &GrabState, b: &GrabState) -> bool {
+    match (a, b) {
+        (GrabState::Move(a), GrabState::Move(b)) => a.same_gesture(b),
+        (GrabState::Resize(a), GrabState::Resize(b)) => {
+            a.window_id == b.window_id
+                && a.edge == b.edge
+                && a.initial_cursor == b.initial_cursor
+                && a.initial_rect == b.initial_rect
+        }
+        (GrabState::ColumnReorder(a), GrabState::ColumnReorder(b)) => {
+            a.window_id == b.window_id
+                && a.source_col == b.source_col
+                && a.initial_cursor == b.initial_cursor
+        }
+        _ => false,
+    }
+}
+
+fn queue_grab_motion(motion: GrabMotion) {
+    crate::input::dispatch::send_coalesced(
+        crate::input::dispatch::Coalesce::Grab,
+        motion,
+        GrabMotion::merge,
+        |m: GrabMotion| {
+            process_grab(
+                m.grab,
+                WM_MOUSEMOVE,
+                m.cursor,
+                m.reach,
+                &m.engine,
+                &m.backend,
+            )
+        },
+    );
+}
+
 /// Slow layout/backend work never runs inside the global low-level callback.
+/// `reach` is the queued sample farthest from the grab's start (`cursor` itself for a single
+/// sample or a release); it only latches the tiled pull-out threshold.
 fn process_grab(
     grab: GrabState,
     msg: u32,
     cursor: Point,
+    reach: Point,
     engine: &Arc<parking_lot::RwLock<TilingEngine>>,
     backend: &BackendHandle,
 ) {
@@ -1239,7 +1353,11 @@ fn process_grab(
                 .iter()
                 .find(|(_, m)| m.bounds.contains_point(g.initial_cursor))
                 .map_or(1.0, |(_, m)| m.scale_factor);
-            let dragging = floating || g.tiled_drag_started(cursor, source_scale);
+            let dragging = floating || {
+                // A superseded motion sample may have crossed the threshold; it latches.
+                g.tiled_drag_started(reach, source_scale);
+                g.tiled_drag_started(cursor, source_scale)
+            };
             let mut pos = g.new_position(cursor);
             if msg == WM_MOUSEMOVE {
                 if !dragging {
@@ -1513,6 +1631,51 @@ mod motion_tests {
             state.finish_move(&queued);
             assert!(matches!(state.grab_for_cancel(), GrabState::None));
         }
+    }
+
+    #[test]
+    fn merged_grab_motion_keeps_the_latest_cursor_and_latches_the_farthest_reach() {
+        let engine = Arc::new(parking_lot::RwLock::new(TilingEngine::new(
+            Default::default(),
+        )));
+        let backend = BackendHandle::default_for_test();
+        let start = Point::new(500, 500);
+        let rect = Rect::new(400, 400, 300, 200);
+        let window = WindowId::new(1);
+        let grab = MoveGrab::new(window, start, rect.loc, rect.size, 0);
+        let motion = |grab: GrabState, x, y| {
+            GrabMotion::new(grab, Point::new(x, y), engine.clone(), backend.clone())
+        };
+        let mut pending = motion(GrabState::Move(grab.clone()), 510, 500);
+        // Past the 256 px pull-out threshold and nearly back, all while the queue was busy.
+        for (x, y) in [(800, 500), (600, 520), (505, 498)] {
+            assert!(pending.merge(&motion(GrabState::Move(grab.clone()), x, y)));
+        }
+        assert_eq!(pending.cursor, Point::new(505, 498));
+        assert_eq!(pending.reach, Point::new(800, 500));
+        // `process_grab` latches on the reach before the cursor, as the unmerged samples did.
+        assert!(!grab.has_drag_started());
+        assert!(!grab.clone().tiled_drag_started(pending.cursor, 1.0));
+        grab.tiled_drag_started(pending.reach, 1.0);
+        assert!(grab.tiled_drag_started(pending.cursor, 1.0));
+
+        // Another gesture never merges into it, even on the same window and position.
+        let other = MoveGrab::new(window, start, rect.loc, rect.size, 0);
+        assert!(!pending.merge(&motion(GrabState::Move(other), 900, 900)));
+        let edge = crate::input::grab::ResizeEdge::Right;
+        let resize = GrabState::Resize(ResizeGrab::new(window, edge, start, rect));
+        assert!(!pending.merge(&motion(resize.clone(), 900, 900)));
+        assert_eq!(pending.cursor, Point::new(505, 498));
+        // Resize and column-reorder previews only need the latest cursor.
+        let mut resizing = motion(resize.clone(), 520, 500);
+        assert!(resizing.merge(&motion(resize, 530, 505)));
+        assert_eq!(resizing.cursor, Point::new(530, 505));
+        let reorder = GrabState::ColumnReorder(ColumnReorderGrab::new(window, 2, start));
+        let mut reordering = motion(reorder.clone(), 520, 500);
+        assert!(reordering.merge(&motion(reorder, 540, 500)));
+        let moved = GrabState::ColumnReorder(ColumnReorderGrab::new(window, 3, start));
+        assert!(!reordering.merge(&motion(moved, 560, 500)));
+        assert_eq!(reordering.cursor, Point::new(540, 500));
     }
 
     #[test]
