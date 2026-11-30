@@ -229,12 +229,14 @@ fn balloon(title: &str, text: &str) {
         if pid != windows::Win32::System::Threading::GetCurrentProcessId() {
             return;
         }
+        let (info_flags, balloon_icon) = crate::branding::balloon_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO,
+            dwInfoFlags: info_flags,
+            hBalloonIcon: balloon_icon,
             ..Default::default()
         };
         for (dst, src) in nid.szInfoTitle[..63].iter_mut().zip(title.encode_utf16()) {

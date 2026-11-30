@@ -162,15 +162,9 @@ unsafe fn create_icon(
     let tip: Vec<u16> = "wiri - Tiling WM\0".encode_utf16().collect();
     nid.szTip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
 
-    // Use a default system icon
-    nid.hIcon = windows::Win32::UI::WindowsAndMessaging::LoadIconW(
-        None,
-        windows::Win32::UI::WindowsAndMessaging::IDI_APPLICATION,
-    )
-    .ok()
-    .unwrap_or_default();
-    if nid.hIcon.is_invalid() {
-        nid.hIcon = windows::Win32::UI::WindowsAndMessaging::HICON::default();
+    nid.hIcon = crate::branding::tray_icon();
+    if !nid.hIcon.is_invalid() {
+        nid.uFlags |= NIF_ICON;
     }
 
     if !Shell_NotifyIconW(NIM_ADD, &nid as *const _ as *const _).as_bool() {
@@ -509,7 +503,7 @@ impl TrayIcon {
             nid.hWnd = hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_INFO;
-            nid.dwInfoFlags = NIIF_INFO;
+            (nid.dwInfoFlags, nid.hBalloonIcon) = crate::branding::balloon_icon();
 
             // szInfoTitle (max 64 units including the null)
             let title_wide: Vec<u16> = title.encode_utf16().collect();

@@ -10,6 +10,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `wiri-ctl test-bindings` reports the chords Windows refused and includes the system error.
   The config decoder warns about accepted options that have no effect, and the config watcher
   uses locks that remain usable after a panic.
+- wiri has a logo: a strip of columns with the focused one in blue. `wiri.exe` and
+  `wiri-ctl.exe` embed it, so Explorer, the taskbar and Alt+Tab show it. The notification-area
+  icon, notifications and the quit dialog use it too. The tray previously had no icon at all.
+  The executables' version details now come from `Cargo.toml`.
 
 ## [0.1.2] — 2026-11-22
 

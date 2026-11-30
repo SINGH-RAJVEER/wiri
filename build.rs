@@ -41,6 +41,49 @@ fn main() {
         .unwrap_or(0);
     let (y, m, d) = days_to_ymd((secs / 86400) as i64);
     println!("cargo:rustc-env=WIRI_BUILD_DATE={:04}-{:02}-{:02}", y, m, d);
+
+    embed_resources();
+}
+
+/// Compile `resources/wiri.rc` (the logo and the version block) and link it into every binary.
+/// A toolchain without a resource compiler still builds; the executables then carry no icon
+/// and the tray falls back to the stock application icon.
+fn embed_resources() {
+    println!("cargo:rerun-if-changed=resources/wiri.rc");
+    println!("cargo:rerun-if-changed=resources/wiri.ico");
+
+    // The version block takes its numbers from Cargo.toml through a generated header.
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let part = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0)
+    };
+    let header = format!(
+        "#define WIRI_VERSION {},{},{},0\n#define WIRI_VERSION_STR \"{}\"\n",
+        part("CARGO_PKG_VERSION_MAJOR"),
+        part("CARGO_PKG_VERSION_MINOR"),
+        part("CARGO_PKG_VERSION_PATCH"),
+        std::env::var("CARGO_PKG_VERSION").unwrap_or_default(),
+    );
+    std::fs::write(out_dir.join("wiri_version.h"), header).expect("write wiri_version.h");
+
+    let include = [out_dir.as_os_str()];
+    match embed_resource::compile(
+        "resources/wiri.rc",
+        embed_resource::ParamsIncludeDirs(include),
+    ) {
+        embed_resource::CompilationResult::Ok | embed_resource::CompilationResult::NotWindows => {}
+        embed_resource::CompilationResult::NotAttempted(why) => {
+            println!(
+                "cargo:warning=wiri.rc not compiled ({why}); the executables will have no icon"
+            );
+        }
+        failed @ embed_resource::CompilationResult::Failed(_) => {
+            panic!("compiling resources/wiri.rc failed: {failed}");
+        }
+    }
 }
 
 /// Convert a Unix day count (days since 1970-01-01) to (year, month, day).

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="wiri-logo-title">
+  <title id="wiri-logo-title">wiri</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#232a35"/><stop offset="1" stop-color="#10141a"/></linearGradient>
+    <linearGradient id="focus" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#58a6ff"/><stop offset="1" stop-color="#2f81f7"/></linearGradient>
+    <clipPath id="clip"><rect x="8.00" y="8.00" width="240.00" height="240.00" rx="52.80" fill="#000"/></clipPath>
+  </defs>
+  <rect x="8.00" y="8.00" width="240.00" height="240.00" rx="52.80" fill="url(#plate)"/>
+  <g clip-path="url(#clip)">
+    <rect x="-64.00" y="44.00" width="122.40" height="132.00" rx="16.80" fill="#4a525d"/>
+    <rect x="82.40" y="44.00" width="91.20" height="132.00" rx="16.80" fill="url(#focus)"/>
+    <rect x="197.60" y="44.00" width="122.40" height="132.00" rx="16.80" fill="#4a525d"/>
+  </g>
+  <rect x="36.80" y="200.00" width="182.40" height="15.60" rx="7.80" fill="#343b45"/>
+  <rect x="82.40" y="200.00" width="91.20" height="15.60" rx="7.80" fill="#2f81f7"/>
+  <rect x="9.00" y="9.00" width="238.00" height="238.00" rx="51.80" fill="none" stroke="#3a424d" stroke-width="2.00"/>
+</svg>

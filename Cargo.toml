@@ -74,3 +74,6 @@ windows = { version = "0.58", features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
 ] }
+
+[build-dependencies]
+embed-resource = "3.0.12"

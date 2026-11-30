@@ -304,13 +304,31 @@ fn confirm_quit() -> bool {
         return false;
     }
     use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
+        MessageBoxIndirectW, MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_USERICON,
+        MB_YESNO, MSGBOXPARAMSW,
     };
+    let text = windows::core::w!("Quit wiri?");
+    let caption = windows::core::w!("wiri");
     unsafe {
+        // Show the logo in the dialog; without an icon resource, the stock question mark.
+        if crate::branding::large_icon().is_some() {
+            if let Ok(module) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) {
+                let params = MSGBOXPARAMSW {
+                    cbSize: std::mem::size_of::<MSGBOXPARAMSW>() as u32,
+                    hInstance: module.into(),
+                    lpszText: text,
+                    lpszCaption: caption,
+                    dwStyle: MB_YESNO | MB_USERICON | MB_SETFOREGROUND,
+                    lpszIcon: crate::branding::icon_resource(),
+                    ..Default::default()
+                };
+                return MessageBoxIndirectW(&params) == IDYES;
+            }
+        }
         MessageBoxW(
             None,
-            windows::core::w!("Quit wiri?"),
-            windows::core::w!("wiri"),
+            text,
+            caption,
             MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND,
         ) == IDYES
     }

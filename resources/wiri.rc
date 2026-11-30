@@ -1,15 +1,15 @@
-; wiri Windows Resource File
-;
-; Build:
-;   rc.exe /fo wiri.res resources/wiri.rc
-;   link adds the .res file at link time (see Cargo.toml / build.rs).
-;
-; The 32×32 .ico is the small/tray icon; Explorer scales the same .ico for
-; the taskbar (Windows picks the best embedded size automatically).
+// wiri Windows resource file, compiled and linked into wiri.exe and wiri-ctl.exe by build.rs.
+//
+// Icon 1 is the logo: Explorer, the taskbar and Alt+Tab take it from here, and the tray icon,
+// notifications and the quit dialog load it at run time (src/branding.rs).
+//
+// wiri_version.h is written by build.rs from the version in Cargo.toml.
+
+#include <winver.h>
+#include "wiri_version.h"
 
 1 ICON "wiri.ico"
 
-#define WIRI_VERSION 0,1,2
 #define WIRI_NAME "wiri"
 #define WIRI_DESCRIPTION "A scrollable-tiling window manager for Windows"
 
@@ -28,13 +28,12 @@ VS_VERSION_INFO VERSIONINFO
             BEGIN
                 VALUE "CompanyName", "wiri developers"
                 VALUE "FileDescription", WIRI_DESCRIPTION
-                VALUE "FileVersion", "0.1.2"
+                VALUE "FileVersion", WIRI_VERSION_STR
                 VALUE "InternalName", WIRI_NAME
                 VALUE "LegalCopyright", "Copyright (c) wiri developers"
-                VALUE "OriginalFilename", "wiri.exe"
                 VALUE "ProductName", WIRI_NAME
-                VALUE "ProductVersion", "0.1.2"
-                VALUE "Comments", "https://github.com/wiri-wm/wiri"
+                VALUE "ProductVersion", WIRI_VERSION_STR
+                VALUE "Comments", "https://github.com/jolionlands/wiri"
             END
         END
         BLOCK "VarFileInfo"

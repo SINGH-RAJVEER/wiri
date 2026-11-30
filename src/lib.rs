@@ -1,6 +1,7 @@
 pub mod a11y;
 pub mod animation;
 pub mod backend;
+pub mod branding;
 pub mod config;
 pub mod hooks;
 pub mod input;
