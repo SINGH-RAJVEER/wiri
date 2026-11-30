@@ -22,6 +22,7 @@ pub(crate) mod rule_scroll;
 pub(crate) mod scroll_emulation;
 pub mod snap_guide;
 pub mod system_actions;
+pub mod volume;
 pub mod touch;
 pub mod touchpad;
 pub mod touchpen;

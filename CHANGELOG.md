@@ -5,6 +5,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- `volume-up` and `volume-down` move 5% per press instead of 10%. Quick presses grow to 10%,
+  and a held key speeds up from fine steps to a fast sweep. Each change shows the Windows volume
+  flyout, which previously never appeared.
 - Horizontal scrolling keeps tiled windows clipped to their own display. The shipped profile
   animates horizontal movement for keyboard scrolling, focus reveals, and gesture settling.
 - `wiri-ctl test-bindings` reports the chords Windows refused and includes the system error.

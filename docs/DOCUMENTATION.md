@@ -471,7 +471,7 @@ see the full configuration in [default_config.kdl](../resources/default_config.k
 | Win+1–9 / Win+Tab | Focus a numbered workspace / the previous workspace |
 | Win+Space | Toggle the Start menu |
 | Win+F / Win+Shift+F | Maximize the column / toggle fullscreen |
-| Volume up / volume down / mute | Adjust Windows output volume by 10 percentage points or toggle mute |
+| Volume up / volume down / mute | Adjust Windows output volume by 5 percentage points per press (presses in quick succession grow to 10; a held key speeds up from fine steps to a fast sweep) or toggle mute, showing the Windows volume flyout |
 
 ### Mouse Bindings
 
