@@ -532,9 +532,26 @@ pub struct SkipFacts {
     /// The console window (or the terminal that hosts it) that wiri created
     /// for itself.
     pub own_console: bool,
+    /// The window belongs to `wiri-shell.exe`, wiri's status-bar companion (its
+    /// bars are app bars, and their class names are chosen by GPUI, not by us).
+    pub shell_companion: bool,
     pub width: u32,
     pub height: u32,
     pub class_name: String,
+}
+
+/// Executable file name of wiri's status-bar companion.  Its windows are never
+/// managed, whatever their styles or class names.
+pub const SHELL_COMPANION_EXE: &str = "wiri-shell.exe";
+
+/// Whether `file_name` (an executable's file name, not a path) is wiri-shell's.
+pub fn is_shell_companion_exe(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case(SHELL_COMPANION_EXE)
+}
+
+/// Whether process `pid` runs `wiri-shell.exe`.
+pub fn is_shell_companion_process(pid: u32) -> bool {
+    crate::backend::process_image_name(pid).is_some_and(|name| is_shell_companion_exe(&name))
 }
 
 /// Window classes that are never managed.  Compared case-insensitively.
@@ -579,6 +596,9 @@ pub fn classify_skip(f: &SkipFacts) -> Option<&'static str> {
     }
     if f.own_console {
         return Some("wiri's own console window");
+    }
+    if f.shell_companion {
+        return Some("belongs to wiri-shell");
     }
     if f.child {
         return Some("child window (not a top-level window)");
@@ -691,6 +711,7 @@ pub fn gather_skip_facts(hwnd: HWND) -> SkipFacts {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     let own_process = pid != 0 && pid == unsafe { GetCurrentProcessId() };
+    let shell_companion = !own_process && is_shell_companion_process(pid);
 
     let (width, height) = get_window_bounds(hwnd)
         .map(|b| (b.size.w, b.size.h))
@@ -710,6 +731,7 @@ pub fn gather_skip_facts(hwnd: HWND) -> SkipFacts {
         child,
         own_process,
         own_console: is_own_console_window(hwnd),
+        shell_companion,
         width,
         height,
         class_name,
@@ -1073,6 +1095,25 @@ mod tests {
         let mut f = normal_window();
         f.class_name = "CASCADIA_HOSTING_WINDOW_CLASS".to_string();
         assert_eq!(classify_skip(&f), None);
+    }
+
+    #[test]
+    fn shell_companion_windows_are_never_managed() {
+        // A GPUI bar with none of the styles that would skip it on their own.
+        let mut facts = normal_window();
+        facts.class_name = "Zed::Window".into();
+        facts.shell_companion = true;
+        assert!(classify_skip(&facts).is_some());
+        // Not even as an auto-floated dialog.
+        facts.owned_popup = true;
+        assert!(!should_auto_float(&facts));
+        // The process is recognized by its file name, whatever its case.
+        assert!(is_shell_companion_exe("wiri-shell.exe"));
+        assert!(is_shell_companion_exe("WIRI-Shell.EXE"));
+        assert!(!is_shell_companion_exe("wiri.exe"));
+        assert!(!is_shell_companion_exe("wiri-settings.exe"));
+        assert!(!is_shell_companion_exe("not-wiri-shell.exe"));
+        assert!(!is_shell_companion_exe("wiri-shell"));
     }
 
     #[test]

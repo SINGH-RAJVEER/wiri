@@ -649,9 +649,12 @@ async fn run() -> Result<()> {
         use wiri::backend::reconcile::{event_arms_reconcile, ReconcileSchedule};
         const EVENT_BURST: usize = 256;
         let mut schedule = ReconcileSchedule::starting(std::time::Instant::now());
+        // A burst of SPI_SETWORKAREA notifications becomes one refresh once it settles.
+        let mut work_areas = wiri::backend::work_area::WorkAreaDebounce::default();
         loop {
             let due = schedule.deadline();
             let display_due = handle_evt.display_change_deadline();
+            let work_area_due = work_areas.deadline();
             tokio::select! {
                 event = event_rx.recv() => {
                     let Some(event) = event else {
@@ -659,12 +662,18 @@ async fn run() -> Result<()> {
                         break;
                     };
                     let mut arms = event_arms_reconcile(&event);
+                    if matches!(event, BackendEvent::WorkAreaChanged) {
+                        work_areas.note(std::time::Instant::now());
+                    }
                     handle_backend_event(event, &handle_evt, &engine_clone, &ipc_server_events);
                     for _ in 1..EVENT_BURST {
                         let Ok(event) = event_rx.try_recv() else {
                             break;
                         };
                         arms |= event_arms_reconcile(&event);
+                        if matches!(event, BackendEvent::WorkAreaChanged) {
+                            work_areas.note(std::time::Instant::now());
+                        }
                         handle_backend_event(event, &handle_evt, &engine_clone, &ipc_server_events);
                     }
                     if arms {
@@ -688,6 +697,17 @@ async fn run() -> Result<()> {
                         sync_monitors_from_backend(&handle_evt, &engine_clone, &ipc_server_events);
                         handle_evt.finish_display_change(deadline);
                         wiri::ipc::notify_state_changed();
+                    }
+                }
+                _ = tokio::time::sleep_until(
+                    work_area_due.map(tokio::time::Instant::from_std)
+                        .unwrap_or_else(tokio::time::Instant::now),
+                ), if work_area_due.is_some() => {
+                    // A pending display change re-reads every monitor, work areas included.
+                    if work_areas.take_due(std::time::Instant::now())
+                        && handle_evt.display_change_deadline().is_none()
+                    {
+                        refresh_work_areas(&handle_evt, &engine_clone, &ipc_server_events);
                     }
                 }
             }
@@ -1496,6 +1516,36 @@ fn sync_monitors_from_backend(
     refresh_native_bounds_batch(handle, engine);
 }
 
+/// A burst of work-area notifications settled: re-read the monitors and lay out again the
+/// ones whose work area changed (see `wiri::backend::work_area`).  Lighter than
+/// [`sync_monitors_from_backend`]: no monitor is registered or removed, no applied geometry
+/// is thrown away, and the native geometry is not treated as provisional.
+fn refresh_work_areas(
+    handle: &BackendHandle,
+    engine: &Arc<RwLock<TilingEngine>>,
+    ipc_server: &Arc<IpcServer>,
+) {
+    use wiri::backend::work_area::WorkAreaUpdate;
+    wiri::backend::output_runtime::refresh(handle);
+    let live = handle.get_monitors();
+    let update = engine.write().update_work_areas(&live, handle);
+    match update {
+        WorkAreaUpdate::Unchanged => debug!("work areas: no change"),
+        WorkAreaUpdate::Updated(ids) => {
+            for monitor in live.into_iter().filter(|m| ids.contains(&m.id)) {
+                ipc_server.broadcast_event(IpcEvent::MonitorChanged {
+                    monitor_name: monitor.name,
+                });
+            }
+            wiri::ipc::notify_state_changed();
+        }
+        WorkAreaUpdate::NeedsDisplaySync => {
+            info!("work areas: a monitor changed more than its work area; full display refresh");
+            handle.send_event(BackendEvent::DisplaysChanged);
+        }
+    }
+}
+
 fn handle_backend_event(
     event: BackendEvent,
     handle: &wiri::backend::BackendHandle,
@@ -1516,7 +1566,8 @@ fn handle_backend_event(
         | BackendEvent::CbtDestroyWindow { .. }
         | BackendEvent::CbtActivate { .. }
         | BackendEvent::CbtMoveSize { .. }
-        | BackendEvent::CbtSetFocus { .. } => None,
+        | BackendEvent::CbtSetFocus { .. }
+        | BackendEvent::WorkAreaChanged => None,
         _ => Some(wiri::ipc::StateChangeGuard),
     };
     match event {
@@ -1583,6 +1634,8 @@ fn handle_backend_event(
         }
         // The backend task refreshes all monitors once the notifications settle.
         BackendEvent::DisplaysChanged => {}
+        // The backend task refreshes the work areas once the notifications settle.
+        BackendEvent::WorkAreaChanged => {}
         BackendEvent::ForegroundChanged { hwnd, stamp } => {
             let window_id = WindowId::new(hwnd);
             let was_managed = engine.read().tiled_windows().contains_key(&window_id);

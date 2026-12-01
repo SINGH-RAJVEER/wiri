@@ -5,6 +5,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Tiles follow work-area changes at once: an app bar appearing, moving or closing, or the
+  taskbar being hidden or set to auto-hide, re-lays out the affected monitors (previously
+  only a display change did). Windows of `wiri-shell.exe` are never managed.
 - `volume-up` and `volume-down` move 5% per press instead of 10%. Quick presses grow to 10%,
   and a held key speeds up from fine steps to a fast sweep. Each change shows the Windows volume
   flyout, which previously never appeared.
