@@ -78,7 +78,14 @@ impl TilingEngine {
         self.transitions.next = self.transitions.next.wrapping_add(1);
         let id = self.transitions.next;
         let windows = tiles.iter().map(|t| WindowId::new(t.source)).collect();
-        if !compositor::start(Scene { id, effect, tiles }) {
+        let depth = effect == Effect::Workspace
+            && self.active_workspace_config(output).effects.depth.motion();
+        if !compositor::start(Scene {
+            id,
+            effect,
+            tiles,
+            depth,
+        }) {
             return false;
         }
         self.transitions.active.insert(
@@ -138,6 +145,14 @@ impl TilingEngine {
     /// The old pixels are copied before SetWindowPos. The original independent
     /// resize/movement timeline continues to drive the real HWND under its cloak,
     /// preserving neighbour/camera motion and allowing the application to repaint.
+    /// A workspace slide is playing on `output`.
+    pub(super) fn workspace_slide_playing(&self, output: OutputId) -> bool {
+        self.transitions
+            .active
+            .values()
+            .any(|a| a.output == output && a.effect == Effect::Workspace)
+    }
+
     pub(super) fn begin_content_resize(&mut self, wid: WindowId, from: Rect, to: Rect) {
         if self.transitions.preparing
             || self.transitions.owns(wid)

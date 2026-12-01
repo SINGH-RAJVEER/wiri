@@ -11,6 +11,7 @@ pub mod logging;
 pub mod overlay;
 pub mod runtime;
 pub mod screenshot;
+pub mod settings;
 pub mod utils;
 pub mod window;
 

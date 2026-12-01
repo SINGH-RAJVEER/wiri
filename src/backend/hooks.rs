@@ -224,6 +224,7 @@ unsafe extern "system" fn winevent_proc(
             });
         }
         0x0003 => {
+            crate::backend::message_loop::settings_foreground_changed();
             // EVENT_SYSTEM_FOREGROUND. Preserve occurrence time before any other
             // work; callback delivery and the backend consumer can both lag.
             let stamp = ForegroundStamp::from_win_event(
@@ -277,6 +278,7 @@ unsafe extern "system" fn winevent_proc(
         0x8000 => {
             // EVENT_OBJECT_CREATE
             let info = WindowInfo::new(hwnd);
+            track_waiting_for_size(&info);
             backend.send_event(BackendEvent::WindowCreated {
                 hwnd: hwnd.0 as isize,
             });
@@ -288,6 +290,8 @@ unsafe extern "system" fn winevent_proc(
             // Prune LAST_LOCATION entry for closed windows (Bug #6)
             LAST_LOCATION.lock().remove(&hwnd_isize);
             SIZE_CLASS.lock().remove(&hwnd_isize);
+            OWN_FRAME.lock().remove(&hwnd_isize);
+            WAITING_FOR_SIZE.lock().remove(&hwnd_isize);
             // Also drop urgent flag — destroyed windows can't be flashing.
             URGENT_WINDOWS.lock().remove(&hwnd_isize);
             backend.send_event(BackendEvent::WindowDestroyed { hwnd: hwnd_isize });
@@ -308,12 +312,14 @@ unsafe extern "system" fn winevent_proc(
             let hwnd_isize = hwnd.0 as isize;
             super::hidden::acknowledge_show(hwnd_isize);
             let mut info = WindowInfo::new(hwnd);
+            track_waiting_for_size(&info);
             info.is_visible = true;
             backend.update_window(hwnd_isize, info);
             backend.send_event(BackendEvent::WindowShown { hwnd: hwnd_isize });
         }
         EVENT_OBJECT_HIDE => {
             // EVENT_OBJECT_HIDE
+            WAITING_FOR_SIZE.lock().remove(&(hwnd.0 as isize));
             if let Some(mut info) = backend.get_window(hwnd.0 as isize) {
                 info.is_visible = false;
                 backend.update_window(hwnd.0 as isize, info.clone());
@@ -340,13 +346,21 @@ unsafe extern "system" fn winevent_proc(
             // Fast-path: if wiri itself just moved this window, skip the layout handler.
             // This breaks SetWindowPos → LOCATIONCHANGE → apply_all ping-pong.
             if backend.is_self_applied_recent(hwnd_isize) {
+                // An application can still change its size class in the same moment (focus a
+                // window and press F11 at once): the echo says so when its class is not the
+                // one wiri asked for.
+                detect_size_class_change(&backend, hwnd, true);
                 return;
             }
 
             // A window that became maximized or as big as its monitor (or stopped being) on
             // its own is reported at once: the throttle below drops events, and the one that
             // is dropped can be the last of the burst.
-            detect_size_class_change(&backend, hwnd);
+            detect_size_class_change(&backend, hwnd, false);
+
+            // A window may be shown at zero size and set its first usable bounds later,
+            // without another SHOW or NAMECHANGE. The resize throttle must not drop that edge.
+            let size_ready = take_first_usable_size(hwnd);
 
             // Throttle: skip if we processed a location change for this
             // window in the last 200ms. These fire 100s of times per second
@@ -408,6 +422,9 @@ unsafe extern "system" fn winevent_proc(
                     backend.update_window(hwnd_isize, info);
                 }
             }
+            if size_ready {
+                backend.send_event(BackendEvent::WindowSizeReady { hwnd: hwnd_isize });
+            }
         }
         0x800C => {
             // EVENT_OBJECT_NAMECHANGE
@@ -420,6 +437,7 @@ unsafe extern "system" fn winevent_proc(
             let hwnd_isize = hwnd.0 as isize;
             if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() } {
                 let info = WindowInfo::new(hwnd);
+                track_waiting_for_size(&info);
                 backend.update_window(hwnd_isize, info);
                 backend.send_event(BackendEvent::WindowTitleChanged { hwnd: hwnd_isize });
                 backend.send_event(BackendEvent::WindowShown { hwnd: hwnd_isize });
@@ -432,6 +450,30 @@ unsafe extern "system" fn winevent_proc(
 use crate::utils::Rect as UtilRect;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+
+/// Visible windows last observed before they had a usable native rectangle.
+static WAITING_FOR_SIZE: LazyLock<Mutex<HashSet<isize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn track_waiting_for_size(info: &WindowInfo) {
+    let mut waiting = WAITING_FOR_SIZE.lock();
+    if info.is_visible && !crate::window::has_tileable_area(info.bounds.size.w, info.bounds.size.h)
+    {
+        waiting.insert(info.hwnd);
+    } else {
+        waiting.remove(&info.hwnd);
+    }
+}
+
+fn take_first_usable_size(hwnd: HWND) -> bool {
+    let id = hwnd.0 as isize;
+    let mut waiting = WAITING_FOR_SIZE.lock();
+    waiting.contains(&id)
+        && crate::window::get_window_bounds(hwnd)
+            .is_some_and(|bounds| crate::window::has_tileable_area(bounds.size.w, bounds.size.h))
+        && waiting.remove(&id)
+}
+
 /// Per-window location throttle state: (last_processed_time, last_known_rect)
 static LAST_LOCATION: LazyLock<Mutex<HashMap<isize, (std::time::Instant, UtilRect)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -448,6 +490,32 @@ struct SizeClass {
 /// The size class last seen of each window the engine tracks.
 static SIZE_CLASS: LazyLock<Mutex<HashMap<isize, SizeClass>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The frame wiri last asked each window to take (see `place_window_frame`).  An echo of wiri's
+/// own move is told apart by it from an application that changed its size in the same moment.
+static OWN_FRAME: LazyLock<Mutex<HashMap<isize, UtilRect>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Remember the frame wiri asks `hwnd` to take; called before the move is made.
+pub(crate) fn note_own_frame(hwnd: isize, frame: UtilRect) {
+    OWN_FRAME.lock().insert(hwnd, frame);
+}
+
+/// True when the frame rectangle `frame` (with its invisible borders) reaches every edge of
+/// `monitor`: what wiri asks for when it makes a window fullscreen or fills a monitor whose
+/// taskbar hides itself.
+fn frame_contains_monitor(frame: UtilRect, monitor: UtilRect) -> bool {
+    frame.loc.x <= monitor.loc.x + COVER_TOLERANCE_PX
+        && frame.loc.y <= monitor.loc.y + COVER_TOLERANCE_PX
+        && frame.right() >= monitor.right() - COVER_TOLERANCE_PX
+        && frame.bottom() >= monitor.bottom() - COVER_TOLERANCE_PX
+}
+
+/// An echo of wiri's own move whose size class is not the one wiri asked for: the application
+/// went fullscreen or maximized itself in the same moment.  wiri never maximizes natively.
+fn application_changed_size_class(now: SizeClass, own_frame_covers: bool) -> bool {
+    now.zoomed || now.covers_monitor != own_frame_covers
+}
 
 /// How far (in pixels) the edges of a window may be from the edges of its monitor for the window
 /// to count as covering it: the frames of some applications are a pixel off.
@@ -466,36 +534,63 @@ pub fn covers_monitor(frame: UtilRect, monitor: UtilRect) -> bool {
 /// Look at a window the engine tracks after a location change and send
 /// `BackendEvent::WindowSizeClassChanged` when its size class differs from the one seen last.
 /// A window seen for the first time that is nothing special sends nothing.
-fn detect_size_class_change(backend: &BackendHandle, hwnd: HWND) {
+///
+/// `own_echo`: the change follows a move wiri just made.  The class wiri asked for is then
+/// learned without a report (the cache stays true to the window, so a fullscreen wiri made is
+/// known as covering its monitor); a class it did not ask for is reported as usual.
+fn detect_size_class_change(backend: &BackendHandle, hwnd: HWND, own_echo: bool) {
     let hwnd_isize = hwnd.0 as isize;
     let Some(info) = backend.get_window(hwnd_isize) else {
         return; // not a window wiri tracks
     };
     let zoomed = unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() };
-    let covers = match info.get_dwm_bounds() {
-        Some(frame) => backend
-            .monitor_for_window(hwnd_isize)
-            .and_then(|id| backend.get_monitor(id))
-            .map_or(false, |monitor| covers_monitor(frame, monitor.bounds)),
-        None => false,
+    let monitor = backend
+        .monitor_for_window(hwnd_isize)
+        .and_then(|id| backend.get_monitor(id))
+        .map(|monitor| monitor.bounds);
+    let covers = match (info.get_dwm_bounds(), monitor) {
+        (Some(frame), Some(bounds)) => covers_monitor(frame, bounds),
+        _ => false,
     };
-    let now = SizeClass {
-        zoomed,
-        covers_monitor: covers,
+    let own_frame_covers = if own_echo {
+        match (OWN_FRAME.lock().get(&hwnd_isize).copied(), monitor) {
+            (Some(frame), Some(bounds)) => Some(frame_contains_monitor(frame, bounds)),
+            // Nothing to compare the echo with: leave it alone, as before.
+            _ => return,
+        }
+    } else {
+        None
     };
     let changed = {
         let mut seen = SIZE_CLASS.lock();
-        let previous = seen.insert(hwnd_isize, now);
-        match previous {
-            Some(previous) => previous != now,
-            None => zoomed || covers,
-        }
-    };
-    if changed {
-        backend.send_event(BackendEvent::WindowSizeClassChanged {
-            hwnd: hwnd_isize,
+        // Windows may temporarily size a tiled app to the entire display while the
+        // shell is repositioning windows. Keep the prior coverage through that burst.
+        let covers = if backend.display_change_deadline().is_some() {
+            seen.get(&hwnd_isize)
+                .is_some_and(|prior| prior.covers_monitor)
+        } else {
+            covers
+        };
+        let now = SizeClass {
             zoomed,
             covers_monitor: covers,
+        };
+        if own_frame_covers.is_some_and(|own| !application_changed_size_class(now, own)) {
+            seen.insert(hwnd_isize, now);
+            return;
+        }
+        let previous = seen.insert(hwnd_isize, now);
+        let changed = match previous {
+            Some(previous) => previous != now,
+            None => zoomed || covers,
+        };
+        changed.then_some(now)
+    };
+    if let Some(now) = changed {
+        backend.send_event(BackendEvent::WindowSizeClassChanged {
+            hwnd: hwnd_isize,
+            zoomed: now.zoomed,
+            covers_monitor: now.covers_monitor,
         });
     }
 }
@@ -567,6 +662,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_echo_of_wiris_own_move_reports_only_a_size_class_wiri_did_not_ask_for() {
+        let monitor = UtilRect::new(0, 0, 1024, 768);
+        let tile = UtilRect::new(7, 7, 520, 706);
+        let plain = SizeClass {
+            zoomed: false,
+            covers_monitor: false,
+        };
+        let covering = SizeClass {
+            zoomed: false,
+            covers_monitor: true,
+        };
+        // wiri moved a tile and the window is a tile: its own doing.
+        assert!(!application_changed_size_class(
+            plain,
+            frame_contains_monitor(tile, monitor)
+        ));
+        // wiri moved a tile but the window covers the monitor: the application went
+        // fullscreen in the same moment (focus a window, press F11 at once). This echo used
+        // to be dropped, and the next layout put the window back on its tile.
+        assert!(application_changed_size_class(
+            covering,
+            frame_contains_monitor(tile, monitor)
+        ));
+        // wiri made it fullscreen: covering is its own doing.
+        assert!(!application_changed_size_class(
+            covering,
+            frame_contains_monitor(monitor, monitor)
+        ));
+        // wiri moved a fullscreen window with its slot, half off the monitor.
+        let slot = UtilRect::new(-510, 0, 1024, 768);
+        assert!(!application_changed_size_class(
+            plain,
+            frame_contains_monitor(slot, monitor)
+        ));
+        // A native maximize is never wiri's doing.
+        let zoomed = SizeClass {
+            zoomed: true,
+            covers_monitor: false,
+        };
+        assert!(application_changed_size_class(zoomed, false));
+    }
+
+    #[test]
+    fn a_frame_with_its_invisible_borders_still_contains_the_monitor() {
+        let monitor = UtilRect::new(0, 0, 1024, 768);
+        // Filling a monitor whose taskbar hides itself: the work area is the monitor, and the
+        // frame wiri asks for adds the invisible borders.
+        assert!(frame_contains_monitor(
+            UtilRect::new(-7, 0, 1038, 775),
+            monitor
+        ));
+        assert!(!frame_contains_monitor(
+            UtilRect::new(0, 0, 1024, 728),
+            monitor
+        ));
+    }
+
+    #[test]
     fn set_urgent_updates_the_shared_registry() {
         let hwnd = -73_900_001;
         clear_urgent(hwnd);
@@ -614,41 +767,9 @@ pub fn clear_backend() {
     *BACKEND_STORAGE.lock() = None;
 }
 
-/// Re-enumerate displays and emit `MonitorConnected` events for each detected
-/// monitor. Called from the hotkey-window message loop when WM_DISPLAYCHANGE
-/// fires. The main event handler diffs the result against the engine's
-/// registered monitors and adds/removes as needed.
+/// Record the display change before any subsequent window rectangles are interpreted.
 pub fn notify_display_change() {
-    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC};
-
-    // Snapshot current monitors via EnumDisplayMonitors; each hit emits an event
-    // through the BackendHandle. We don't try to detect which monitor went away
-    // here — the main handler does a diff against the engine's registered set.
-    unsafe extern "system" fn enum_proc(
-        hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
-        _hdc: HDC,
-        _rect: *mut RECT,
-        _lparam: LPARAM,
-    ) -> BOOL {
-        if let Some(info) = super::MonitorInfo::from_hmonitor(hmonitor) {
-            if let Some(backend) = BACKEND_STORAGE.lock().as_ref() {
-                backend.send_event(BackendEvent::MonitorConnected {
-                    id: info.id.as_u64(),
-                });
-            }
-        }
-        BOOL(1)
-    }
-
-    unsafe {
-        let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_proc), LPARAM(0));
-    }
-
-    // Also fire a synthetic MonitorDisconnected so the main handler runs its
-    // diff pass and unregisters any monitors that vanished. The event handler
-    // ignores the `id` field on Disconnected (it diffs the full set).
     if let Some(backend) = BACKEND_STORAGE.lock().as_ref() {
-        backend.send_event(BackendEvent::MonitorDisconnected { id: 0 });
+        backend.send_event(BackendEvent::DisplaysChanged);
     }
 }

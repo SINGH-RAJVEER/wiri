@@ -14,6 +14,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `wiri-ctl.exe` embed it, so Explorer, the taskbar and Alt+Tab show it. The notification-area
   icon, notifications and the quit dialog use it too. The tray previously had no icon at all.
   The executables' version details now come from `Cargo.toml`.
+- Merged upstream 0.2.0 changes, including native Settings, Windows setup,
+  the shortcut guide, and optional overview wallpaper.
 
 ## [0.1.2] — 2026-11-22
 

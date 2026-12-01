@@ -24,6 +24,7 @@ const ID_TRAY_ABOUT: usize = 1005;
 const ID_TRAY_FOCUS_PREV: usize = 1006;
 const ID_TRAY_SCREENSHOT: usize = 1007;
 const ID_TRAY_CAPTURE_WINDOW: usize = 1008;
+const ID_TRAY_SETTINGS: usize = 1009;
 
 /// Wakes whoever polls [`TrayIcon::try_recv_action`] (the daemon's main loop): a tray click is
 /// the only thing that puts an action in the channel, so the poller sleeps until this fires
@@ -45,6 +46,8 @@ fn send_action(tx: &mpsc::Sender<TrayAction>, action: TrayAction) {
 /// Actions that the tray icon can trigger
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
+    /// Open the matching on-demand settings companion.
+    Settings,
     /// Show/hide all wiri-managed windows (toggle).
     ShowHide,
     /// Reload the on-disk configuration file.
@@ -159,7 +162,7 @@ unsafe fn create_icon(
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    let tip: Vec<u16> = "wiri - Tiling WM\0".encode_utf16().collect();
+    let tip: Vec<u16> = "Wiri\0".encode_utf16().collect();
     nid.szTip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
 
     nid.hIcon = crate::branding::tray_icon();
@@ -286,8 +289,8 @@ impl TrayIcon {
             WM_TRAYICON => {
                 let event = lparam.0 as u32;
                 // WM_RBUTTONUP (0x205): show context menu.
-                // WM_LBUTTONUP (0x202): single left click → focus the most
-                //   recently focused tile (matches what most WM trays do).
+                // WM_LBUTTONUP (0x202): open settings. Focus previous remains
+                // available in the context menu.
                 if event == 0x205 {
                     Self::show_context_menu(hwnd);
                 } else if event == 0x202 {
@@ -297,7 +300,7 @@ impl TrayIcon {
                     ) as *mut mpsc::Sender<TrayAction>;
                     if !tx_ptr.is_null() {
                         let tx = &*tx_ptr;
-                        send_action(tx, TrayAction::FocusPrevious);
+                        send_action(tx, TrayAction::Settings);
                     }
                 }
                 LRESULT(0)
@@ -312,6 +315,7 @@ impl TrayIcon {
                 if !tx_ptr.is_null() {
                     let tx = &*tx_ptr;
                     match cmd_id {
+                        ID_TRAY_SETTINGS => send_action(tx, TrayAction::Settings),
                         ID_TRAY_SHOW_HIDE => {
                             send_action(tx, TrayAction::ShowHide);
                         }
@@ -357,6 +361,41 @@ impl TrayIcon {
         }
     }
 
+    /// Let the context menu follow Windows' app theme, so it is dark in dark mode.
+    /// Win32 menus only do that when the process opts in through uxtheme's unnamed
+    /// exports: 135 SetPreferredAppMode, 133 AllowDarkModeForWindow, 104
+    /// RefreshImmersiveColorPolicyState and 136 FlushMenuThemes (Windows 10 1903 and
+    /// later).  Where one is missing the lookup fails and the menu stays light.
+    unsafe fn follow_app_theme(hwnd: HWND) {
+        use windows::core::{w, PCSTR};
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+        let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return;
+        };
+        let export = |ordinal: usize| GetProcAddress(uxtheme, PCSTR(ordinal as *const u8));
+        if let Some(f) = export(135) {
+            // 1 = AllowDark: menus follow the "app mode" choice in Windows Settings.
+            let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+                std::mem::transmute(f);
+            set_preferred_app_mode(1);
+        }
+        if let Some(f) = export(133) {
+            let allow_dark_mode_for_window: unsafe extern "system" fn(HWND, BOOL) -> BOOL =
+                std::mem::transmute(f);
+            let _ = allow_dark_mode_for_window(hwnd, true.into());
+        }
+        for ordinal in [104, 136] {
+            if let Some(f) = export(ordinal) {
+                let refresh: unsafe extern "system" fn() = std::mem::transmute(f);
+                refresh();
+            }
+        }
+    }
+
     fn show_context_menu(hwnd: HWND) {
         unsafe {
             let hmenu = match CreatePopupMenu() {
@@ -370,14 +409,24 @@ impl TrayIcon {
             // Build all menu strings as null-terminated UTF-16. Storing in
             // locals keeps the wide strings alive for the duration of the
             // AppendMenuW calls.
-            let focus_prev: Vec<u16> = "Focus Last Tile\0".encode_utf16().collect();
-            let show_hide_text: Vec<u16> = "Show/Hide\0".encode_utf16().collect();
+            let focus_prev: Vec<u16> = "Focus previous window\0".encode_utf16().collect();
+            let show_hide_text: Vec<u16> = "Show or hide tiled windows\0".encode_utf16().collect();
             let screenshot_text: Vec<u16> = "Take screenshot\0".encode_utf16().collect();
             let capture_window_text: Vec<u16> = "Capture focused window\0".encode_utf16().collect();
-            let reload_text: Vec<u16> = "Reload Config\0".encode_utf16().collect();
-            let open_dir_text: Vec<u16> = "Open Config Folder…\0".encode_utf16().collect();
-            let about_text: Vec<u16> = "About wiri…\0".encode_utf16().collect();
-            let quit_text: Vec<u16> = "Quit\0".encode_utf16().collect();
+            let reload_text: Vec<u16> = "Reload config\0".encode_utf16().collect();
+            let open_dir_text: Vec<u16> = "Open config folder\0".encode_utf16().collect();
+            let about_text: Vec<u16> = "About Wiri\0".encode_utf16().collect();
+            let quit_text: Vec<u16> = "Quit Wiri\0".encode_utf16().collect();
+
+            let settings_text: Vec<u16> = "Settings\0".encode_utf16().collect();
+            AppendMenuW(
+                hmenu,
+                MF_STRING,
+                ID_TRAY_SETTINGS,
+                PCWSTR(settings_text.as_ptr()),
+            )
+            .ok();
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()).ok();
 
             AppendMenuW(
                 hmenu,
@@ -428,6 +477,8 @@ impl TrayIcon {
 
             let mut pt = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut pt);
+            // Follow the current Windows app theme (dark or light) every time it opens.
+            Self::follow_app_theme(hwnd);
 
             // Set foreground window so the menu dismisses properly
             let _ = SetForegroundWindow(hwnd);
@@ -446,7 +497,7 @@ impl TrayIcon {
     }
 
     /// Open the wiri config folder in Explorer, creating it if missing.
-    /// Used by the tray menu's "Open Config Folder…" item.
+    /// Used by the tray menu's "Open config folder" item.
     pub fn open_config_folder() -> Result<()> {
         let dir = crate::config::default_config_dir()
             .ok_or_else(|| anyhow::anyhow!("APPDATA environment variable not set"))?;

@@ -144,6 +144,7 @@ mod tests {
             assert!(!cfg.binds.hotkeys.is_empty(), "{}: no binds parsed", label);
         }
         for bind in &cfg.binds.hotkeys {
+            // A key, or a pointer trigger (WheelScrollDown, MouseMiddle, ...).
             assert!(
                 bind.vk_code().is_some()
                     || crate::input::pointer::parse_trigger(&bind.key).is_some(),

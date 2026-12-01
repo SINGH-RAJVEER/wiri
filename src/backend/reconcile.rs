@@ -73,13 +73,13 @@ pub fn event_arms_reconcile(event: &BackendEvent) -> bool {
         BackendEvent::WindowCreated { .. }
             | BackendEvent::WindowDestroyed { .. }
             | BackendEvent::WindowShown { .. }
+            | BackendEvent::WindowSizeReady { .. }
             | BackendEvent::WindowHidden { .. }
             | BackendEvent::WindowMinimized { .. }
             | BackendEvent::WindowRestored { .. }
             | BackendEvent::WindowPlacementPending
             | BackendEvent::ForegroundChanged { .. }
-            | BackendEvent::MonitorConnected { .. }
-            | BackendEvent::MonitorDisconnected { .. }
+            | BackendEvent::DisplaysChanged
     )
 }
 
@@ -202,8 +202,7 @@ mod tests {
             BackendEvent::WindowRestored { hwnd: 1 },
             BackendEvent::WindowPlacementPending,
             BackendEvent::ForegroundChanged { hwnd: 1, stamp },
-            BackendEvent::MonitorConnected { id: 1 },
-            BackendEvent::MonitorDisconnected { id: 1 },
+            BackendEvent::DisplaysChanged,
         ] {
             assert!(event_arms_reconcile(&event), "{event:?}");
         }
