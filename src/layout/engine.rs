@@ -84,6 +84,7 @@ mod transitions;
 // wiri extension `unified-grid`: one shared horizontal camera per monitor, the
 // x-matched vertical moves and the diagonal grid actions.
 mod unified_grid;
+mod work_area;
 
 // ---------------------------------------------------------------------------
 // Per-window applied-state cache
@@ -244,11 +245,13 @@ pub fn query_foreground() -> Option<ForegroundWindow> {
         Some(ForegroundWindow {
             hwnd: fg.0 as isize,
             root_owner: root_owner_of(fg.0 as isize),
+            // wiri-shell's bars count as the taskbar does.
             ignorable: own
                 || matches!(
                     class.as_str(),
                     "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                ),
+                )
+                || crate::window::is_shell_companion_process(pid),
         })
     }
 }

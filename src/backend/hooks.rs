@@ -801,3 +801,10 @@ pub fn notify_display_change() {
         backend.send_event(BackendEvent::DisplaysChanged);
     }
 }
+
+/// A work area changed (`SPI_SETWORKAREA`).  The backend task coalesces bursts.
+pub fn notify_work_area_change() {
+    if let Some(backend) = BACKEND_STORAGE.lock().as_ref() {
+        backend.send_event(BackendEvent::WorkAreaChanged);
+    }
+}

@@ -14,6 +14,7 @@ pub mod output_runtime;
 pub mod outputs;
 pub mod reconcile;
 pub mod taskbar;
+pub mod work_area;
 
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
@@ -480,6 +481,10 @@ pub enum BackendEvent {
         hwnd: isize,
     },
     DisplaysChanged,
+    /// A monitor's work area changed without a display change (an app bar registered,
+    /// moved or went away; the taskbar was hidden, shown or set to auto-hide):
+    /// `WM_SETTINGCHANGE` with `SPI_SETWORKAREA`.
+    WorkAreaChanged,
     ForegroundChanged {
         hwnd: isize,
         stamp: ForegroundStamp,
@@ -635,6 +640,37 @@ pub(crate) fn live_window_bounds(hwnd: HWND) -> Rect {
     get_dwm_window_bounds(hwnd)
         .or_else(|| crate::window::get_window_bounds(hwnd))
         .unwrap_or_default()
+}
+
+/// The executable file name (`firefox.exe`) of process `pid`, through
+/// `QueryFullProcessImageNameW`.  `None` for PID 0 or when the process cannot be opened.
+pub fn process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut size = buf.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if result.is_err() {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]);
+        std::path::Path::new(&path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+    }
 }
 
 pub(crate) fn get_dwm_window_bounds(hwnd: HWND) -> Option<Rect> {
@@ -1590,32 +1626,7 @@ impl BackendHandle {
     /// window rules match it with and without the extension.
     /// Returns None on failure or for PID 0.
     pub fn process_name_for_pid(&self, pid: u32) -> Option<String> {
-        if pid == 0 {
-            return None;
-        }
-        unsafe {
-            use windows::Win32::System::Threading::{
-                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-                PROCESS_QUERY_LIMITED_INFORMATION,
-            };
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut buf = [0u16; 260];
-            let mut size = buf.len() as u32;
-            let result = QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                windows::core::PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            );
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
-            if result.is_err() {
-                return None;
-            }
-            let path = String::from_utf16_lossy(&buf[..size as usize]);
-            std::path::Path::new(&path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-        }
+        process_image_name(pid)
     }
 
     /// The AppUserModelID of the window (`Microsoft.WindowsTerminal_8wekyb3d8bbwe!App`),

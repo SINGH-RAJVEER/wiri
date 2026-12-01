@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
     GetMessageW, GetPhysicalCursorPos, PostQuitMessage, PostThreadMessageW, RegisterClassW,
     ShowWindow, TranslateMessage, SW_MINIMIZE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_USER, WNDCLASSW, WNDCLASS_STYLES,
+    WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_USER, WNDCLASSW, WNDCLASS_STYLES,
 };
 
 use super::BackendHandle;
@@ -1060,6 +1060,13 @@ impl MessageLoop {
                 crate::backend::hooks::notify_display_change();
                 crate::input::hot_corner::display_changed();
                 LRESULT(0)
+            }
+            // Broadcast to top-level windows only; this hidden window is one (it is not
+            // HWND_MESSAGE).  App bars (wiri-shell) and the taskbar changing its
+            // auto-hide or visibility send it, often several in a row.
+            WM_SETTINGCHANGE if crate::backend::work_area::is_work_area_change(wparam.0) => {
+                crate::backend::hooks::notify_work_area_change();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
