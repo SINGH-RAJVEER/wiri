@@ -42,3 +42,6 @@ link.bat
 
 # Demo-video recording staging (scripts/demo/record-demo.ps1): raw takes, logs, frames
 /.demo/
+
+# wiri-shell has its own Cargo workspace and target directory
+/shell/target
