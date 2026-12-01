@@ -1,0 +1,21 @@
+# wiri-shell: user-facing bars, menus and widgets, run as a separate process that
+# talks to the wiri daemon over its named-pipe IPC (docs/IPC_PROTOCOL.md).
+#
+# Its own Cargo workspace, so the daemon's build, lockfile and CI are untouched.
+[workspace]
+resolver = "2"
+members = ["core", "bar"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+async-channel = "2.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wiri-shell-core = { path = "core" }
