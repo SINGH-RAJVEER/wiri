@@ -474,7 +474,7 @@ fn perform_swipe(
     engine: &RwLock<TilingEngine>,
     backend: &BackendHandle,
     swipe: Swipe,
-    open_start: impl FnOnce(),
+    toggle_start: impl FnOnce(),
 ) {
     let _state_changed = crate::ipc::StateChangeGuard;
     let mut engine = engine.write();
@@ -484,9 +484,14 @@ fn perform_swipe(
             return;
         }
         Swipe::Start => {
-            engine.dismiss_overview(backend);
-            drop(engine);
-            open_start();
+            // In the overview, swiping down lands on the selected app, as Enter does.
+            // Elsewhere it opens Start, and closes it again when it is already open.
+            if engine.is_overview() {
+                engine.overview_select(backend);
+            } else {
+                drop(engine);
+                toggle_start();
+            }
             return;
         }
         _ => {}
@@ -533,8 +538,8 @@ fn cursor_position() -> Option<crate::utils::Point> {
     }
 }
 
-fn open_start_menu() {
-    if let Err(error) = super::windows_start::open() {
+fn toggle_start_menu() {
+    if let Err(error) = super::windows_start::toggle() {
         tracing::warn!("{error}");
     }
 }
@@ -700,7 +705,7 @@ unsafe fn receive_bytes(bytes: &[u8]) {
                         });
                         if let Some((engine, backend)) = service {
                             tracing::debug!(?swipe, "Precision touchpad swipe recognized");
-                            perform_swipe(&engine, &backend, swipe, open_start_menu);
+                            perform_swipe(&engine, &backend, swipe, toggle_start_menu);
                         }
                     }));
                 }
@@ -786,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_swipe_opens_and_start_swipe_dismisses_overview_before_opening_start() {
+    fn overview_swipe_opens_and_start_swipe_toggles_start_or_accepts_the_overview() {
         use crate::layout::Monitor;
         use crate::overlay::MockThumbnailOverview;
         use crate::utils::{OutputId, Rect};
@@ -806,12 +811,14 @@ mod tests {
         e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
         let engine = RwLock::new(e);
         let backend = BackendHandle::default_for_test();
-        let mut start_opens = 0;
-        let mut open_start = || {
+        let mut start_toggles = 0;
+        let mut toggle_start = || {
             assert!(!engine.read().is_overview());
-            start_opens += 1;
+            start_toggles += 1;
         };
-        perform_swipe(&engine, &backend, Swipe::Start, &mut open_start);
+        perform_swipe(&engine, &backend, Swipe::Start, &mut toggle_start);
+        perform_swipe(&engine, &backend, Swipe::Start, &mut toggle_start);
+        assert_eq!(start_toggles, 2);
         assert_eq!((sink.enter_calls(), sink.exit_calls()), (0, 0));
         perform_swipe(&engine, &backend, Swipe::Overview, || unreachable!());
         perform_swipe(&engine, &backend, Swipe::Overview, || unreachable!());
@@ -820,10 +827,10 @@ mod tests {
             .write()
             .tick_animations_with_backend(60_000, &backend);
         assert!(engine.read().is_overview());
-        perform_swipe(&engine, &backend, Swipe::Start, &mut open_start);
+        // Swiping down in the overview closes it on the selection and leaves Start alone.
+        perform_swipe(&engine, &backend, Swipe::Start, || unreachable!());
         assert!(!engine.read().is_overview());
         assert_eq!(sink.exit_calls(), 1);
-        assert_eq!(start_opens, 2);
     }
     #[test]
     fn three_finger_swipes_move_the_overview_selection_in_every_direction() {

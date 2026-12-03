@@ -446,7 +446,8 @@ left or right for the column on the right or left. Swipe up or down for the wind
 in the same column, and past the end of the column for the workspace below or above. Press Enter to
 open the selected window.
 
-Swipe up with four fingers to open Wiri's overview, or down to open the Start menu.
+Swipe up with four fingers to open Wiri's overview, or down to open the Start menu. Swiping down
+again closes Start; in the overview, swiping down closes it on the selected app, as Enter does.
 With the default bindings, Win+Space toggles Start. A tap of Win alone has no effect.
 On supported Windows 11 builds, Wiri temporarily takes over three-finger swipes and four-finger vertical
 swipes, then restores the previous settings on quit. Four-finger horizontal swipes use their
