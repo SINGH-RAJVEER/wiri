@@ -773,3 +773,9 @@ What the table does and does not say:
 
 
 
+
+## Resource profiling on Windows 11
+
+The [December 2026 ROG Zephyrus G16 report](perf/2026-12-04-ga605wv/README.md)
+includes the machine configuration, 13 workload scenarios, and raw CPU, memory,
+GPU, I/O and socket readings.
