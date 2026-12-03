@@ -32,6 +32,8 @@ mod overview_decode;
 mod recent_windows_decode;
 mod rule_effects_decode;
 mod rule_policy;
+#[path = "decode/shell_decode.rs"]
+mod shell_decode;
 #[cfg(test)]
 mod spacing_parity_tests;
 
@@ -319,6 +321,7 @@ const TOP_LEVEL: &[&str] = &[
     "spawn-at-startup",
     "spawn-sh-at-startup",
     "accessibility",
+    "shell",
     "include",
 ];
 
@@ -1150,6 +1153,7 @@ impl Decoder {
                     }
                 }
                 "overview" => self.decode_overview(node, &mut cfg.overview),
+                "shell" => self.decode_shell(node, &mut cfg.shell),
                 "accessibility" => self.decode_accessibility(node, cfg),
                 "debug" => self.decode_debug(node, cfg),
                 "include" => self.decode_include(node, cfg),

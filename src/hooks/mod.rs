@@ -1,4 +1,5 @@
 pub mod environment;
+pub mod shell_supervisor;
 pub mod spawner;
 pub mod startup;
 pub mod switch_events;

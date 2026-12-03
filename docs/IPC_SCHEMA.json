@@ -1351,13 +1351,20 @@
           "type": "object",
           "required": ["type"],
           "properties": { "type": { "const": "version" } }
+        },
+
+        {
+          "description": "The shell { } section in use (read-only). result is {\"config\": ShellConfig}, the data of shell_config_changed.",
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "shell_config" } }
         }
 
       ]
     },
 
     "IpcEvent": {
-      "description": "Any event emitted by the wiri daemon to active subscribe_events subscribers. A new subscriber is first told the state: workspaces_changed, windows_changed, overview_opened_or_closed, keyboard_layouts_changed and config_loaded, in that order (niri's event stream), then what changes.",
+      "description": "Any event emitted by the wiri daemon to active subscribe_events subscribers. A new subscriber is first told the state: workspaces_changed, windows_changed, overview_opened_or_closed, keyboard_layouts_changed, config_loaded and shell_config_changed, in that order (niri's event stream, then wiri-shell's section), then what changes.",
       "oneOf": [
         {"type":"object","required":["type","data"],"properties":{"type":{"const":"window_focus_timestamp_changed"},"data":{"type":"object","required":["id","focus_timestamp"],"properties":{"id":{"type":"integer","minimum":0},"focus_timestamp":{"$ref":"#/$defs/FocusTimestamp"}}}}},
         {"type":"object","required":["type","data"],"properties":{"type":{"const":"keyboard_layouts_changed"},"data":{"type":"object","required":["keyboard_layouts"],"properties":{"keyboard_layouts":{"$ref":"#/$defs/KeyboardLayoutsIpc"}}}}},
@@ -1606,6 +1613,49 @@
                 "failed": { "type": "boolean", "description": "True when the file has errors: it was not applied and the last good config stays in use." },
                 "error": { "type": ["string", "null"], "description": "When failed: file:line:column: error: message of the first error." },
                 "warnings": { "type": "integer", "minimum": 0, "description": "How many things in the file wiri ignores." }
+              }
+            }
+          }
+        },
+
+        {
+          "description": "The shell { } section in use (contract: shell/core/src/config.rs). Replayed after config_loaded; sent again when a reload changes it.",
+          "type": "object",
+          "required": ["type", "data"],
+          "properties": {
+            "type": { "const": "shell_config_changed" },
+            "data": {
+              "type": "object",
+              "required": ["config"],
+              "properties": {
+                "config": {
+                  "type": "object",
+                  "properties": {
+                    "on": { "type": "boolean", "description": "wiri runs and supervises wiri-shell." },
+                    "replace_taskbar": { "type": "boolean", "description": "Hide the Windows taskbar while the shell runs." },
+                    "bar": {
+                      "type": "object",
+                      "properties": {
+                        "position": { "enum": ["top", "bottom"] },
+                        "height": { "type": "integer", "minimum": 16, "maximum": 128 },
+                        "left": { "type": "array", "items": { "type": "string" } },
+                        "center": { "type": "array", "items": { "type": "string" } },
+                        "right": { "type": "array", "items": { "type": "string" } }
+                      }
+                    },
+                    "clock": {
+                      "type": "object",
+                      "properties": { "format": { "type": "string", "minLength": 1 } }
+                    },
+                    "osd": {
+                      "type": "object",
+                      "properties": {
+                        "volume": { "type": "boolean" },
+                        "brightness": { "type": "boolean" }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

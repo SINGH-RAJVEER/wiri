@@ -45,6 +45,10 @@ pub struct IpcServer {
     /// The last `config_loaded` event, which a new subscriber gets after the state (niri sends
     /// how the config loaded on connect).
     last_config: parking_lot::Mutex<(u64, Option<IpcEvent>)>,
+    /// The `shell { }` section last published (`None` before the first): what a new subscriber
+    /// is told after `config_loaded`, what `shell_config` answers, and what a reload is compared
+    /// with so that an unchanged section sends nothing.
+    shell_config: parking_lot::Mutex<Option<crate::config::shell_config::ShellConfig>>,
 }
 
 #[cfg(test)]
@@ -131,6 +135,7 @@ impl IpcServer {
             config_path: parking_lot::Mutex::new(None),
             mirror: parking_lot::Mutex::new(Mirror::default()),
             last_config: parking_lot::Mutex::new((0, None)),
+            shell_config: parking_lot::Mutex::new(None),
         }
     }
 
@@ -173,6 +178,22 @@ impl IpcServer {
             state.1 = Some(event.clone());
         }
         let _ = self.event_tx.send(event);
+    }
+
+    /// Publish the `shell { }` section of the config in use (at startup and after every good
+    /// reload).  Subscribers get `shell_config_changed` only when it differs from the section
+    /// published before; returns whether it did.  The lock is held while the event is sent, so
+    /// a subscriber that joins meanwhile has the new section in its replay or in its stream.
+    pub fn publish_shell_config(&self, config: &crate::config::shell_config::ShellConfig) -> bool {
+        let mut current = self.shell_config.lock();
+        if current.as_ref() == Some(config) {
+            return false;
+        }
+        *current = Some(config.clone());
+        let _ = self.event_tx.send(IpcEvent::ShellConfigChanged {
+            config: config.clone(),
+        });
+        true
     }
 
     // ---- the event stream's state: niri's contract ---------------------------------------------
@@ -262,6 +283,11 @@ impl IpcServer {
         let mut replay = state::replay(&mirror.last);
         if let Some(config) = self.last_config.lock().1.clone() {
             replay.push(config);
+        }
+        // wiri-shell's section follows how the config loaded: a shell that (re)connects has
+        // everything it needs without asking.
+        if let Some(config) = self.shell_config.lock().clone() {
+            replay.push(IpcEvent::ShellConfigChanged { config });
         }
         // niri's stream opens with the state replay ending in ConfigLoaded; notices that were
         // queued while nobody listened follow it, so the first subscriber still hears them
@@ -796,6 +822,12 @@ impl IpcServer {
                     config_revision: revision,
                 };
                 serde_json::json!({"success":true,"result":identity})
+            }
+            IpcMessage::ShellConfig => {
+                // Before the first publication (only a moment at startup) the section is the
+                // default: the shell is off.
+                let config = self.shell_config.lock().clone().unwrap_or_default();
+                serde_json::json!({"success":true,"result":{"config":config}})
             }
             IpcMessage::Version => {
                 let reply = VersionResponse {
@@ -2525,6 +2557,7 @@ fn is_query(message: &IpcMessage) -> bool {
             | IpcMessage::PickColor
             | IpcMessage::Version
             | IpcMessage::SettingsStatus
+            | IpcMessage::ShellConfig
             | IpcMessage::ReturnError
     )
 }
@@ -4037,6 +4070,150 @@ mod tests {
             }
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    // ---- wiri-shell's section --------------------------------------------------------------
+
+    fn shell_on() -> crate::config::shell_config::ShellConfig {
+        crate::config::decode::decode_text(
+            r#"shell { on; bar { position "bottom"; height 28; right "clock"; }; osd { volume; }; }"#,
+            "config.kdl",
+            None,
+        )
+        .config
+        .shell
+    }
+
+    #[test]
+    fn shell_config_changed_has_the_wire_shape_of_the_shell_contract() {
+        let event = IpcEvent::ShellConfigChanged { config: shell_on() };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"type":"shell_config_changed","data":{"config":{
+                "on": true,
+                "replace_taskbar": false,
+                "bar": {"position": "bottom", "height": 28,
+                        "left": ["workspaces"], "center": ["title"], "right": ["clock"]},
+                "clock": {"format": "%H:%M"},
+                "osd": {"volume": true, "brightness": false}
+            }}})
+        );
+        // It is a wiri event: a niri client never sees it.
+        assert_eq!(
+            super::super::wire::event(super::super::wire::Dialect::Niri, &event),
+            None
+        );
+        // What a client reads back is what was sent.
+        let back: IpcEvent = serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        match back {
+            IpcEvent::ShellConfigChanged { config } => assert_eq!(config, shell_on()),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_subscriber_is_told_the_shell_section_right_after_how_the_config_loaded() {
+        let (server, _engine) = server_with_windows(&[100]);
+        server.broadcast_event(IpcEvent::ConfigLoaded {
+            config_path: "config.kdl".into(),
+            failed: false,
+            error: None,
+            warnings: 0,
+        });
+        assert!(server.publish_shell_config(&shell_on()));
+        let (_rx, replay) = server.subscribe_with_replay();
+        assert_eq!(
+            types(&replay),
+            [
+                "workspaces_changed",
+                "windows_changed",
+                "overview_opened_or_closed",
+                "keyboard_layouts_changed",
+                "config_loaded",
+                "shell_config_changed"
+            ]
+        );
+        match &replay[5] {
+            IpcEvent::ShellConfigChanged { config } => assert_eq!(*config, shell_on()),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn without_a_published_shell_section_the_replay_is_unchanged() {
+        let (server, _engine) = server_with_windows(&[100]);
+        let (_rx, replay) = server.subscribe_with_replay();
+        assert!(!types(&replay).contains(&"shell_config_changed".to_string()));
+    }
+
+    #[test]
+    fn a_shell_section_is_sent_when_it_changes_and_only_then() {
+        let (server, _engine) = server_with_windows(&[100]);
+        let off = crate::config::shell_config::ShellConfig::default();
+        assert!(
+            server.publish_shell_config(&off),
+            "the first is always published"
+        );
+        let (mut rx, _replay) = server.subscribe_with_replay();
+        // A reload that leaves the section alone sends nothing.
+        assert!(!server.publish_shell_config(&off));
+        assert!(drain(&mut rx).is_empty());
+        // One that changes it sends the new section, once.
+        assert!(server.publish_shell_config(&shell_on()));
+        assert!(!server.publish_shell_config(&shell_on()));
+        let events = drain(&mut rx);
+        assert_eq!(types(&events), ["shell_config_changed"]);
+        match &events[0] {
+            IpcEvent::ShellConfigChanged { config } => assert_eq!(*config, shell_on()),
+            other => panic!("unexpected {:?}", other),
+        }
+        // A later subscriber is told the section in use, not the first one.
+        let (_rx, replay) = server.subscribe_with_replay();
+        match replay.last() {
+            Some(IpcEvent::ShellConfigChanged { config }) => assert_eq!(*config, shell_on()),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn the_subscription_filter_applies_to_the_shell_section() {
+        let event =
+            serde_json::to_value(IpcEvent::ShellConfigChanged { config: shell_on() }).unwrap();
+        assert!(subscription_allows_event(&[], &event));
+        assert!(subscription_allows_event(&["*".into()], &event));
+        assert!(subscription_allows_event(
+            &["shell_config_changed".into()],
+            &event
+        ));
+        assert!(!subscription_allows_event(
+            &["config_loaded".into()],
+            &event
+        ));
+    }
+
+    #[test]
+    fn the_shell_config_request_answers_with_the_section_in_use() {
+        let server = IpcServer::new();
+        let request = super::super::wire::decode(serde_json::json!({"type":"shell_config"}))
+            .unwrap()
+            .message;
+        assert!(matches!(request, IpcMessage::ShellConfig));
+        assert!(is_query(&request));
+        // Before anything is published the shell is off, with the defaults.
+        let reply = server.process_message(IpcMessage::ShellConfig);
+        assert_eq!(reply["success"], true);
+        assert_eq!(
+            reply["result"]["config"],
+            serde_json::to_value(crate::config::shell_config::ShellConfig::default()).unwrap()
+        );
+        server.publish_shell_config(&shell_on());
+        let reply = server.process_message(IpcMessage::ShellConfig);
+        // The same object `shell_config_changed` carries in `data`.
+        assert_eq!(
+            reply["result"],
+            serde_json::to_value(IpcEvent::ShellConfigChanged { config: shell_on() }).unwrap()
+                ["data"]
+        );
     }
 
     #[test]

@@ -77,7 +77,8 @@ struct Args {
     #[arg(long)]
     unregister_autostart: bool,
     /// Skip spawning programs listed in spawn-at-startup config entries (useful for testing).
-    /// Also keeps the Important Hotkeys sheet closed at startup, like `--no-startup-overlay`.
+    /// Also keeps the Important Hotkeys sheet closed at startup, like `--no-startup-overlay`,
+    /// and wiri-shell from starting (`shell { on }` is then ignored, on reloads too).
     #[arg(long)]
     no_autostart: bool,
     /// Do not open the Important Hotkeys sheet at startup, as `hotkey-overlay { skip-at-startup }`
@@ -321,7 +322,11 @@ async fn run() -> Result<()> {
                 0,
             ));
         }
-        Config::default_config()
+        // The bundled profile turns the bar on for new installs; a config that failed to load
+        // is not a new install, and may never have asked for the bar.
+        let mut defaults = Config::default_config();
+        defaults.shell = wiri::config::shell_config::ShellConfig::default();
+        defaults
     } else {
         info!(
             "Config: {} ({} warnings)",
@@ -619,6 +624,20 @@ async fn run() -> Result<()> {
         error: startup_error.clone(),
         warnings: startup_warnings,
     });
+    // ... and the `shell { }` section wiri-shell runs with, right after it.
+    ipc_server.publish_shell_config(&config.shell);
+    // wiri-shell: started now when `shell { on }` (the pipe it connects to exists; it retries
+    // until the server listens anyway), then kept in step with every good reload.
+    let shell_supervisor = if args.no_autostart {
+        if config.shell.on {
+            info!("--no-autostart: wiri-shell is not started");
+        }
+        None
+    } else {
+        let supervisor = wiri::hooks::shell_supervisor::ShellSupervisor::start();
+        supervisor.configure(&config.shell);
+        Some(supervisor)
+    };
     // Tells event-stream subscribers what changed, once per burst of changes, and only while
     // somebody is subscribed (no timer: it sleeps until `wiri::ipc::notify_state_changed`).
     let ipc_state_task = ipc_server.clone();
@@ -881,6 +900,7 @@ async fn run() -> Result<()> {
         mouse_tracker: &mouse_tracker,
         ipc_server: &ipc_server,
         keyboard_session: &keyboard_session,
+        shell: shell_supervisor.as_ref(),
     };
     // One Ctrl+C future for the whole loop (it used to be built and dropped with a 1 ms
     // timeout on every iteration), and the wake-ups of the two polled sources.
@@ -1160,6 +1180,13 @@ async fn run() -> Result<()> {
         }
     }
 
+    // wiri-shell first: it removes its app bars and shows the taskbar again (it has a few
+    // seconds, then it is terminated).  The work-area change that follows is harmless: no layout
+    // pass runs once the windows are restored below.
+    if let Some(shell) = &shell_supervisor {
+        shell.shutdown();
+    }
+
     // Stop animation writes before restoring the original window state.
     animation_worker.abort();
     let _ = animation_worker.await;
@@ -1202,6 +1229,8 @@ struct ReloadCtx<'a> {
     mouse_tracker: &'a Arc<RwLock<MouseTracker>>,
     ipc_server: &'a Arc<IpcServer>,
     keyboard_session: &'a Mutex<KeyboardConfigSession>,
+    /// `None` with `--no-autostart`.
+    shell: Option<&'a wiri::hooks::shell_supervisor::ShellSupervisor>,
 }
 
 impl<'a> ReloadCtx<'a> {
@@ -1235,6 +1264,7 @@ impl<'a> ReloadCtx<'a> {
 
     fn apply(&self, config: Config, warnings: usize) {
         configure_a11y_and_block_out(&config);
+        let shell = config.shell.clone();
         apply_loaded_config(
             config,
             self.engine,
@@ -1249,6 +1279,13 @@ impl<'a> ReloadCtx<'a> {
             error: None,
             warnings: warnings as u32,
         });
+        // wiri-shell's section goes out only when it changed (after `config_loaded`, as in the
+        // replay); the supervisor starts, restarts or stops the shell when `on` or
+        // `replace-taskbar` changed and does nothing otherwise.
+        self.ipc_server.publish_shell_config(&shell);
+        if let Some(supervisor) = self.shell {
+            supervisor.configure(&shell);
+        }
         // The rules and the workspace names of the new config may have changed windows and
         // workspaces.
         wiri::ipc::notify_state_changed();

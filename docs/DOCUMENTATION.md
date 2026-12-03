@@ -447,6 +447,46 @@ swipes, then restores the previous settings on quit. Four-finger horizontal swip
 Windows assignments. On other builds, set the corresponding Windows touchpad swipe actions to
 **Nothing** to let Wiri handle them.
 
+### `shell {}`
+
+wiri-shell is a status bar on every monitor (`wiri-shell.exe`, shipped next to `wiri.exe`).
+With `on`, Wiri starts it, restarts it when it exits by itself, and stops it when a reload
+turns it off or Wiri quits.
+
+```kdl
+shell {
+    on                          // off (or no shell block) leaves the bar off
+    replace-taskbar             // hide the Windows taskbar while the bar runs
+    bar {
+        position "top"          // "top" or "bottom"
+        height 32               // 16 to 128 logical pixels
+        left "workspaces"
+        center "title"
+        right "keyboard-layout" "clock"
+    }
+    clock { format "%H:%M"; }   // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
+    osd { volume; brightness; } // replace the Windows volume / brightness display
+}
+```
+
+Without a `shell` block the bar is off. The bundled config for new installs turns it on, with
+`replace-taskbar` commented out. Each option left out keeps the default shown above (`osd`
+options default to off). A bar zone lists its modules in order, and a zone with none is empty.
+The modules are `workspaces`, `title`, `keyboard-layout` and `clock`. `volume`, `network`,
+`bluetooth`, `battery`, `media` and `tray` are also accepted and will be shown in a later
+release. A misspelled module, a height outside 16 to 128 or an empty clock format is an error,
+like every other config error.
+
+Wiri looks for `wiri-shell.exe` next to `wiri.exe`, then on PATH. If it finds neither, it says
+so once, in the log and in a notification. It passes the shell its IPC pipe (`--pipe`). Every
+other option, `replace-taskbar` included, reaches the running shell over IPC
+(`shell_config_changed`) and applies without a restart. Turning the shell on or off starts or
+stops the process. A shell that exits by itself is restarted after 1 s, doubling to
+30 s. A run of a minute or more resets the delay. After 8 quick exits in a row Wiri stops
+restarting it until the next config reload. To stop the shell, Wiri sends it Ctrl+Break so it
+can remove its bars and show the taskbar again. If it is still running 3 s later, Wiri
+terminates it. `--no-autostart` keeps the shell from starting.
+
 ### Programs to start
 
 `spawn-at-startup "prog" "arg" ...` (every argument its own string) and `spawn-sh-at-startup "command"`.

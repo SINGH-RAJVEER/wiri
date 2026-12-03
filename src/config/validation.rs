@@ -98,34 +98,39 @@ fn check_level(
             }
         }
         // Lists (presets, rules and binds) are not singleton maps.
-        if matches!(
-            key.as_str(),
-            "input"
-                | "keyboard"
-                | "xkb"
-                | "mouse"
-                | "touchpad"
-                | "trackpoint"
-                | "trackball"
-                | "tablet"
-                | "touch"
-                | "focus"
-                | "output"
-                | "workspace"
-                | "layout"
-                | "border"
-                | "borders"
-                | "focus-ring"
-                | "shadow"
-                | "shadows"
-                | "struts"
-                | "cursor"
-                | "config-notification"
-                | "switch-events"
-                | "animations"
-                | "window-rule"
-                | "layer-rule"
-        ) {
+        // `shell { bar {} clock {} osd {} }`: only under `shell`, where the names mean these blocks.
+        let shell_block = (parent == "root" && key == "shell")
+            || (parent == "shell" && matches!(key.as_str(), "bar" | "clock" | "osd"));
+        if shell_block
+            || matches!(
+                key.as_str(),
+                "input"
+                    | "keyboard"
+                    | "xkb"
+                    | "mouse"
+                    | "touchpad"
+                    | "trackpoint"
+                    | "trackball"
+                    | "tablet"
+                    | "touch"
+                    | "focus"
+                    | "output"
+                    | "workspace"
+                    | "layout"
+                    | "border"
+                    | "borders"
+                    | "focus-ring"
+                    | "shadow"
+                    | "shadows"
+                    | "struts"
+                    | "cursor"
+                    | "config-notification"
+                    | "switch-events"
+                    | "animations"
+                    | "window-rule"
+                    | "layer-rule"
+            )
+        {
             check_level(node.kids(), &key, file, source, issues);
         }
     }

@@ -430,6 +430,51 @@ fn create_process(
     hide_console: bool,
     environment: &ChildEnvironment,
 ) -> Result<u32> {
+    let flags = if hide_console {
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
+    } else {
+        CREATE_UNICODE_ENVIRONMENT
+    };
+    let pi = create_process_with(application, command_line, flags, environment)?;
+    // Only the PID is needed; the child runs on its own.
+    unsafe {
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+    }
+    Ok(pi.dwProcessId)
+}
+
+/// A process wiri keeps an eye on (wiri-shell): its handles stay open for the caller, who must
+/// close them.  Started with the same lookup-free `CreateProcessW` call, child environment and
+/// working directory as every other spawn; `flags` are added to `CREATE_UNICODE_ENVIRONMENT`.
+pub(crate) fn spawn_owned(
+    application: &Path,
+    argv: &[String],
+    flags: windows::Win32::System::Threading::PROCESS_CREATION_FLAGS,
+) -> Result<PROCESS_INFORMATION> {
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        anyhow::bail!("spawn argument contains NUL");
+    }
+    let environment = ChildEnvironment::capture();
+    create_process_with(
+        application,
+        OsStr::new(&build_command_line(argv)),
+        CREATE_UNICODE_ENVIRONMENT | flags,
+        &environment,
+    )
+}
+
+/// The program `name` the way a spawn would find it: in the child's PATH, with PATHEXT.
+pub(crate) fn find_on_child_path(name: &str) -> Option<PathBuf> {
+    resolve_program(OsStr::new(name), &ChildEnvironment::capture())
+}
+
+fn create_process_with(
+    application: &Path,
+    command_line: &OsStr,
+    flags: windows::Win32::System::Threading::PROCESS_CREATION_FLAGS,
+    environment: &ChildEnvironment,
+) -> Result<PROCESS_INFORMATION> {
     if command_line.encode_wide().any(|c| c == 0)
         || application.as_os_str().encode_wide().any(|c| c == 0)
     {
@@ -446,11 +491,6 @@ fn create_process(
     let cwd_ptr = match &cwd {
         Some(wide) => PCWSTR::from_raw(wide.as_ptr()),
         None => PCWSTR::null(),
-    };
-    let flags = if hide_console {
-        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
-    } else {
-        CREATE_UNICODE_ENVIRONMENT
     };
     unsafe {
         let mut si = STARTUPINFOW::default();
@@ -469,11 +509,7 @@ fn create_process(
             &mut pi,
         )
         .with_context(|| format!("CreateProcessW failed for {:?}", command_line))?;
-        let pid = pi.dwProcessId;
-        // Only the PID is needed; the child runs on its own.
-        let _ = CloseHandle(pi.hProcess);
-        let _ = CloseHandle(pi.hThread);
-        Ok(pid)
+        Ok(pi)
     }
 }
 
