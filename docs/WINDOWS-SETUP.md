@@ -18,8 +18,7 @@ the registry value kind. Open a new terminal for the PATH change. Existing
 terminals can use the full path to `wiri-ctl.exe`. An existing enabled Wiri Run
 entry is redirected only when its executable is verified as Wiri-owned; arguments
 and registry kind are preserved. Repair and upgrades preserve your startup choice.
-Unknown existing
-images or startup targets make setup stop before migration.
+Unknown existing images or startup targets make setup stop before migration.
 Unknown or modified shortcuts and setup metadata also stop replacement. A
 registered installation must be repaired at its existing location; uninstall it
 before changing directories.
@@ -54,10 +53,10 @@ cargo build --release --target aarch64-pc-windows-msvc --bins -j2
 ```
 
 Use `x86_64-pc-windows-msvc` for x64. Every component's PE architecture is checked.
-The output includes the actual installer, SHA-256 and a JSON component inventory
-with source commit, product version and target. These are unsigned local builds;
-no public release or publisher signature is claimed. Official release downloads:
-[Wiri releases](https://github.com/jolionlands/wiri/releases).
+The output includes the unsigned installer, SHA-256 and a JSON component inventory
+with source commit, product version and target. The release workflow builds both
+architectures and attaches the installers alongside the portable ZIPs.
+[Wiri releases](https://github.com/jolionlands/wiri/releases)
 
 Obtain Inno Setup only from its [official downloads](https://jrsoftware.org/isdl.php).
 Verify a valid Authenticode signature with publisher **Pyrsys B.V.** using the

@@ -63,7 +63,7 @@ cargo build --release
 
 The build produces `wiri.exe` (the window manager), `wiri-ctl.exe` (the command-line client), and `wiri-settings.exe` (native configuration). Open Settings to configure Wiri before starting window management. You can also build a per-user installer with Start Menu shortcuts, repair, and removal. See [Windows setup](docs/WINDOWS-SETUP.md).
 
-A tray icon appears. New tiled windows fill the monitor's work area and join the workspace's scrollable strip. To quit, run `wiri-ctl quit`, use the tray menu, or press `Win+Shift+E`. Change **Start with Windows** in Wiri Settings, or enable it for a portable build with `wiri.exe --register-startup`.
+A tray icon appears. New tiled windows fill the monitor's work area and join the workspace's scrollable strip. To quit, run `wiri-ctl quit`, use the tray menu, or press `Win+Shift+E`. Change **Start with Windows** in Wiri Settings, or enable it for a portable build with `wiri.exe --register-autostart`.
 
 wiri normally reads `%APPDATA%\wiri\config.kdl`. Use [native Settings](docs/NATIVE-SETTINGS.md) for common changes, or edit the KDL directly. The full walkthrough is in [docs/QUICKSTART.md](docs/QUICKSTART.md).
 

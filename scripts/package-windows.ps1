@@ -59,6 +59,7 @@ $files = [ordered]@{
     'wiri-ctl.exe' = (Join-Path $Bin 'wiri-ctl.exe')
     'wiri-settings.exe' = (Join-Path $Bin 'wiri-settings.exe')
     'README.md' = (Join-Path $repo 'README.md')
+    'LICENSE' = (Join-Path $repo 'LICENSE')
     'examples\default_config.kdl' = (Join-Path $repo 'resources\default_config.kdl')
     'WINDOWS-SETUP.md' = (Join-Path $repo 'docs\WINDOWS-SETUP.md')
 }

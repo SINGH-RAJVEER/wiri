@@ -7,39 +7,19 @@ This guide assumes a fresh Windows 10 or 11 machine.
 
 ---
 
-## 1. Install prerequisites (~30 seconds)
+## 1. Install Wiri
 
-* **Rust toolchain** — install via [rustup.rs](https://rustup.rs).  wiri builds
-  on both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (Snapdragon
-  X / Surface Pro 11).
-* **Git** — to clone the repo.
+Run the `WiriSetup` EXE for your PC. Choose `x64` for Intel or AMD PCs and
+`arm64` for Windows on Arm. [Wiri releases](https://github.com/jolionlands/wiri/releases)
 
-```powershell
-winget install -e --id Rustlang.Rustup
-winget install -e --id Git.Git
-```
+## 2. Open Wiri Settings
 
-## 2. Clone and build (~1 minute on a release build)
+Open **Wiri Settings** from Start. Wiri starts at your next sign-in by default.
+Use **Start with Windows** in Settings to change that preference.
 
-```powershell
-git clone https://github.com/jolionlands/wiri.git
-cd wiri
-cargo build --release
-```
+## 3. Run Wiri
 
-The output binaries are:
-
-* `target\release\wiri.exe`     — the daemon
-* `target\release\wiri-ctl.exe` — the CLI client
-
-There is no installer; copy both into `%LOCALAPPDATA%\Programs\wiri\` (or
-any directory on PATH) and you're done.
-
-## 3. Run wiri
-
-```powershell
-.\target\release\wiri.exe
-```
+To start window management immediately, open **Wiri** from Start.
 
 A tray icon appears. Newly tiled windows fill the monitor's work area and
 join the current workspace's scrollable strip. On a Precision Touchpad,
@@ -90,15 +70,14 @@ wiri-ctl windows --json | jq '.result'  # raw JSON
 ## 7. Autostart with Windows
 
 ```powershell
-wiri-ctl --help          # see all commands
-# wiri itself can register/unregister itself in the user Run key:
-.\target\release\wiri.exe --register-autostart
+wiri-ctl --help
+wiri.exe --register-autostart  # Enable startup for a portable build on PATH
 ```
 
 The startup helper writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 and never touches HKLM.
 
-With the setup/settings build, prefer **Wiri Settings → Home → Start with Windows**. Save changes registers the matching daemon and selected absolute config path. Opening Settings does not start the window manager. See [Windows setup](WINDOWS-SETUP.md) and [native Settings](NATIVE-SETTINGS.md).
+For an installed copy, use **Wiri Settings → Home → Start with Windows** and save your changes. [Windows setup](WINDOWS-SETUP.md) · [Native Settings](NATIVE-SETTINGS.md)
 
 ## Where to next
 

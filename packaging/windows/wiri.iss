@@ -66,6 +66,7 @@ Source: "{#Stage}\payload\wiri.exe"; DestDir: "{app}"; Flags: ignoreversion unin
 Source: "{#Stage}\payload\wiri-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\wiri-settings.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\README.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "{#Stage}\payload\LICENSE"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\WINDOWS-SETUP.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\examples\default_config.kdl"; DestDir: "{app}\examples"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\package.ini"; DestDir: "{app}\.setup"; DestName: "installed.ini"; Flags: ignoreversion
@@ -269,6 +270,7 @@ begin
     3: Result := 'README.md';
     4: Result := 'WINDOWS-SETUP.md';
     5: Result := 'examples\default_config.kdl';
+    6: Result := 'LICENSE';
   end;
 end;
 
@@ -398,7 +400,7 @@ begin
         end;
       end;
     end;
-    for I := 0 to 5 do begin
+    for I := 0 to 6 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
       if DirExists(FileName) then RaiseException('A directory occupies a package file: ' + FileName);
       if FileExists(FileName) then begin
@@ -468,7 +470,7 @@ begin
     SaveRegistration('run.after', RunAfter, RecoveryDir + '\recovery.ini');
     WriteIni('install', 'directory.utf16hex', HexText(ExpandConstant('{app}')), RecoveryDir + '\recovery.ini');
     WriteIni('install', 'legacy.utf16hex', HexText(LegacyDir), RecoveryDir + '\recovery.ini');
-    for I := 0 to 5 do begin
+    for I := 0 to 6 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
       if FileExists(FileName) then BackupFile(FileName, RecoveryDir + '\previous\' + Name);
     end;
@@ -612,7 +614,7 @@ begin
         WriteRegistration(RunKey, 'wiri', Current);
       end;
     end;
-    for I := 0 to 5 do begin
+    for I := 0 to 6 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
       RemoveOwnedFile(FileName, GetIniString('files', Name, '', Receipt));
     end;

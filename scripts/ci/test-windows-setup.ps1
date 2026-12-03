@@ -319,10 +319,10 @@ try {
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { Copy-Item -LiteralPath (Join-Path $recovery ('legacy\' + $name)) -Destination (Join-Path $legacy $name) }
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) $otherMachine 3 }
     $otherArgs = $packageArgs.Clone(); $otherArgs.Target = $otherTarget
-    $otherPackage = & $packager @x64Args
+    $otherPackage = & $packager @otherArgs
     Assert (Test-Path -LiteralPath $otherPackage.Setup) 'Other architecture package build failed.'
     New-PeFixture (Join-Path $bin 'wiri-settings.exe') $nativeMachine 3
-    Assert-Throws { & $packager @x64Args } 'PE machine'
+    Assert-Throws { & $packager @otherArgs } 'PE machine'
     $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('ARM64 package', 'x64 package', 'mixed-PE rejection', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'startup enabled on install', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
 } finally {
     if ($key) { $key.Close() }
