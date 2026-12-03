@@ -23,7 +23,13 @@
 //!   When the connection fails or ends, it publishes `ShellState::default()`
 //!   (`connected: false`, everything else empty: ids from a daemon that is gone
 //!   mean nothing to its successor, and the replay on reconnect rebuilds the
-//!   whole state anyway) and retries after 250 ms, doubling to 5 s.  It exits
+//!   whole state anyway) *except* `config`, the last `shell_config_changed`,
+//!   which is kept, and seeds the next connection, until a daemon sends a new
+//!   one.  A daemon restart then does not flip the bars to the default layout
+//!   and position (re-registering every app bar twice) or show and re-hide the
+//!   taskbar; wiri stops the shell when it exits for good, and a config that
+//!   changed meanwhile arrives in the new daemon's replay.  It retries after
+//!   250 ms, doubling to 5 s.  It exits
 //!   when `updates` is closed (checked on every publish and between retries).
 //! - **commands**: takes [`Command`]s off an unbounded channel and sends each in
 //!   niri's typed `Action` form on one persistent request connection (the event
@@ -135,8 +141,14 @@ fn run_events(pipe: &str, tx: &async_channel::Sender<ShellState>) {
     let mut publisher = Publisher { tx, last: None };
     let mut backoff = BACKOFF_FIRST;
     let mut logged_failure = false;
+    // The last shell config, kept across connections (see the module docs).
+    let mut config = None;
     loop {
-        match event_session(pipe, &mut publisher) {
+        let mut tracker = Tracker::default();
+        tracker.state.config = config.take();
+        let end = event_session(pipe, &mut publisher, &mut tracker);
+        config = tracker.state.config.take();
+        match end {
             SessionEnd::ReceiverClosed => break,
             SessionEnd::Lost { subscribed, reason } => {
                 if subscribed {
@@ -152,7 +164,11 @@ fn run_events(pipe: &str, tx: &async_channel::Sender<ShellState>) {
                 }
             }
         }
-        if !publisher.publish(&ShellState::default()) {
+        let disconnected = ShellState {
+            config: config.clone(),
+            ..ShellState::default()
+        };
+        if !publisher.publish(&disconnected) {
             break;
         }
         std::thread::sleep(backoff);
@@ -198,7 +214,9 @@ fn read_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<Op
     Ok(Some(()))
 }
 
-fn event_session(pipe: &str, publisher: &mut Publisher<'_>) -> SessionEnd {
+/// One connection: subscribe, then apply events to `tracker` (which starts
+/// disconnected, holding only the config kept from before) and publish.
+fn event_session(pipe: &str, publisher: &mut Publisher<'_>, tracker: &mut Tracker) -> SessionEnd {
     let lost = |subscribed: bool, reason: String| SessionEnd::Lost { subscribed, reason };
 
     let mut file = match open_pipe(pipe) {
@@ -226,7 +244,6 @@ fn event_session(pipe: &str, publisher: &mut Publisher<'_>) -> SessionEnd {
     }
     debug!(%ack, "subscribed to wiri's event stream");
 
-    let mut tracker = Tracker::default();
     tracker.state.connected = true;
     loop {
         // Publish once the burst that arrived is applied: when no further

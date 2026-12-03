@@ -2,13 +2,18 @@
 //!
 //! - [`model`]: the state a bar renders, kept from wiri's event stream.
 //! - [`ipc`]: the named-pipe client that subscribes to the stream and sends commands.
+//! - [`config`]: the `shell { }` config section wiri sends.
+//! - [`clock`]: the clock's strftime-style format and wake-up schedule.
 //! - [`taskbar`]: hiding and restoring the Windows taskbar.
 //!
 //! Nothing here depends on a UI toolkit, so it builds and tests quickly.
 
+pub mod clock;
+pub mod config;
 pub mod ipc;
 pub mod model;
 #[cfg(windows)]
 pub mod taskbar;
 
+pub use config::ShellConfig;
 pub use model::{Command, ShellState, Window, Workspace};

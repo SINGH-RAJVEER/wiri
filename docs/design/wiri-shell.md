@@ -1,6 +1,37 @@
 # wiri-shell: replacing the Windows shell UI
 
-Status: plan. The first bar exists (`shell/`); everything below builds on it.
+Status: in progress. All shell work lives in the `shell` jj workspace (`wiri-ws-shell`).
+
+## Progress
+
+| Milestone | State |
+| --- | --- |
+| First bar: IPC client, taskbar guard, GPUI app bar per monitor | Done |
+| wiri re-lays out on work-area change; ignores `wiri-shell.exe` windows | Done |
+| M0: GPUI idles at 0 CPU; shell perf script | Done: 0 ms CPU over 30 s idle (was ~1 s); see Performance |
+| M1: `shell { }` config, wiri supervises the shell, taskbar live test | Mostly done (see below) |
+| M2: panels and providers | Not started |
+| M3: tray host and launcher | Not started |
+| M4: offload Windows, measured | Not started |
+
+### M1 status
+
+Done: the `shell { }` section (parsed, validated, sent as `shell_config_changed` and answered by the
+`shell_config` request); the bar applies modules, position, height, clock format and
+`replace-taskbar` live; wiri starts the shell, restarts it with backoff, stops it with Ctrl+Break
+(terminating after 3 s) and kills it with wiri through a job object; release zips ship
+`wiri-shell.exe`; one shell per session (`Local\wiri-shell` mutex); the shell logs to
+`%LOCALAPPDATA%\wiri\wiri-shell.log`; the taskbar hide/restore live test passed (2026-12-08).
+
+Open:
+- The Inno Setup installer does not ship `wiri-shell.exe` yet, so an installed wiri with the default
+  config reports "status bar not found" on every start. Fix before the default config turns the
+  shell on in a release.
+- Not yet exercised live: wiri supervising the shell end to end (start, crash restart, Ctrl+Break
+  stop), Explorer restart and monitor plug with the taskbar hidden, a real fullscreen app.
+- Release CI builds the shell with warnings denied and outside the shared cache; ARM64 unverified.
+- The IPC schema version stays 1.3 although a new event was added (policy says 1.4).
+- Private memory is 39–40 MB, at the edge of the 40 MB budget.
 
 ## Goals
 
@@ -86,6 +117,16 @@ shell {
 }
 ```
 
+### Config contract
+
+`shell/core/src/config.rs` (`ShellConfig`) is the source of truth for the shape. wiri parses the
+KDL above, validates it (module names from `Module::NAMES`, height 16..=128, a non-empty clock
+format) and sends it as `{"type":"shell_config_changed","data":{"config":ShellConfig}}`, after
+`config_loaded` in the state-first replay and again on every reload that changes it. KDL names are
+kebab-case (`replace-taskbar`), JSON names snake_case (`replace_taskbar`); module names are
+kebab-case in both. Without a `shell { }` section the shell is off; the bundled default config for
+new installs turns it on.
+
 ## Providers (M2)
 
 | Provider | API | Wake source |
@@ -135,3 +176,66 @@ measurements for each step, recorded like `docs/PERF.md`.
   and show events; it must be live-tested on 24H2+ builds before it is the default.
 - **Accessibility.** GPUI's screen-reader support on Windows is limited. Panels must be keyboard
   navigable, and the Windows flyouts remain reachable (`ms-settings:` links) for users who need them.
+
+## Performance
+
+### Idle GPUI (M0)
+
+gpui 0.2.2's Windows vsync thread waits on `DwmFlush` every vblank and invalidates every window,
+so each window's UI thread handles a `WM_PAINT` 160-240 times a second and draws nothing. The fix
+is vendored as `shell/vendor/gpui` with `shell/vendor/gpui-idle-vsync.patch`, applied through
+`[patch.crates-io]` (see `shell/vendor/README.md`). Neither crates.io (newest 0.2.2) nor Zed `main`
+(Windows backend now `crates/gpui_windows`) has a fix yet.
+
+The patch adds a `VSyncGate`: an atomic request mask, a `parked` flag and an auto-reset event,
+shared by the vsync thread and every window. The thread ticks for 100 ms after a frame request
+and for 1.25 s after input, which outlasts gpui's 1 s of presenting after input. Then it parks
+with no timeout. It also waits on the D3D11 device-removed event while parked, and checks for
+device loss before it resumes. Wake sources:
+
+- **gpui core.** Through `PlatformWindow::frame_waker()`, stored on the window invalidator:
+  - window creation
+  - every `notify` (`invalidate_view`)
+  - `set_dirty(true)` (`Window::refresh`, `refresh_windows`, bounds, activation and hover changes)
+  - `on_next_frame` and `request_animation_frame`
+  - the end of any `draw`, so a draw outside a frame still gets presented
+- **Windows backend.** `open_window`, plus these messages:
+  - mouse, keyboard, IME and non-client mouse messages, mouse-leave
+  - `WM_ACTIVATE`, `WM_SIZE`, `WM_DPICHANGED`, `WM_DISPLAYCHANGE`, `WM_SHOWWINDOW`
+
+### Measuring
+
+`scripts/shell-perf.ps1 [-Exe path] [-Json]` starts the bar with `--exit-after`, waits 5 s, then
+takes one 30 s sleep with nothing in between. It reports kernel+user CPU (`TotalProcessorTime`,
+15.625 ms steps), `QueryProcessCycleTime`, per-thread cycles by thread name, private bytes, working
+set, threads, handles and GDI/USER objects. It also says whether wiri was running, whether there
+was user input, and the primary work area after exit. It never passes `--hide-taskbar`.
+
+### Numbers
+
+Development laptop: 2560x1600 panel at 240 Hz, AMD 890M (gpui's device), one bar, release
+builds of the same bar code, installed wiri daemon running and connected. Taken 2026-12-08 while
+the machine was in use, so each row is one run.
+
+| 30 s idle | CPU | Cycles | VSyncProvider / main thread cycles | Private | Working set | Threads | Handles |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| gpui 0.2.2 | 953 ms (3.2%) | 1.74 G | 548 M / 1.19 G | 39.6 MB | 50.1 MB | 36 | 1124 |
+| gpui 0.2.2 | 1391 ms (4.6%) | 1.65 G | 453 M / 1.20 G | 39.4 MB | 60.0 MB | 36 | 1124 |
+| gpui 0.2.2, bar hidden by a full-screen app | 31 ms | 399 M | 397 M / 0.9 M | 39.1 MB | 59.5 MB | 37 | 1129 |
+| patched | **0 ms** | 1.15 M | 0 / 0 | 40.2 MB | 58.8 MB | 36 | 1125 |
+| patched, minute tick inside the interval | 15.6 ms (one step) | 11.9 M | 3.0 M / 6.4 M | 39.1 MB | 48.8 MB | 37 | 1127 |
+
+An earlier set of runs (2026-12-04, older bar code) gave the same picture: 750 ms and 1.31 G
+cycles before, and 0 ms with 2.4-2.8 M cycles after. Each clock tick wakes the bar for one frame
+plus the 100 ms grace. Memory, threads and handles do not change.
+
+Correctness was checked with `ZED_MEASUREMENTS=1`, which makes gpui log each drawn frame:
+
+- While idle: 0 frames, and 0 cycles on the vsync and main threads.
+- A posted `WM_MOUSEMOVE` over the workspace pills: 3 frames within 0.4 s.
+- 1.25 s later: parked again, 0 cycles.
+- On the minute boundary: exactly 1 frame, and screenshots show the clock moving on.
+- After `--exit-after`: the primary work area is back to `0,0,2560,1600`.
+
+Private bytes are about 39-40 MB, at the edge of the 40 MB budget. That is the next thing to look
+at, and it is independent of this patch.

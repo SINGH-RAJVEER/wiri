@@ -1,12 +1,17 @@
 //! The bar's view and its components.
 //!
-//! Components are plain functions from data + [`Theme`] to elements, so they
-//! stay consistent and every colour/size comes from the theme tokens.
+//! The bar draws the modules of the config's `bar.left`, `bar.center` and
+//! `bar.right` zones, in order.  Components are plain functions from data +
+//! [`Theme`] to elements, so they stay consistent and every colour/size comes
+//! from the theme tokens.
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
     div, prelude::*, px, relative, AnyElement, Context, Entity, FontWeight, IntoElement,
     SharedString, Subscription, Window,
 };
+use wiri_shell_core::config::{BarPosition, Module};
 use wiri_shell_core::ipc::CommandSender;
 use wiri_shell_core::{Command, ShellState, Workspace};
 
@@ -45,37 +50,19 @@ impl Bar {
 
 impl Render for Bar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::for_appearance(window.appearance());
         let store = self.store.read(cx);
-        let shell = &store.shell;
-        let device = self.device.as_ref();
-
-        let left: AnyElement = if shell.connected {
-            workspace_strip(&theme, shell, device, &self.commands).into_any_element()
-        } else {
-            notice(&theme, "wiri is not running").into_any_element()
+        let config = store.shell.config();
+        let bar = &config.bar;
+        let theme =
+            Theme::for_appearance(window.appearance()).fit_to_bar(store.geometry().height_dip);
+        let modules = Modules {
+            theme: &theme,
+            store,
+            device: self.device.as_ref(),
+            commands: &self.commands,
         };
 
-        let title: Option<SharedString> = shell
-            .connected
-            .then(|| shell.active_window_on(device))
-            .flatten()
-            .and_then(|w| w.title.clone())
-            .filter(|t| !t.is_empty())
-            .map(Into::into);
-
-        let mut right = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(theme.space_md);
-        if let Some(layout) = shell.keyboard_layout.clone().filter(|_| shell.connected) {
-            right = right.child(chip(&theme, layout));
-        }
-        right = right.child(clock(&theme, store.time.clone()));
-
-        div()
+        let root = div()
             .size_full()
             .flex()
             .flex_row()
@@ -83,23 +70,102 @@ impl Render for Bar {
             .px(theme.space_lg)
             .gap(theme.space_lg)
             .bg(theme.bg)
-            .border_b_1()
-            .border_color(theme.border)
             .font_family(theme.font_family.clone())
             .text_size(theme.text_size)
-            .text_color(theme.fg)
-            // Left and right share the leftover width equally, so the title
-            // stays centred on the monitor whatever their contents.
-            .child(section().justify_start().child(left))
+            .text_color(theme.fg);
+        // The hairline faces the desktop.
+        let root = match bar.position {
+            BarPosition::Top => root.border_b_1(),
+            BarPosition::Bottom => root.border_t_1(),
+        }
+        .border_color(theme.border);
+
+        root
+            // Left and right share the leftover width equally, so the centre
+            // zone stays centred on the monitor whatever their contents.
+            .child(
+                section()
+                    .justify_start()
+                    .gap(theme.space_md)
+                    .children(modules.render(&bar.left)),
+            )
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
                     .flex_none()
                     .max_w(relative(0.5))
                     .min_w_0()
                     .overflow_hidden()
-                    .children(title.map(|t| window_title(&theme, t))),
+                    .gap(theme.space_md)
+                    .children(modules.render(&bar.center)),
             )
-            .child(section().justify_end().child(right))
+            .child(
+                section()
+                    .justify_end()
+                    .gap(theme.space_md)
+                    .children(modules.render(&bar.right)),
+            )
+    }
+}
+
+/// What a module draws from.
+struct Modules<'a> {
+    theme: &'a Theme,
+    store: &'a Store,
+    device: &'a str,
+    commands: &'a CommandSender,
+}
+
+impl Modules<'_> {
+    /// One zone's modules, in order.  Modules with nothing to show (no
+    /// title, no layout name, not built yet) are left out.
+    fn render(&self, zone: &[Module]) -> Vec<AnyElement> {
+        zone.iter().filter_map(|&m| self.module(m)).collect()
+    }
+
+    fn module(&self, module: Module) -> Option<AnyElement> {
+        let (theme, shell) = (self.theme, &self.store.shell);
+        match module {
+            Module::Workspaces if shell.connected => Some(
+                workspace_strip(theme, shell, self.device, self.commands).into_any_element(),
+            ),
+            Module::Workspaces => Some(notice(theme, "wiri is not running").into_any_element()),
+            Module::Title => shell
+                .connected
+                .then(|| shell.active_window_on(self.device))
+                .flatten()
+                .and_then(|w| w.title.clone())
+                .filter(|t| !t.is_empty())
+                .map(|t| window_title(theme, t.into()).into_any_element()),
+            Module::KeyboardLayout => shell
+                .keyboard_layout
+                .clone()
+                .filter(|_| shell.connected)
+                .map(|layout| chip(theme, layout).into_any_element()),
+            Module::Clock => Some(clock(theme, self.store.time.clone()).into_any_element()),
+            Module::Volume
+            | Module::Network
+            | Module::Bluetooth
+            | Module::Battery
+            | Module::Media
+            | Module::Tray
+            | Module::Unknown => {
+                log_unimplemented_once(module);
+                None
+            }
+        }
+    }
+}
+
+/// A module the config names but the bar cannot draw yet: say so once per
+/// module per process (renders run often; the log should not).
+fn log_unimplemented_once(module: Module) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    let bit = 1u32 << (module as u32 % 32);
+    if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::debug!(?module, "bar module not implemented yet; drawing nothing");
     }
 }
 
@@ -206,7 +272,13 @@ fn workspace_pill(
 }
 
 fn window_title(theme: &Theme, title: SharedString) -> impl IntoElement {
-    div().w_full().truncate().text_color(theme.fg).child(title)
+    // Shrinks (and truncates) before anything else in its zone.
+    div()
+        .min_w_0()
+        .flex_shrink()
+        .truncate()
+        .text_color(theme.fg)
+        .child(title)
 }
 
 /// A small labelled chip (keyboard layout, later: tray-ish indicators).

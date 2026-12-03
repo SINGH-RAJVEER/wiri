@@ -199,6 +199,59 @@ fn events_are_published_and_the_client_reconnects() {
 }
 
 #[test]
+fn the_shell_config_survives_a_daemon_restart() {
+    use wiri_shell_core::config::{BarPosition, Module};
+
+    let name = unique_pipe();
+    let sub = wiri_shell_core::ipc::spawn(Some(name.clone()));
+
+    let mut conn = Instance::create(&name).accept();
+    conn.read_json().unwrap();
+    conn.send(&[ack()]);
+    let mut lines = replay(328756);
+    lines.push(json!({"type":"shell_config_changed","data":{"config":{
+        "on":true,"bar":{"position":"bottom","height":40,"left":["workspaces","sparkles"],"center":[],"right":["clock"]},
+        "clock":{"format":"%H:%M:%S"}}}}));
+    conn.send(&lines);
+    let s = wait_for(&sub.updates, "the replay with a config", |s| {
+        s.connected && s.config.is_some()
+    });
+    let config = s.config.clone().unwrap();
+    assert_eq!(config.bar.position, BarPosition::Bottom);
+    assert_eq!(config.bar.left, [Module::Workspaces, Module::Unknown]);
+    assert_eq!(s.windows.len(), 2);
+
+    // The daemon goes away: everything is cleared but the config.
+    conn.close();
+    let s = wait_for(&sub.updates, "the disconnect", |s| !s.connected);
+    assert_eq!(
+        s,
+        ShellState {
+            config: Some(config.clone()),
+            ..ShellState::default()
+        }
+    );
+
+    // A new daemon whose replay has no config yet: the old one is kept.
+    let mut conn = Instance::create(&name).accept();
+    conn.read_json().unwrap();
+    conn.send(&[ack()]);
+    conn.send(&replay(400000));
+    let s = wait_for(&sub.updates, "the reconnect", |s| {
+        s.connected && s.keyboard_layout.is_some()
+    });
+    assert_eq!(s.config.as_ref(), Some(&config));
+
+    // Then it sends its own, which replaces it.
+    conn.send(&[json!({"type":"shell_config_changed","data":{"config":{"bar":{"position":"top"}}}})]);
+    let s = wait_for(&sub.updates, "the new config", |s| {
+        s.config.as_ref().is_some_and(|c| c.bar.position == BarPosition::Top)
+    });
+    assert_eq!(s.config().bar.height, 32);
+    drop(conn);
+}
+
+#[test]
 fn a_refused_subscription_is_retried() {
     let name = unique_pipe();
     let sub = wiri_shell_core::ipc::spawn(Some(name.clone()));

@@ -5,7 +5,9 @@
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use windows::core::BOOL;
+use windows::core::{w, BOOL};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
@@ -61,10 +63,12 @@ unsafe extern "system" fn ctrl_handler(ctrl: u32) -> BOOL {
         let _ = quit.try_send(());
     }
     // Close gives us ~5 s before the process is killed; logoff/shutdown more.
+    // wiri stops a supervised shell with Ctrl+Break and terminates it after
+    // 3 s, so the fallback below must run well inside that.
     let (lock, cvar) = &DONE;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let (guard, timeout) = cvar
-        .wait_timeout_while(guard, Duration::from_millis(4000), |done| !*done)
+        .wait_timeout_while(guard, Duration::from_millis(2500), |done| !*done)
         .unwrap_or_else(|e| e.into_inner());
     drop(guard);
     if timeout.timed_out() {
@@ -76,4 +80,21 @@ unsafe extern "system" fn ctrl_handler(ctrl: u32) -> BOOL {
         appbar::remove_all();
     }
     BOOL(1)
+}
+
+/// Held for the life of the process: one wiri-shell per session.
+pub struct SingleInstance(#[allow(dead_code)] HANDLE);
+
+// The handle is only kept alive (released by the OS at exit), never used.
+unsafe impl Send for SingleInstance {}
+
+/// Claim the session-wide `Local\wiri-shell` mutex.  `None` when another
+/// wiri-shell already runs in this session: two would fight over the app bars
+/// and the taskbar (e.g. one started by wiri and one by `spawn-at-startup`).
+pub fn claim_single_instance() -> Option<SingleInstance> {
+    let handle = unsafe { CreateMutexW(None, true, w!("Local\\wiri-shell")) }.ok()?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return None;
+    }
+    Some(SingleInstance(handle))
 }

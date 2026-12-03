@@ -83,6 +83,16 @@ impl Theme {
         }
     }
 
+    /// Shrink the pill height to fit a bar this many logical pixels tall
+    /// (the config allows 16..=128; the tokens are sized for 32).
+    pub fn fit_to_bar(mut self, bar_height: u32) -> Self {
+        let room = px(bar_height as f32) - self.space_sm;
+        if self.pill_height > room {
+            self.pill_height = room.max(px(0.));
+        }
+        self
+    }
+
     /// Tokens that do not depend on light/dark.
     fn shared() -> Self {
         Self {
@@ -127,6 +137,14 @@ mod tests {
         assert!((l.fg.l - l.bg.l).abs() > 0.5);
         assert!((d.accent_fg.l - d.accent.l).abs() > 0.3);
         assert!((l.accent_fg.l - l.accent.l).abs() > 0.3);
+    }
+
+    #[test]
+    fn pills_fit_short_bars() {
+        assert_eq!(Theme::dark().fit_to_bar(32).pill_height, px(22.));
+        assert_eq!(Theme::dark().fit_to_bar(128).pill_height, px(22.));
+        assert_eq!(Theme::dark().fit_to_bar(20).pill_height, px(16.));
+        assert_eq!(Theme::dark().fit_to_bar(16).pill_height, px(12.));
     }
 
     #[test]

@@ -28,7 +28,9 @@
 //! ## Lifecycle
 //!
 //! `attach` → patch styles, subclass, `ABM_NEW`, `ABM_QUERYPOS`/`ABM_SETPOS`,
-//! move, show without activating.  The registration is removed (`ABM_REMOVE`)
+//! move, show without activating.  `set_geometry` (the config changed the
+//! edge or height) and `update_monitor` re-run `ABM_QUERYPOS`/`ABM_SETPOS` on
+//! the same registration.  The registration is removed (`ABM_REMOVE`)
 //! by `detach`, which runs on `WM_DESTROY`, when a bar's monitor disappears,
 //! from `on_app_quit`, after the gpui loop returns, and (as a last resort) from
 //! the console control handler, via `remove_all`.  Removing twice is harmless.
@@ -38,7 +40,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_TOP,
+    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM,
+    ABE_TOP,
     ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,
     ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
@@ -52,10 +55,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::monitors::{self, Rect};
+use wiri_shell_core::config::{BarConfig, BarPosition};
 
-/// A bar's height in logical pixels (DIPs).
-pub const BAR_HEIGHT_DIP: i32 = 32;
+use crate::monitors::{self, Rect};
 
 /// The shell's app bar notifications arrive as this message (`uCallbackMessage`).
 const MSG_APPBAR: u32 = WM_APP + 0x57;
@@ -66,11 +68,13 @@ const MSG_FULLSCREEN: u32 = WM_APP + 0x59;
 
 const SUBCLASS_ID: usize = 0x5749_5249; // "WIRI"
 
-/// Something the native side wants the gpui side to know about.
+/// Something the bars task (`bars::run`) must act on outside a gpui update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeEvent {
     /// Monitors were added, removed or changed resolution.
     DisplaysChanged,
+    /// The config's bar position or height changed (sent by the store).
+    GeometryChanged,
 }
 
 static EVENTS: OnceLock<async_channel::Sender<NativeEvent>> = OnceLock::new();
@@ -93,28 +97,76 @@ pub fn scale(dip: i32, dpi: u32) -> i32 {
     ((dip as i64 * dpi + 48) / 96) as i32
 }
 
-/// The bar's height in physical pixels on a monitor with this DPI.
-pub fn bar_height_px(dpi: u32) -> i32 {
-    scale(BAR_HEIGHT_DIP, dpi)
+/// Which edge a bar sits on and how tall it is: the part of the config that
+/// moves windows and changes work areas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub position: BarPosition,
+    /// Logical pixels (DIPs), 16..=128.
+    pub height_dip: u32,
 }
 
-/// What we ask the shell for: the top strip of the monitor, full width.
-pub fn requested_rect(monitor: Rect, height: i32) -> Rect {
-    Rect {
-        left: monitor.left,
-        top: monitor.top,
-        right: monitor.right,
-        bottom: monitor.top + height,
+impl Geometry {
+    pub const MIN_HEIGHT: u32 = 16;
+    pub const MAX_HEIGHT: u32 = 128;
+
+    /// From the config.  wiri validates the height; it is clamped here too so
+    /// a bogus value can never take a whole monitor.
+    pub fn of(bar: &BarConfig) -> Self {
+        Self {
+            position: bar.position,
+            height_dip: bar.height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT),
+        }
+    }
+
+    /// The height in physical pixels on a monitor with this DPI.
+    pub fn height_px(&self, dpi: u32) -> i32 {
+        scale(self.height_dip as i32, dpi)
+    }
+
+    fn edge(&self) -> u32 {
+        match self.position {
+            BarPosition::Top => ABE_TOP,
+            BarPosition::Bottom => ABE_BOTTOM,
+        }
+    }
+
+    /// What we ask the shell for: the top or bottom strip of the monitor,
+    /// full width.
+    pub fn requested_rect(&self, monitor: Rect, height: i32) -> Rect {
+        match self.position {
+            BarPosition::Top => Rect {
+                bottom: monitor.top + height,
+                ..monitor
+            },
+            BarPosition::Bottom => Rect {
+                top: monitor.bottom - height,
+                ..monitor
+            },
+        }
+    }
+
+    /// After `ABM_QUERYPOS` the shell may have moved our edge inwards
+    /// (another app bar on that edge, e.g. a taskbar) or trimmed the sides;
+    /// the height is ours to keep, so the inner side follows the granted
+    /// outer one.
+    pub fn granted_rect(&self, queried: Rect, height: i32) -> Rect {
+        match self.position {
+            BarPosition::Top => Rect {
+                bottom: queried.top + height,
+                ..queried
+            },
+            BarPosition::Bottom => Rect {
+                top: queried.bottom - height,
+                ..queried
+            },
+        }
     }
 }
 
-/// After `ABM_QUERYPOS` the shell may have moved the top edge down (another
-/// top app bar, e.g. a top taskbar) or trimmed the sides; for `ABE_TOP` the
-/// height is ours to keep, so the bottom follows the granted top.
-pub fn granted_rect(queried: Rect, height: i32) -> Rect {
-    Rect {
-        bottom: queried.top + height,
-        ..queried
+impl Default for Geometry {
+    fn default() -> Self {
+        Self::of(&BarConfig::default())
     }
 }
 
@@ -129,6 +181,7 @@ struct BarNative {
     device: String,
     monitor: Cell<Rect>,
     dpi: Cell<u32>,
+    geometry: Cell<Geometry>,
     hidden_for_fullscreen: Cell<bool>,
 }
 
@@ -148,13 +201,20 @@ fn appbar_data(hwnd: HWND) -> APPBARDATA {
 
 /// Make a gpui window a bar: styles, subclass, app bar registration, position,
 /// show.  Must run on the UI thread, outside any gpui update.
-pub fn attach(hwnd: HWND, device: String, monitor: Rect, dpi: u32) -> anyhow::Result<()> {
+pub fn attach(
+    hwnd: HWND,
+    device: String,
+    monitor: Rect,
+    dpi: u32,
+    geometry: Geometry,
+) -> anyhow::Result<()> {
     apply_styles(hwnd);
 
     let state = Box::new(BarNative {
         device,
         monitor: Cell::new(monitor),
         dpi: Cell::new(dpi),
+        geometry: Cell::new(geometry),
         hidden_for_fullscreen: Cell::new(false),
     });
     let refdata = Box::into_raw(state) as usize;
@@ -196,12 +256,34 @@ pub fn attach(hwnd: HWND, device: String, monitor: Rect, dpi: u32) -> anyhow::Re
     Ok(())
 }
 
-/// A bar's monitor changed geometry or DPI.  UI thread, outside gpui updates.
-pub fn update_monitor(hwnd: HWND, monitor: Rect, dpi: u32) {
+/// A bar's monitor changed geometry or DPI (and the bar takes `geometry`,
+/// in case that changed too).  UI thread, outside gpui updates.
+pub fn update_monitor(hwnd: HWND, monitor: Rect, dpi: u32, geometry: Geometry) {
     let refdata = refdata_of(hwnd);
     if let Some(state) = native(refdata) {
         state.monitor.set(monitor);
         state.dpi.set(dpi);
+        state.geometry.set(geometry);
+        reposition(hwnd, state);
+    }
+}
+
+/// The config moved the bar to another edge or changed its height.  The
+/// registration stays (an app bar may change edges with `ABM_QUERYPOS` +
+/// `ABM_SETPOS`, which also hands the old edge's space back), so this is a
+/// reposition, not a re-registration.  A bar hidden for a full-screen app
+/// takes the new geometry when it is shown again.  UI thread, outside gpui
+/// updates.  Does nothing when the geometry is unchanged.
+pub fn set_geometry(hwnd: HWND, geometry: Geometry) {
+    let refdata = refdata_of(hwnd);
+    let Some(state) = native(refdata) else {
+        return;
+    };
+    if state.geometry.replace(geometry) == geometry {
+        return;
+    }
+    tracing::info!(device = %state.device, ?geometry, "bar geometry changed");
+    if !state.hidden_for_fullscreen.get() {
         reposition(hwnd, state);
     }
 }
@@ -270,18 +352,19 @@ fn apply_styles(hwnd: HWND) {
     }
 }
 
-/// `ABM_QUERYPOS` + `ABM_SETPOS` for the top edge of the bar's monitor, then
+/// `ABM_QUERYPOS` + `ABM_SETPOS` for the bar's edge of its monitor, then
 /// move the window to the granted rect.
 fn reposition(hwnd: HWND, state: &BarNative) {
-    let height = bar_height_px(state.dpi.get());
-    let wanted = requested_rect(state.monitor.get(), height);
+    let geometry = state.geometry.get();
+    let height = geometry.height_px(state.dpi.get());
+    let wanted = geometry.requested_rect(state.monitor.get(), height);
     let mut granted = wanted;
     if is_registered(hwnd) {
         let mut abd = appbar_data(hwnd);
-        abd.uEdge = ABE_TOP;
+        abd.uEdge = geometry.edge();
         abd.rc = wanted.into();
         unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut abd) };
-        abd.rc = RECT::from(granted_rect(abd.rc.into(), height));
+        abd.rc = RECT::from(geometry.granted_rect(abd.rc.into(), height));
         unsafe { SHAppBarMessage(ABM_SETPOS, &mut abd) };
         granted = abd.rc.into();
     }
@@ -423,15 +506,53 @@ unsafe extern "system" fn subclass_proc(
 mod tests {
     use super::*;
 
+    fn geometry(position: BarPosition, height_dip: u32) -> Geometry {
+        Geometry {
+            position,
+            height_dip,
+        }
+    }
+
+    const PRIMARY: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1600,
+    };
+
     #[test]
     fn height_scales_with_dpi() {
-        assert_eq!(bar_height_px(96), 32);
-        assert_eq!(bar_height_px(120), 40);
-        assert_eq!(bar_height_px(144), 48);
-        assert_eq!(bar_height_px(168), 56);
-        assert_eq!(bar_height_px(192), 64);
+        let g = Geometry::default();
+        assert_eq!(g.height_dip, 32);
+        assert_eq!(g.height_px(96), 32);
+        assert_eq!(g.height_px(120), 40);
+        assert_eq!(g.height_px(144), 48);
+        assert_eq!(g.height_px(168), 56);
+        assert_eq!(g.height_px(192), 64);
         // 110 % rounds to nearest: 32 * 1.0833 = 34.67
-        assert_eq!(bar_height_px(104), 35);
+        assert_eq!(g.height_px(104), 35);
+        assert_eq!(geometry(BarPosition::Top, 40).height_px(144), 60);
+    }
+
+    #[test]
+    fn geometry_comes_from_the_config_clamped() {
+        let mut bar = BarConfig {
+            position: BarPosition::Bottom,
+            height: 28,
+            ..BarConfig::default()
+        };
+        assert_eq!(Geometry::of(&bar), geometry(BarPosition::Bottom, 28));
+        bar.height = 0;
+        assert_eq!(Geometry::of(&bar).height_dip, 16);
+        bar.height = 5000;
+        assert_eq!(Geometry::of(&bar).height_dip, 128);
+        assert_eq!(Geometry::default(), geometry(BarPosition::Top, 32));
+    }
+
+    #[test]
+    fn edges() {
+        assert_eq!(geometry(BarPosition::Top, 32).edge(), ABE_TOP);
+        assert_eq!(geometry(BarPosition::Bottom, 32).edge(), ABE_BOTTOM);
     }
 
     #[test]
@@ -444,19 +565,12 @@ mod tests {
 
     #[test]
     fn requested_rect_is_top_strip_of_monitor() {
-        let primary = Rect {
-            left: 0,
-            top: 0,
-            right: 2560,
-            bottom: 1600,
-        };
+        let top = geometry(BarPosition::Top, 32);
         assert_eq!(
-            requested_rect(primary, 48),
+            top.requested_rect(PRIMARY, 48),
             Rect {
-                left: 0,
-                top: 0,
-                right: 2560,
-                bottom: 48
+                bottom: 48,
+                ..PRIMARY
             }
         );
         // A monitor left of and above the primary has negative coordinates.
@@ -467,7 +581,7 @@ mod tests {
             bottom: 780,
         };
         assert_eq!(
-            requested_rect(secondary, 32),
+            top.requested_rect(secondary, 32),
             Rect {
                 left: -1920,
                 top: -300,
@@ -478,7 +592,33 @@ mod tests {
     }
 
     #[test]
+    fn requested_rect_is_bottom_strip_of_monitor() {
+        let bottom = geometry(BarPosition::Bottom, 32);
+        assert_eq!(
+            bottom.requested_rect(PRIMARY, 48),
+            Rect {
+                top: 1552,
+                ..PRIMARY
+            }
+        );
+        let secondary = Rect {
+            left: -1920,
+            top: -300,
+            right: 0,
+            bottom: 780,
+        };
+        assert_eq!(
+            bottom.requested_rect(secondary, 32),
+            Rect {
+                top: 748,
+                ..secondary
+            }
+        );
+    }
+
+    #[test]
     fn granted_rect_keeps_height_below_moved_top() {
+        let top = geometry(BarPosition::Top, 32);
         // Another top app bar (e.g. a top taskbar) took the first 40 px.
         let queried = Rect {
             left: 0,
@@ -487,7 +627,7 @@ mod tests {
             bottom: 48,
         };
         assert_eq!(
-            granted_rect(queried, 48),
+            top.granted_rect(queried, 48),
             Rect {
                 left: 0,
                 top: 40,
@@ -502,6 +642,35 @@ mod tests {
             right: 2500,
             bottom: 48,
         };
-        assert_eq!(granted_rect(queried, 48), queried);
+        assert_eq!(top.granted_rect(queried, 48), queried);
+    }
+
+    #[test]
+    fn granted_rect_keeps_height_above_moved_bottom() {
+        let bottom = geometry(BarPosition::Bottom, 32);
+        // The taskbar holds the bottom 48 px: the shell moves our bottom up
+        // and may leave the top where we asked.
+        let queried = Rect {
+            left: 0,
+            top: 1552,
+            right: 2560,
+            bottom: 1552,
+        };
+        assert_eq!(
+            bottom.granted_rect(queried, 48),
+            Rect {
+                left: 0,
+                top: 1504,
+                right: 2560,
+                bottom: 1552
+            }
+        );
+        let queried = Rect {
+            left: 60,
+            top: 1552,
+            right: 2500,
+            bottom: 1600,
+        };
+        assert_eq!(bottom.granted_rect(queried, 48), queried);
     }
 }
