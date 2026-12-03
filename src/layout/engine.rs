@@ -3886,8 +3886,7 @@ impl TilingEngine {
     /// Ask Windows to make `wid` the foreground window and remember that we did.
     ///
     /// Called for every user-driven focus change (hotkeys, IPC) and, once per
-    /// focus target, from the layout pass.  A refusal (foreground lock) is
-    /// logged once here and never retried until the focus target changes again.
+    /// focus target, from the layout pass. The backend logs any native refusal.
     fn activate_now(&mut self, wid: WindowId, backend: &BackendHandle) {
         if self.activation_suppressed || self.is_hidden_by_app(wid) {
             return;
@@ -3898,9 +3897,8 @@ impl TilingEngine {
         self.refresh_float_visibility_of_window(wid, backend);
         self.last_activated = Some(wid);
         match backend.activate_window(wid.as_isize()) {
-            // Windows does not always raise EVENT_SYSTEM_FOREGROUND for a request it
-            // accepted (or that was already satisfied): the live focus follows the
-            // native query instead of waiting for a notice that may never come.
+            // Cover an already-satisfied request immediately. The worker
+            // signals completion for requests that take effect later.
             Ok(()) => self.converge_live_focus(wid, backend),
             Err(e) => tracing::warn!(
                 "Could not bring {} to the foreground: {} (not retrying until focus moves)",

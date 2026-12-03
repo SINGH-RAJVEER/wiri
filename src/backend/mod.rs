@@ -1,4 +1,5 @@
 pub mod accent;
+mod activation;
 pub mod aumid;
 pub mod cbt_hook;
 pub mod cloak;
@@ -311,8 +312,7 @@ const SWITCH_SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis
 /// Wait until `is_foreground` reports the requested switch, for at most `deadline` by
 /// `elapsed`, reading it every `poll`. The first read is immediate and one more always
 /// follows the deadline, so a refused switch is judged exactly when the old fixed sleep
-/// judged it, while an accepted one returns as soon as it is visible: the caller holds the
-/// engine lock for this whole wait.
+/// judged it, while an accepted one returns as soon as it is visible.
 fn await_foreground_switch(
     deadline: std::time::Duration,
     poll: std::time::Duration,
@@ -483,6 +483,9 @@ pub enum BackendEvent {
     ForegroundChanged {
         hwnd: isize,
         stamp: ForegroundStamp,
+    },
+    WindowActivationCompleted {
+        hwnd: isize,
     },
     /// Actual native z-order changed (often reported on the desktop client).
     ZOrderChanged,
@@ -761,6 +764,7 @@ pub struct Backend {
     monitors: Arc<RwLock<HashMap<OutputId, MonitorInfo>>>,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     event_rx: RwLock<Option<mpsc::UnboundedReceiver<BackendEvent>>>,
+    activation: activation::Worker,
     running: Arc<parking_lot::Mutex<bool>>,
     display_change_deadline: Arc<parking_lot::Mutex<Option<Instant>>>,
     #[allow(dead_code)]
@@ -782,6 +786,7 @@ impl Backend {
             monitors: Arc::new(RwLock::new(HashMap::new())),
             event_tx: event_tx.clone(),
             event_rx: RwLock::new(Some(event_rx)),
+            activation: activation::Worker::start(event_tx.clone())?,
             running: Arc::new(parking_lot::Mutex::new(false)),
             display_change_deadline: Arc::new(parking_lot::Mutex::new(None)),
             winevent_hook: None,
@@ -892,6 +897,7 @@ impl Backend {
     pub fn handle(&self) -> BackendHandle {
         BackendHandle {
             event_tx: self.event_tx.clone(),
+            activation: Some(self.activation.clone()),
             windows: self.windows.clone(),
             monitors: self.monitors.clone(),
             running: self.running.clone(),
@@ -923,6 +929,7 @@ impl Backend {
 #[derive(Debug, Clone)]
 pub struct BackendHandle {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
+    activation: Option<activation::Worker>,
     windows: Arc<RwLock<HashMap<isize, WindowInfo>>>,
     monitors: Arc<RwLock<HashMap<OutputId, MonitorInfo>>>,
     running: Arc<parking_lot::Mutex<bool>>,
@@ -944,6 +951,7 @@ impl BackendHandle {
         let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
         Self {
             event_tx,
+            activation: None,
             windows: Arc::new(RwLock::new(HashMap::new())),
             monitors: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(parking_lot::Mutex::new(false)),
@@ -1470,12 +1478,17 @@ impl BackendHandle {
     ///   2. plain `SetForegroundWindow`;
     ///   3. inject a harmless key event (F24): the process that injected the
     ///      last input is the "input provider" and is allowed to switch;
-    ///   4. `AttachThreadInput` to the thread that owns the foreground;
-    ///   5. `SwitchToThisWindow`, the call Alt+Tab itself uses.
-    /// Returns an error only when every step failed; callers log that once and
-    /// do not retry (see `TilingEngine::activate_now`).
+    ///   4. `SwitchToThisWindow`, the call Alt+Tab itself uses.
+    /// Native activation runs on a separate thread. A successful return means
+    /// the request was queued.
     pub fn activate_window(&self, hwnd: isize) -> Result<()> {
-        activation_with_completion(hwnd, || self.activate_window_native(hwnd))
+        if let Some(worker) = &self.activation {
+            return worker.request(hwnd);
+        }
+        #[cfg(test)]
+        return activation_with_completion(hwnd, || Self::activate_window_native(hwnd, || false));
+        #[cfg(not(test))]
+        anyhow::bail!("foreground activation worker unavailable");
     }
 
     /// The native foreground window right now (0 for none): a fresh `GetForegroundWindow`
@@ -1491,7 +1504,7 @@ impl BackendHandle {
         activation_attempt_test_support::native_foreground().unwrap_or(0)
     }
 
-    fn activate_window_native(&self, hwnd: isize) -> Result<()> {
+    fn activate_window_native(hwnd: isize, superseded: impl Fn() -> bool) -> Result<()> {
         #[cfg(test)]
         if let Some(accepted) = activation_attempt_test_support::native_activation(hwnd) {
             return if accepted {
@@ -1528,6 +1541,9 @@ impl BackendHandle {
                 return Ok(());
             }
 
+            if superseded() {
+                anyhow::bail!("foreground activation superseded");
+            }
             // 3. Injected input lifts the foreground lock for this process.
             nudge_foreground_lock();
             if SetForegroundWindow(hwnd_win).as_bool() {
@@ -1538,46 +1554,23 @@ impl BackendHandle {
                 return Ok(());
             }
 
-            // 4. Share the input queue of the thread that owns the foreground.
-            let current_thread = windows::Win32::System::Threading::GetCurrentThreadId();
-            let fg_hwnd = GetForegroundWindow();
-            if !fg_hwnd.0.is_null() {
-                let fg_thread = GetWindowThreadProcessId(fg_hwnd, None);
-                if fg_thread != 0 && fg_thread != current_thread {
-                    let _ = windows::Win32::System::Threading::AttachThreadInput(
-                        current_thread,
-                        fg_thread,
-                        true,
-                    );
-                    let ok = SetForegroundWindow(hwnd_win).as_bool();
-                    let _ = windows::Win32::System::Threading::AttachThreadInput(
-                        current_thread,
-                        fg_thread,
-                        false,
-                    );
-                    if ok {
-                        debug!(
-                            "activate_window: AttachThreadInput+SetForegroundWindow OK hwnd={}",
-                            hwnd
-                        );
-                        return Ok(());
-                    }
-                }
+            if superseded() {
+                anyhow::bail!("foreground activation superseded");
             }
 
-            // 5. Alt+Tab's own entry point.
+            // 4. Use the shell switch without joining another thread's input queue.
             SwitchToThisWindow(hwnd_win, windows::Win32::Foundation::BOOL(1));
-            // It takes effect asynchronously; give it at most a moment before judging, but
-            // stop waiting (and release the engine lock the caller holds) as soon as the
-            // switch is visible instead of always sleeping the whole moment.
             let started = std::time::Instant::now();
             if await_foreground_switch(
                 SWITCH_SETTLE_DEADLINE,
                 SWITCH_SETTLE_POLL,
-                || GetForegroundWindow() == hwnd_win,
+                || superseded() || GetForegroundWindow() == hwnd_win,
                 || started.elapsed(),
                 std::thread::sleep,
             ) {
+                if superseded() {
+                    anyhow::bail!("foreground activation superseded");
+                }
                 debug!(
                     "activate_window: SwitchToThisWindow OK hwnd={} after {:?}",
                     hwnd,
@@ -1896,7 +1889,7 @@ impl BackendHandle {
 /// If a second backend implementation is ever added, the public symbol can be
 /// renamed in one step (alias → struct, struct → `WindowsBackend`).
 pub trait BackendApi: Send + Sync {
-    /// Bring a window to the foreground. Implementations may use SetForegroundWindow + AttachThreadInput.
+    /// Request that a window be brought to the foreground.
     fn activate_window(&self, hwnd: isize) -> Result<()>;
 
     /// Position a window. Flags are platform-specific (Win32 SET_WINDOW_POS_FLAGS).
