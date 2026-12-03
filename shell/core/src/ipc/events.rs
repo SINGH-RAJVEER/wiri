@@ -1,14 +1,16 @@
 //! Applying wiri's event stream to a [`ShellState`] (docs/IPC_PROTOCOL.md §6.2).
 //!
 //! Events arrive in wiri's adjacent envelope, `{"type":"<name>","data":{...}}`
-//! (§3.2).  The state events of §6.2 replace or patch the model; every other
-//! event (wiri's legacy `window_focused`, `workspace_switched`, ..., and
+//! (§3.2).  The state events of §6.2 replace or patch the model, and
+//! `shell_config_changed` replaces [`ShellState::config`]; every other event
+//! (wiri's legacy `window_focused`, `workspace_switched`, ..., and
 //! `config_loaded`, `window_layouts_changed` which the shell does not use) is
 //! ignored.
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::config::ShellConfig;
 use crate::model::{ShellState, Window, Workspace};
 
 /// What applying one line did.
@@ -111,7 +113,14 @@ struct OverviewOpenedOrClosed {
     is_open: bool,
 }
 
-fn parse<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
+/// `{"config": ShellConfig}` (docs/design/wiri-shell.md, "Config contract").
+/// `config` itself is required; its fields all default.
+#[derive(Deserialize)]
+struct ShellConfigChanged {
+    config: ShellConfig,
+}
+
+fn parse<T:serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
     serde_json::from_value(data).map_err(|e| e.to_string())
 }
 
@@ -220,6 +229,10 @@ impl Tracker {
                 let e: KeyboardLayoutSwitched = parse(data)?;
                 self.layout_idx = Some(e.idx);
                 self.sync_layout();
+            }
+            "shell_config_changed" => {
+                let e: ShellConfigChanged = parse(data)?;
+                state.config = Some(e.config);
             }
             _ => return Ok(Applied::Ignored),
         }
@@ -453,6 +466,85 @@ mod tests {
             assert!(t.apply_line(line).is_err(), "{line}");
         }
         assert_eq!(t.state, before);
+    }
+
+    #[test]
+    fn shell_config_changed_replaces_the_config() {
+        use crate::config::{BarPosition, Module};
+
+        let mut t = replayed();
+        assert_eq!(t.state.config, None);
+        assert_eq!(t.state.config(), &ShellConfig::default(), "defaults until one arrives");
+
+        let applied = t
+            .apply_line(r#"{"type":"shell_config_changed","data":{"config":{
+                "on":true,"replace_taskbar":true,
+                "bar":{"position":"bottom","height":40,"left":["clock"],"center":[],"right":["workspaces","title"]},
+                "clock":{"format":"%H:%M:%S"}}}}"#)
+            .unwrap();
+        assert_eq!(applied, Applied::Known);
+        let c = t.state.config.clone().unwrap();
+        assert!(c.on && c.replace_taskbar);
+        assert_eq!(c.bar.position, BarPosition::Bottom);
+        assert_eq!(c.bar.height, 40);
+        assert_eq!(c.bar.left, [Module::Clock]);
+        assert!(c.bar.center.is_empty());
+        assert_eq!(c.bar.right, [Module::Workspaces, Module::Title]);
+        assert_eq!(c.clock.format, "%H:%M:%S");
+        assert_eq!(t.state.config(), &c);
+        // The rest of the state is untouched.
+        assert_eq!(t.state.workspaces, replayed().state.workspaces);
+
+        // A later one replaces it whole: omitted fields are the defaults again.
+        t.apply_line(r#"{"type":"shell_config_changed","data":{"config":{}}}"#)
+            .unwrap();
+        assert_eq!(t.state.config, Some(ShellConfig::default()));
+
+        // Other events leave it alone.
+        t.apply_line(r#"{"type":"config_loaded","data":{"failed":false}}"#).unwrap();
+        t.apply_line(r#"{"type":"windows_changed","data":{"windows":[]}}"#).unwrap();
+        assert_eq!(t.state.config, Some(ShellConfig::default()));
+    }
+
+    #[test]
+    fn a_malformed_shell_config_changes_nothing() {
+        let mut t = replayed();
+        t.apply_line(r#"{"type":"shell_config_changed","data":{"config":{"bar":{"height":28}}}}"#)
+            .unwrap();
+        let before = t.state.clone();
+        for line in [
+            r#"{"type":"shell_config_changed","data":{}}"#,
+            r#"{"type":"shell_config_changed"}"#,
+            r#"{"type":"shell_config_changed","data":{"config":null}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"bar":{"height":"tall"}}}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"bar":{"height":-1}}}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"bar":{"position":"left"}}}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"bar":{"left":"clock"}}}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"bar":{"left":[7]}}}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"clock":{"format":3}}}}"#,
+            r#"{"type":"shell_config_changed","data":{"config":{"replace_taskbar":"yes"}}}"#,
+        ] {
+            assert!(t.apply_line(line).is_err(), "{line}");
+        }
+        assert_eq!(t.state, before);
+        assert_eq!(t.state.config().bar.height, 28);
+    }
+
+    #[test]
+    fn an_unknown_module_name_is_kept_as_unknown() {
+        use crate::config::Module;
+
+        let mut t = Tracker::default();
+        t.apply_line(r#"{"type":"shell_config_changed","data":{"config":{"bar":{
+            "left":["workspaces","sparkles"],"center":["from-the-future"],"right":["tray","clock"]}}}}"#)
+            .unwrap();
+        let bar = &t.state.config().bar;
+        assert_eq!(bar.left, [Module::Workspaces, Module::Unknown]);
+        assert_eq!(bar.center, [Module::Unknown]);
+        assert_eq!(bar.right, [Module::Tray, Module::Clock]);
+        assert!(!Module::Unknown.is_implemented());
+        assert!(!Module::Tray.is_implemented());
+        assert!(Module::Clock.is_implemented());
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 use serde::Deserialize;
 
+use crate::config::ShellConfig;
+
 /// A workspace (docs/IPC_PROTOCOL.md §6.2, "Workspace").
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Workspace {
@@ -70,9 +72,21 @@ pub struct ShellState {
     pub overview_open: bool,
     /// The current keyboard layout's name, if wiri reported one.
     pub keyboard_layout: Option<String>,
+    /// The last `shell { }` config wiri sent (`shell_config_changed`); `None`
+    /// until one arrives.  Unlike everything above, it is kept while the
+    /// daemon is unreachable and across a reconnect until the new daemon sends
+    /// its own, so the bar keeps its layout, position and taskbar setting
+    /// through a daemon restart instead of flickering to the defaults and back.
+    /// Read it through [`ShellState::config`].
+    pub config: Option<ShellConfig>,
 }
 
 impl ShellState {
+    /// The config in effect: the last one wiri sent, else the defaults.
+    pub fn config(&self) -> &ShellConfig {
+        self.config.as_ref().unwrap_or_else(|| ShellConfig::default_ref())
+    }
+
     /// The workspaces of one monitor, top to bottom.
     pub fn workspaces_on<'a>(&'a self, output: &'a str) -> impl Iterator<Item = &'a Workspace> + 'a {
         let mut list: Vec<&Workspace> = self

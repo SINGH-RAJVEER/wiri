@@ -11,7 +11,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use wiri_shell_core::ipc::CommandSender;
 
-use crate::appbar::{self, NativeEvent, BAR_HEIGHT_DIP};
+use crate::appbar::{self, Geometry, NativeEvent};
 use crate::monitors::{self, Monitor};
 use crate::state::Store;
 use crate::ui::Bar;
@@ -28,9 +28,12 @@ impl BarWindow {
     }
 }
 
-/// Open a bar on every monitor, then follow display changes until the app
-/// quits.  Display-change notifications are debounced: Windows sends a burst
-/// of `WM_DISPLAYCHANGE` (one per bar, sometimes several per change).
+/// Open a bar on every monitor, then follow display changes and config
+/// geometry changes until the app quits.  Display-change notifications are
+/// debounced: Windows sends a burst of `WM_DISPLAYCHANGE` (one per bar,
+/// sometimes several per change).  Geometry changes (position, height) are
+/// applied at once, to the existing app bar registrations; `reconcile` applies
+/// the current geometry too, so one swallowed by the debounce is not lost.
 pub async fn run(
     cx: &mut AsyncApp,
     store: Entity<Store>,
@@ -39,13 +42,26 @@ pub async fn run(
 ) {
     let mut bars: Vec<BarWindow> = Vec::new();
     reconcile(cx, &mut bars, &store, &commands);
-    while let Ok(NativeEvent::DisplaysChanged) = events.recv().await {
-        cx.background_executor()
-            .timer(Duration::from_millis(500))
-            .await;
-        while events.try_recv().is_ok() {}
-        tracing::info!("displays changed");
-        reconcile(cx, &mut bars, &store, &commands);
+    while let Ok(event) = events.recv().await {
+        match event {
+            NativeEvent::DisplaysChanged => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                while events.try_recv().is_ok() {}
+                tracing::info!("displays changed");
+                reconcile(cx, &mut bars, &store, &commands);
+            }
+            NativeEvent::GeometryChanged => {
+                let Ok(geometry) = store.read_with(cx, |store, _| store.geometry()) else {
+                    break;
+                };
+                // Outside any gpui update: this moves and resizes windows.
+                for bar in &bars {
+                    appbar::set_geometry(bar.hwnd(), geometry);
+                }
+            }
+        }
     }
 }
 
@@ -62,21 +78,28 @@ fn reconcile(
         tracing::warn!("no monitors; keeping the current bars");
         return;
     }
+    let geometry = store
+        .read_with(cx, |store, _| store.geometry())
+        .unwrap_or_default();
 
     for monitor in &monitors {
         match bars.iter_mut().find(|b| b.monitor.device == monitor.device) {
             Some(bar) if bar.monitor != *monitor => {
                 tracing::info!(device = %monitor.device, "monitor changed; repositioning its bar");
                 bar.monitor = monitor.clone();
-                appbar::update_monitor(bar.hwnd(), monitor.rect, monitor.dpi);
+                appbar::update_monitor(bar.hwnd(), monitor.rect, monitor.dpi, geometry);
             }
-            Some(_) => {}
-            None => match cx.update(|cx| open_bar(cx, monitor, store, commands)) {
+            Some(bar) => appbar::set_geometry(bar.hwnd(), geometry),
+            None => match cx.update(|cx| open_bar(cx, monitor, geometry, store, commands)) {
                 Ok(Ok((handle, hwnd))) => {
                     // Outside the gpui update: attaching moves the window.
-                    if let Err(e) =
-                        appbar::attach(hwnd, monitor.device.clone(), monitor.rect, monitor.dpi)
-                    {
+                    if let Err(e) = appbar::attach(
+                        hwnd,
+                        monitor.device.clone(),
+                        monitor.rect,
+                        monitor.dpi,
+                        geometry,
+                    ) {
                         tracing::error!(device = %monitor.device, "{e:#}");
                     }
                     bars.push(BarWindow {
@@ -107,6 +130,7 @@ fn reconcile(
 fn open_bar(
     cx: &mut App,
     monitor: &Monitor,
+    geometry: Geometry,
     store: &Entity<Store>,
     commands: &CommandSender,
 ) -> anyhow::Result<(WindowHandle<Bar>, HWND)> {
@@ -121,7 +145,7 @@ fn open_bar(
         ),
         size: size(
             px(monitor.rect.width() as f32 / scale),
-            px(BAR_HEIGHT_DIP as f32),
+            px(geometry.height_dip as f32),
         ),
     };
     let options = WindowOptions {

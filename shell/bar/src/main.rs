@@ -6,6 +6,7 @@ mod clock;
 mod lifecycle;
 mod monitors;
 mod state;
+mod taskbar;
 mod theme;
 mod ui;
 
@@ -13,7 +14,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use gpui::{App, Application};
-use wiri_shell_core::{ipc, taskbar};
+use wiri_shell_core::ipc;
+
+use crate::taskbar::Taskbar;
 
 const USAGE: &str = "\
 wiri-shell: a status bar for the wiri window manager
@@ -22,7 +25,8 @@ USAGE: wiri-shell [OPTIONS]
 
 OPTIONS:
   --pipe <PATH>        wiri's IPC pipe (default: WIRI_PIPE, else wiri's default)
-  --hide-taskbar       hide the Windows taskbar while running (restored on exit)
+  --hide-taskbar       hide the Windows taskbar while running, whatever the
+                       config says (restored on exit)
   --restore-taskbar    restore a taskbar left hidden by a crashed run, then exit
   --exit-after <SECS>  debug: quit cleanly after SECS seconds
   -h, --help           print this help
@@ -74,14 +78,31 @@ impl Args {
     }
 }
 
-fn init_tracing() {
+/// Logs to stderr and, when `to_file`, also to `%LOCALAPPDATA%\wiri\wiri-shell.log`
+/// (started fresh each run): under wiri the shell has no visible console, so
+/// the file is the only place its messages can be read.
+fn init_tracing(to_file: bool) {
+    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let file = to_file.then(log_file).flatten();
     // Also captures gpui's `log` records (tracing-subscriber's tracing-log).
-    let _ = tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .try_init();
+        .with_ansi(false);
+    let _ = match file {
+        Some(file) => builder
+            .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
+            .try_init(),
+        None => builder.with_writer(std::io::stderr).try_init(),
+    };
+}
+
+fn log_file() -> Option<std::fs::File> {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("wiri");
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::File::create(dir.join("wiri-shell.log")).ok()
 }
 
 /// Removes the app bars on every way out of `main`, including a panic unwind
@@ -106,10 +127,20 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    init_tracing();
+    // Before logging to the file, so a second instance can't truncate the
+    // running one's log.
+    let Some(_instance) = lifecycle::claim_single_instance() else {
+        init_tracing(false);
+        tracing::error!(
+            "another wiri-shell is already running in this session; quit it first \
+             (if wiri starts the shell, remove any `spawn-at-startup \"wiri-shell.exe\"`)"
+        );
+        return ExitCode::from(3);
+    };
+    init_tracing(true);
 
     if args.restore_taskbar {
-        return match taskbar::restore_after_crash() {
+        return match wiri_shell_core::taskbar::restore_after_crash() {
             Ok(()) => {
                 tracing::info!("taskbar restored");
                 ExitCode::SUCCESS
@@ -122,37 +153,33 @@ fn main() -> ExitCode {
     }
 
     lifecycle::make_dpi_aware();
-    if let Err(e) = taskbar::restore_after_crash() {
+    if let Err(e) = wiri_shell_core::taskbar::restore_after_crash() {
         tracing::warn!("restoring the taskbar after a previous run: {e:#}");
     }
 
     // Declaration order is drop order reversed: `_cleanup` (app bars) drops
-    // first, then `_taskbar` (taskbar shown again), then we signal the
-    // console handler.
-    let _taskbar = if args.hide_taskbar {
-        match taskbar::TaskbarGuard::hide() {
-            Ok(guard) => Some(guard),
-            Err(e) => {
-                tracing::error!("hiding the taskbar: {e:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // first, then `_taskbar` (taskbar shown again, if the flag or the config
+    // hid it), then we signal the console handler.
+    let (taskbar, _taskbar) = Taskbar::new();
+    if args.hide_taskbar {
+        // The forced override: hidden before the first bar opens, and kept
+        // whatever the config says.
+        taskbar.set_wanted(true);
+    }
     let _cleanup = Cleanup;
 
     let (quit_tx, quit_rx) = async_channel::bounded::<()>(1);
     lifecycle::install_ctrl_handler(quit_tx);
 
     let (events_tx, events_rx) = async_channel::unbounded();
-    appbar::set_event_sink(events_tx);
+    appbar::set_event_sink(events_tx.clone());
 
     let ipc::Subscription { updates, commands } = ipc::spawn(args.pipe.clone());
     let exit_after = args.exit_after;
+    let hide_taskbar = args.hide_taskbar;
 
     Application::new().run(move |cx: &mut App| {
-        let store = state::Store::start(cx, updates);
+        let store = state::Store::start(cx, updates, events_tx, taskbar, hide_taskbar);
 
         cx.on_app_quit(|_| {
             appbar::remove_all();
