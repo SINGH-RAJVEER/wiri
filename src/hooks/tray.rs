@@ -546,34 +546,50 @@ impl TrayIcon {
                 return false;
             }
         };
-        let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-
-        unsafe {
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
-            nid.uFlags = NIF_INFO;
-            (nid.dwInfoFlags, nid.hBalloonIcon) = crate::branding::balloon_icon();
-
-            // szInfoTitle (max 64 units including the null)
-            let title_wide: Vec<u16> = title.encode_utf16().collect();
-            let title_len = title_wide.len().min(nid.szInfoTitle.len() - 1);
-            nid.szInfoTitle[..title_len].copy_from_slice(&title_wide[..title_len]);
-
-            // szInfo (max 256 units including the null)
-            let msg_wide: Vec<u16> = message.encode_utf16().collect();
-            let msg_len = msg_wide.len().min(nid.szInfo.len() - 1);
-            nid.szInfo[..msg_len].copy_from_slice(&msg_wide[..msg_len]);
-
-            if !Shell_NotifyIconW(NIM_MODIFY, &nid as *const _ as *const _).as_bool() {
-                tracing::debug!("try_balloon: Shell_NotifyIconW NIM_MODIFY failed");
-                return false;
-            }
-        }
-        true
+        balloon_on(HWND(hwnd_val as *mut std::ffi::c_void), title, message)
     }
+}
 
+/// A balloon on wiri's tray icon from any thread (a background task that has no `TrayIcon`).
+/// False when there is no tray icon (`--no-tray`, not created yet) or the shell refused it.
+pub fn balloon(title: &str, message: &str) -> bool {
+    let Some(raw) = *TRAY_HWND.lock() else {
+        tracing::debug!("balloon: no tray icon");
+        return false;
+    };
+    balloon_on(HWND(raw as *mut std::ffi::c_void), title, message)
+}
+
+/// `NIM_MODIFY` with a balloon.  The title is cut to 63 and the message to 255 UTF-16 units,
+/// each ended by a null as the shell requires.
+fn balloon_on(hwnd: HWND, title: &str, message: &str) -> bool {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        (nid.dwInfoFlags, nid.hBalloonIcon) = crate::branding::balloon_icon();
+
+        // szInfoTitle (max 64 units including the null)
+        let title_wide: Vec<u16> = title.encode_utf16().collect();
+        let title_len = title_wide.len().min(nid.szInfoTitle.len() - 1);
+        nid.szInfoTitle[..title_len].copy_from_slice(&title_wide[..title_len]);
+
+        // szInfo (max 256 units including the null)
+        let msg_wide: Vec<u16> = message.encode_utf16().collect();
+        let msg_len = msg_wide.len().min(nid.szInfo.len() - 1);
+        nid.szInfo[..msg_len].copy_from_slice(&msg_wide[..msg_len]);
+
+        if !Shell_NotifyIconW(NIM_MODIFY, &nid as *const _ as *const _).as_bool() {
+            tracing::debug!("try_balloon: Shell_NotifyIconW NIM_MODIFY failed");
+            return false;
+        }
+    }
+    true
+}
+
+impl TrayIcon {
     pub fn set_icon(
         &mut self,
         _icon: windows::Win32::UI::WindowsAndMessaging::HICON,

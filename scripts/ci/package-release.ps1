@@ -4,7 +4,10 @@ param(
     [Parameter(Mandatory = $true)][string]$Out,
     [Parameter(Mandatory = $true)][string]$Tag,
     [Parameter(Mandatory = $true)][string]$Target,
-    [string]$SourceRoot = (Join-Path $PSScriptRoot '..\..')
+    [string]$SourceRoot = (Join-Path $PSScriptRoot '..\..'),
+    # wiri-shell.exe is built from its own Cargo workspace (shell/), so it has its own target
+    # directory: shell\target\release. Defaults to Bin.
+    [string]$ShellBin
 )
 
 Set-StrictMode -Version Latest
@@ -42,16 +45,20 @@ function Assert-PeMachine([string]$Path, [int]$Machine) {
 }
 
 $Bin = (Get-Item -LiteralPath $Bin).FullName
+if ([string]::IsNullOrEmpty($ShellBin)) { $ShellBin = $Bin }
+$ShellBin = (Get-Item -LiteralPath $ShellBin).FullName
 $SourceRoot = (Get-Item -LiteralPath $SourceRoot).FullName
 $files = [ordered]@{
     'wiri.exe' = (Join-Path $Bin 'wiri.exe')
     'wiri-ctl.exe' = (Join-Path $Bin 'wiri-ctl.exe')
     # Wiri opens Settings (tray, shortcut guide) from this file next to wiri.exe.
     'wiri-settings.exe' = (Join-Path $Bin 'wiri-settings.exe')
+    # Wiri starts the status bar (shell { on }) from this file next to wiri.exe.
+    'wiri-shell.exe' = (Join-Path $ShellBin 'wiri-shell.exe')
     'README.md' = (Join-Path $SourceRoot 'README.md')
     'default_config.kdl' = (Join-Path $SourceRoot 'resources\default_config.kdl')
 }
-foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { Assert-PeMachine $files[$name] $machines[$Target] }
+foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { Assert-PeMachine $files[$name] $machines[$Target] }
 foreach ($name in @('README.md', 'default_config.kdl')) {
     $file = Get-Item -LiteralPath $files[$name]
     if ($file.PSIsContainer -or $file.Length -eq 0) { throw "Required nonempty file: $name" }

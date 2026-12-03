@@ -11,6 +11,7 @@ pub mod parse;
 pub mod recent_windows_config;
 pub mod reload;
 pub mod search;
+pub mod shell_config;
 pub mod types;
 mod validation;
 

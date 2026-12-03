@@ -762,6 +762,10 @@ pub enum IpcMessage {
     /// Native settings identity; read-only and scoped to this user/session pipe.
     #[serde(rename = "settings_status")]
     SettingsStatus,
+    /// The `shell { }` section of the config in use, as `shell_config_changed` carries it:
+    /// `{"config": ShellConfig}`.  Read-only.
+    #[serde(rename = "shell_config")]
+    ShellConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -877,6 +881,14 @@ pub enum IpcEvent {
         error: Option<String>,
         #[serde(default)]
         warnings: u32,
+    },
+
+    /// The `shell { }` section wiri-shell runs with (`shell/core/src/config.rs` is its
+    /// contract).  Part of the state a new subscriber is told first, right after
+    /// `config_loaded`; then sent again when a reload changes the section.
+    #[serde(rename = "shell_config_changed")]
+    ShellConfigChanged {
+        config: crate::config::shell_config::ShellConfig,
     },
 
     /// Fired when keyboard focus moves to a different tracked window.

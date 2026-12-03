@@ -168,6 +168,26 @@ hotkey-overlay {
     skip-at-startup
 }
 
+// wiri-shell: a status bar on every monitor (wiri-shell.exe, next to wiri.exe).
+// Wiri starts it, restarts it if it crashes, and stops it on exit.
+// Without a shell block the bar is off; `off` here turns it off too.
+shell {
+    on
+    // replace-taskbar        // hide the Windows taskbar while the bar runs
+    bar {
+        position "top"        // "top" or "bottom"
+        height 32             // 16 to 128 logical pixels
+        // Modules: workspaces, title, keyboard-layout, clock. Also accepted, and shown
+        // in a later release: volume, network, bluetooth, battery, media, tray.
+        left "workspaces"
+        center "title"
+        right "keyboard-layout" "clock"
+    }
+    clock {
+        format "%H:%M"        // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
+    }
+}
+
 screenshot-path "~/Pictures/Screenshots/%Y-%m-%d %H-%M-%S.png"
 
 window-rule {

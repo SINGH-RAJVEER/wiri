@@ -154,9 +154,9 @@ Wiri replies include additive `schema_version: "1.3"`; niri envelopes keep one k
 
 Before any change the stream carries the **current state** as events (niri's event stream:
 `workspaces_changed`, `windows_changed`, `overview_opened_or_closed`,
-`keyboard_layouts_changed`, `config_loaded`; see [§6](#6-event-types)). The filter applies
-to them too, so the example above, which names two other types, sees none of them; a
-subscription without a filter starts with all five.
+`keyboard_layouts_changed`, `config_loaded`, `shell_config_changed`; see
+[§6](#6-event-types)). The filter applies to them too, so the example above, which names two
+other types, sees none of them; a subscription without a filter starts with all six.
 
 ---
 
@@ -502,6 +502,7 @@ Set the active workspace's layout mode.
 | `get_state` | — | Full engine state: windows + workspaces |
 | `subscribe_events` | `event_types: string[]` | Subscribe to live events (see §6) |
 | `reload_config` | — | Hot-reload config.kdl |
+| `shell_config` | — | The `shell { }` section in use, read-only: `result` is `{"config": ShellConfig}`, the same object as the `data` of [`shell_config_changed`](#shell_config_changed) (the defaults, shell off, when the config has no `shell` section) |
 | `quit` | — | Gracefully shut down the wiri daemon |
 | `spawn_command` | `command: string`, `args?: string[]` | Spawn an external process; with `args` the arguments are passed intact, without it `command` is split like a Windows command line (quoted paths with spaces work) and the program is searched on PATH |
 | `run_action` (also `action`) | `name: string` (also `action`), `args?: (string \| number \| boolean)[]`, `quoted?: boolean[]` | Run any action by its niri name as if its key were pressed (`wiri-ctl action focus-column-left`, `wiri-ctl action set-column-width +10%`); `args` are the words after the action name in a `binds {}` line; see [§4.8](#48-running-actions) |
@@ -887,6 +888,7 @@ what changes, so it never has to ask.**  Right after the ack the stream carries,
 3. `overview_opened_or_closed` - whether the overview is open,
 4. `keyboard_layouts_changed` - loaded names and foreground-thread current index,
 5. `config_loaded` - how the config loaded at startup or the last time it was reloaded,
+6. `shell_config_changed` - the `shell { }` section in use (wiri-shell's bar, clock and OSD options),
 
 and then the deltas.  A client keeps its model by replacing the workspaces on `workspaces_changed`
 and the windows on `windows_changed`, and applying the other events to them:
@@ -907,6 +909,7 @@ and the windows on `windows_changed`, and applying the other events to them:
 | `keyboard_layouts_changed` `{keyboard_layouts}` | replaces names and current index |
 | `keyboard_layout_switched` `{idx}` | changes only the current index |
 | `overview_opened_or_closed` `{is_open}` | the overview is open or not |
+| `shell_config_changed` `{config}` | replaces the `shell { }` section it knew |
 
 The events are derived from the state of the layout engine, not from what happened to produce it:
 whatever changes a window or workspace - a key, `wiri-ctl`, the mouse, an application, a config reload -
@@ -1196,6 +1199,36 @@ the `reload_config` request was processed, or **Reload config** was chosen in th
 balloon with the same text is shown when `failed` is true.  Also the last thing of the state a new
 subscriber is told first (§6.2): how the config loaded at startup, or the last reload since.  After a
 config with errors at startup it is `failed: true` and wiri runs on its defaults.
+
+---
+
+### `shell_config_changed`
+
+The `shell { }` section of the config in use: what wiri-shell (the status bar wiri starts when the
+section says `on`) shows and how.  wiri parses and validates the KDL; the shell never reads the
+file.  The shape is the contract in `shell/core/src/config.rs` (`ShellConfig`).
+
+```json
+{"type":"shell_config_changed","data":{"config":{"on":true,"replace_taskbar":false,"bar":{"position":"top","height":32,"left":["workspaces"],"center":["title"],"right":["keyboard-layout","clock"]},"clock":{"format":"%H:%M"},"osd":{"volume":false,"brightness":false}}}}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `config.on` | `bool` | wiri runs and supervises wiri-shell (`shell { on }`); `false` without a `shell` section |
+| `config.replace_taskbar` | `bool` | Hide the Windows taskbar while the shell runs (`replace-taskbar`) |
+| `config.bar.position` | `"top"` or `"bottom"` | The edge of every monitor the bar sits on |
+| `config.bar.height` | `number` | Logical pixels, 16 to 128 |
+| `config.bar.left`, `config.bar.center`, `config.bar.right` | `string[]` | The modules of each zone, in order: `workspaces`, `title`, `keyboard-layout`, `clock`, `volume`, `network`, `bluetooth`, `battery`, `media`, `tray` (a later wiri may add names; a client skips the ones it does not know) |
+| `config.clock.format` | `string` | strftime-style, never empty |
+| `config.osd.volume`, `config.osd.brightness` | `bool` | Replace the Windows volume / brightness on-screen display |
+
+Names are snake_case in JSON and kebab-case in the KDL (`replace-taskbar`); module names and the
+position are kebab-case in both.
+
+**When:** part of the state a new subscriber is told first, right after `config_loaded` (§6.2), and
+sent again after a reload that changes the section (a reload that leaves it as it was sends
+nothing; a reload that fails sends nothing, the last good section stays).  `shell_config` (§4.7)
+answers with the same object.  Not sent in niri's dialect.
 
 ---
 
@@ -1620,7 +1653,8 @@ if event.get("type") == "workspace_switched":
 
 Subscribe with an empty filter and keep a model: the stream starts with the whole state
 (`workspaces_changed`, `windows_changed`, `overview_opened_or_closed`,
-`keyboard_layouts_changed`, `config_loaded`) and goes on with the changes (§6.2), so there is
+`keyboard_layouts_changed`, `config_loaded`, `shell_config_changed`) and goes on with the
+changes (§6.2), so there is
 nothing to query first and nothing to poll.
 
 ```python

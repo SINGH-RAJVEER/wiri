@@ -48,11 +48,15 @@ try {
         $bin = Join-Path $root $target
         New-Item -ItemType Directory -Path $bin | Out-Null
         foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) $machines[$target] }
+        # wiri-shell.exe comes from its own Cargo workspace's target directory.
+        $shellBin = Join-Path $root "$target-shell"
+        New-Item -ItemType Directory -Path $shellBin | Out-Null
+        New-PeFixture (Join-Path $shellBin 'wiri-shell.exe') $machines[$target]
         # Exercise both the optional-license and no-license layouts.
         if ($target -eq 'aarch64-pc-windows-msvc') {
             [IO.File]::WriteAllText((Join-Path $source 'LICENSE'), 'Fixture license')
         }
-        $packageArgs = @{ Bin = $bin; Out = $out; Tag = $tag; Target = $target; SourceRoot = $source }
+        $packageArgs = @{ Bin = $bin; ShellBin = $shellBin; Out = $out; Tag = $tag; Target = $target; SourceRoot = $source }
         $result = & $helper @packageArgs
         $zipName = "wiri-${tag}-${target}.zip"
         Assert ($result.Zip -ceq (Join-Path $out $zipName)) 'Wrong ZIP filename'
@@ -62,6 +66,8 @@ try {
             'wiri-ctl.exe' = (Join-Path $bin 'wiri-ctl.exe')
             # The tray, the shortcut guide and the Start menu open Settings from this file.
             'wiri-settings.exe' = (Join-Path $bin 'wiri-settings.exe')
+            # Wiri starts the status bar from this file next to wiri.exe.
+            'wiri-shell.exe' = (Join-Path $shellBin 'wiri-shell.exe')
             'README.md' = (Join-Path $source 'README.md')
             'default_config.kdl' = (Join-Path $source 'resources\default_config.kdl')
         }
@@ -95,7 +101,16 @@ try {
     }
 
     $bin = Join-Path $root 'x86_64-pc-windows-msvc'
-    $packageArgs = @{ Bin = $bin; Out = $out; Tag = $tag; Target = 'x86_64-pc-windows-msvc'; SourceRoot = $source }
+    $shellBin = Join-Path $root 'x86_64-pc-windows-msvc-shell'
+    $packageArgs = @{ Bin = $bin; ShellBin = $shellBin; Out = $out; Tag = $tag; Target = 'x86_64-pc-windows-msvc'; SourceRoot = $source }
+    # Without ShellBin, wiri-shell.exe is taken from Bin, and is required.
+    $sameDir = $packageArgs.Clone(); $sameDir.Remove('ShellBin'); $sameDir.Out = Join-Path $root 'same-dir'
+    Assert-Throws { & $helper @sameDir } 'wiri-shell\.exe'
+    Copy-Item -LiteralPath (Join-Path $shellBin 'wiri-shell.exe') -Destination (Join-Path $bin 'wiri-shell.exe')
+    $result = & $helper @sameDir
+    $archive = [IO.Compression.ZipFile]::OpenRead($result.Zip)
+    try { Assert (@($archive.Entries | Where-Object { $_.FullName -ceq 'wiri-shell.exe' }).Count -eq 1) 'ShellBin did not default to Bin' } finally { $archive.Dispose() }
+    Remove-Item -LiteralPath (Join-Path $bin 'wiri-shell.exe')
     foreach ($safeTag in @('v', 'v-snapshot')) {
         $valid = $packageArgs.Clone(); $valid.Tag = $safeTag
         $result = & $helper @valid
@@ -110,8 +125,8 @@ try {
         $invalid = $packageArgs.Clone(); $invalid.Target = $badTarget
         Assert-Throws { & $helper @invalid } 'Unsupported target'
     }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) {
-        $path = Join-Path $bin $name
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) {
+        $path = if ($name -eq 'wiri-shell.exe') { Join-Path $shellBin $name } else { Join-Path $bin $name }
         New-PeFixture $path 0xAA64
         Assert-Throws { & $helper @packageArgs } 'PE machine'
         [IO.File]::WriteAllBytes($path, [byte[]]::new(0x98))

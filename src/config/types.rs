@@ -36,6 +36,9 @@ pub struct Config {
     pub accessibility: bool,
     /// niri `debug { … }`: the one option with a Windows meaning.
     pub debug: DebugConfig,
+    /// `shell { }`: whether wiri runs wiri-shell, and the options it forwards to the shell over
+    /// IPC (`shell_config_changed`).  Off without the section.
+    pub shell: super::shell_config::ShellConfig,
 }
 
 /// niri's `debug {}` section. Only `strict-new-window-focus-policy` has a Windows counterpart;
@@ -88,6 +91,7 @@ impl Default for Config {
             disable_failed_config_notification: false,
             accessibility: true,
             debug: DebugConfig::default(),
+            shell: super::shell_config::ShellConfig::default(),
         }
     }
 }

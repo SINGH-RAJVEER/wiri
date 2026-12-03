@@ -5,6 +5,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- A `shell { }` config section runs wiri-shell, the status bar. `on` starts it, and Wiri
+  restarts it with backoff if it crashes and stops it on exit or on a reload that turns it off.
+  `replace-taskbar`, `bar { position; height; left; center; right }`, `clock { format }` and
+  `osd { volume; brightness }` configure it, with the same error reporting as other sections.
+  Without the section the bar stays off. The bundled config for new installs turns it on.
+  `--no-autostart` keeps it from starting.
+- IPC: the `shell_config_changed` event carries the section. Subscribers get it right after
+  `config_loaded` when they subscribe, and again when a reload changes the section. A
+  `shell_config` request returns the same object.
+- Release ZIPs include `wiri-shell.exe`.
 - Tiles follow work-area changes at once: an app bar appearing, moving or closing, or the
   taskbar being hidden or set to auto-hide, re-lays out the affected monitors (previously
   only a display change did). Windows of `wiri-shell.exe` are never managed.
