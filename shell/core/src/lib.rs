@@ -6,6 +6,7 @@
 //!
 //! Nothing here depends on a UI toolkit, so it builds and tests quickly.
 
+pub mod config;
 pub mod ipc;
 pub mod model;
 #[cfg(windows)]

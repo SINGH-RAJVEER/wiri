@@ -1,6 +1,18 @@
 # wiri-shell: replacing the Windows shell UI
 
-Status: plan. The first bar exists (`shell/`); everything below builds on it.
+Status: in progress. All shell work lives in the `shell` jj workspace (`wiri-ws-shell`).
+
+## Progress
+
+| Milestone | State |
+| --- | --- |
+| First bar: IPC client, taskbar guard, GPUI app bar per monitor | Done |
+| wiri re-lays out on work-area change; ignores `wiri-shell.exe` windows | Done |
+| M0: GPUI idles at 0 CPU; shell perf script | In progress |
+| M1: `shell { }` config, wiri supervises the shell, taskbar live test | In progress |
+| M2: panels and providers | Not started |
+| M3: tray host and launcher | Not started |
+| M4: offload Windows, measured | Not started |
 
 ## Goals
 
@@ -85,6 +97,16 @@ shell {
     clock { format "%H:%M" }
 }
 ```
+
+### Config contract
+
+`shell/core/src/config.rs` (`ShellConfig`) is the source of truth for the shape. wiri parses the
+KDL above, validates it (module names from `Module::NAMES`, height 16..=128, a non-empty clock
+format) and sends it as `{"type":"shell_config_changed","data":{"config":ShellConfig}}`, after
+`config_loaded` in the state-first replay and again on every reload that changes it. KDL names are
+kebab-case (`replace-taskbar`), JSON names snake_case (`replace_taskbar`); module names are
+kebab-case in both. Without a `shell { }` section the shell is off; the bundled default config for
+new installs turns it on.
 
 ## Providers (M2)
 
