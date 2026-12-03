@@ -19,3 +19,8 @@ async-channel = "2.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wiri-shell-core = { path = "core" }
+
+# gpui 0.2.2 with its Windows vsync thread parked while no window wants a frame
+# (idle CPU 2.5% of a core -> 0). See vendor/README.md and vendor/gpui-idle-vsync.patch.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
