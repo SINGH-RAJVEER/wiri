@@ -27,8 +27,8 @@
 //!   and the monitor clips the strip horizontally.
 //!
 //! Windows cannot rescale a live HWND, so wiri draws the same rectangles out of
-//! DWM thumbnails. Short strips can slide fully into view. Longer strips
-//! keep the configured zoom and can extend past the edges of the monitor.
+//! DWM thumbnails. Each row's current window is centred horizontally; the rest of the
+//! strip keeps the configured zoom and extends past the edges of the monitor.
 
 use crate::utils::{Point, Rect, Size};
 
@@ -279,6 +279,14 @@ pub(super) fn strip_shift((left, right): (i32, i32), view: Rect, progress: f64) 
     let align_right = f64::from(view.right()) - f64::from(right);
     let shift = 0.0_f64.clamp(align_left.min(align_right), align_left.max(align_right));
     (shift * progress).round() as i32
+}
+
+/// Centre a row's current window horizontally in the view. The rest of the strip keeps
+/// its spacing and overflows past the monitor edges on either side.
+pub(super) fn centre_shift(focus: Rect, view: Rect, progress: f64) -> i32 {
+    let view_centre = f64::from(view.loc.x) + f64::from(view.size.w) / 2.0;
+    let focus_centre = f64::from(focus.loc.x) + f64::from(focus.size.w) / 2.0;
+    ((view_centre - focus_centre) * progress).round() as i32
 }
 
 /// The visible part of a thumbnail inside its published clip.

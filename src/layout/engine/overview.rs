@@ -445,6 +445,8 @@ impl TilingEngine {
             self.overview_depth(output),
         );
         let mut strips = Vec::with_capacity(workspaces.len());
+        // The active row's current window: the one a unified-grid camera centres on.
+        let mut active_focus = None;
         let mut tiles = std::collections::HashMap::new();
         let can_preview =
             |wid| !self.native_move_resize_active(wid) && !self.minimized.contains_key(&wid);
@@ -484,7 +486,15 @@ impl TilingEngine {
                     (wid, project(rect))
                 })
                 .collect();
-            strips.push((clip, strip));
+            // The row's current window, which the overview centres horizontally.
+            let focus = ws
+                .active_window
+                .and_then(|active| strip.iter().find(|(wid, _)| *wid == active))
+                .map(|(_, rect)| *rect);
+            if id == monitor.active_workspace {
+                active_focus = focus;
+            }
+            strips.push((clip, focus, strip));
 
             // Floating windows are not part of the grid (`docs/design/unified-grid.md`):
             // their rects are already screen positions in their own workspace, so the
@@ -504,21 +514,31 @@ impl TilingEngine {
                 tiles.insert(wid, OverviewTile { rect, clip });
             }
         }
-        // Use a single horizontal shift in unified-grid mode to keep columns aligned.
-        let shared_span = monitor_camera.and_then(|_| {
-            overview_geometry::strip_span(
-                strips
+        // Each row centres its current window and lets its other columns overflow off the
+        // sides. A row without a current window falls back to keeping its strip in view.
+        // Unified-grid uses one shift (the active row's) so the columns stay aligned.
+        let shift_for = |focus: Option<Rect>, rects: &mut dyn Iterator<Item = Rect>| {
+            focus
+                .map(|rect| overview_geometry::centre_shift(rect, view, shift_progress))
+                .or_else(|| {
+                    overview_geometry::strip_span(rects)
+                        .map(|span| overview_geometry::strip_shift(span, view, shift_progress))
+                })
+        };
+        let shared_shift = monitor_camera.and_then(|_| {
+            shift_for(
+                active_focus,
+                &mut strips
                     .iter()
-                    .flat_map(|(_, strip)| strip.iter().map(|(_, rect)| *rect)),
+                    .flat_map(|(_, _, strip)| strip.iter().map(|(_, rect)| *rect)),
             )
         });
-        for (clip, strip) in strips {
-            let Some(span) = shared_span
-                .or_else(|| overview_geometry::strip_span(strip.iter().map(|(_, rect)| *rect)))
+        for (clip, focus, strip) in strips {
+            let Some(shift) = shared_shift
+                .or_else(|| shift_for(focus, &mut strip.iter().map(|(_, rect)| *rect)))
             else {
                 continue;
             };
-            let shift = overview_geometry::strip_shift(span, view, shift_progress);
             tiles.extend(strip.into_iter().map(|(wid, mut rect)| {
                 rect.loc.x += shift;
                 (wid, OverviewTile { rect, clip })
@@ -1120,6 +1140,41 @@ mod tests {
         }
         assert!(previous.loc.x >= card.right());
         assert_eq!(previous.right(), bounds.right());
+    }
+
+    #[test]
+    fn overview_centres_the_current_window_and_overflows_its_neighbours() {
+        let (mut engine, _, output) = grid_overview_engine(false);
+        overview_at_half(&mut engine);
+        let monitor = engine.monitors.get_mut(&output).unwrap();
+        monitor
+            .workspaces
+            .get_mut(&0)
+            .unwrap()
+            .remember_focus(WindowId::new(1000));
+        let frame = engine.overview_frame(output).unwrap();
+        let bounds = frame.context.bounds;
+        let view = engine.monitors.get(&output).unwrap().work_area;
+        let current = frame.tiles[&WindowId::new(1000)].rect;
+        let centre = current.loc.x * 2 + current.size.w as i32;
+        assert!((centre - (view.loc.x * 2 + view.size.w as i32)).abs() <= 1);
+        // The neighbours keep their spacing to the right and run past the monitor edge.
+        let last = frame.tiles[&WindowId::new(1003)].rect;
+        assert_eq!(frame.tiles[&WindowId::new(1001)].rect.loc.x - current.right(), 8);
+        assert!(last.right() > bounds.right());
+
+        // Focusing a middle window puts it in the centre with columns past both edges.
+        let monitor = engine.monitors.get_mut(&output).unwrap();
+        monitor
+            .workspaces
+            .get_mut(&0)
+            .unwrap()
+            .remember_focus(WindowId::new(1002));
+        let frame = engine.overview_frame(output).unwrap();
+        let current = frame.tiles[&WindowId::new(1002)].rect;
+        let centre = current.loc.x * 2 + current.size.w as i32;
+        assert!((centre - (view.loc.x * 2 + view.size.w as i32)).abs() <= 1);
+        assert!(frame.tiles[&WindowId::new(1000)].rect.loc.x < bounds.loc.x);
     }
 
     /// The drawn x of every tile of the scene, keyed by window.
