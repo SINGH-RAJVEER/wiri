@@ -1886,12 +1886,31 @@ pub(crate) fn perform_action_on(
         }
         Action::OpenSettings(page) => {
             if let Err(error) = crate::settings::launch::open(*page, |hwnd| {
-                let _ = backend.activate_window(hwnd);
+                bring_settings_forward(engine, backend, hwnd);
             }) {
                 warn!(%error, "Could not open Wiri Settings; repair the installation");
             }
         }
     }
+}
+
+/// Bring an open Settings window forward.  Settings is tiled like any other window,
+/// so it may sit on another workspace (hidden) or off screen in its strip: focus it
+/// through the layout, which reveals its workspace and scrolls to it.  A window the
+/// layout does not know (a window rule may leave it alone) is simply activated.
+pub fn bring_settings_forward(
+    engine: &Arc<parking_lot::RwLock<TilingEngine>>,
+    backend: &BackendHandle,
+    hwnd: isize,
+) {
+    let wid = crate::utils::WindowId::new(hwnd);
+    let mut layout = engine.write();
+    if layout.tiled_windows().contains_key(&wid) && layout.focus_action_window(wid, backend) {
+        layout.apply_all(backend);
+        return;
+    }
+    drop(layout);
+    let _ = backend.activate_window(hwnd);
 }
 
 /// Toggle the "Important Hotkeys" sheet from the live registered bindings and the config's

@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 /// Posted to an open Settings window to show page `wParam` (an index into its pages).
 pub const SHOW_PAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 33;
 
-/// The Settings main window's class, which the manager also leaves untiled.
+/// The Settings main window's class.
 pub const WINDOW_CLASS: &str = "WiriSettingsWindow";
 
 /// Page indices, in the order of the Settings navigation.

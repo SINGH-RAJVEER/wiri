@@ -110,9 +110,24 @@ const REBUILD_PENDING: PCWSTR = w!("WiriSettingsRebuildPending");
 const SS_OWNERDRAW_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0d);
 const SS_RIGHT_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x02);
 const SS_NOTIFY_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x100);
+/// SS_ENDELLIPSIS: a one-line static that never wraps out of its box.
+const SS_ENDELLIPSIS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x4000);
+/// Timer that fires once a run of WM_SIZE messages has settled (a tiling
+/// animation or a resize drag), so the page is rebuilt once, not every frame.
+const RESIZE_SETTLED: usize = 1;
+const RESIZE_SETTLE_MS: u32 = 120;
 /// Window geometry in 96-dpi units: the content column and the footer band.
 const CONTENT_X: i32 = 228;
 const RIGHT: i32 = 28;
+/// The widest the header, page and footer grow.  A tiled Settings can be as wide
+/// as the screen; past this the rows would put a value a screen away from its label.
+const MAX_CONTENT: i32 = 1000;
+/// Below this client width the navigation shrinks to an icon rail starting here.
+const COMPACT_BELOW: i32 = 720;
+const COMPACT_X: i32 = 72;
+/// The smallest window: a narrow tile still fits the icon rail and one column.
+const MIN_WIDTH: i32 = 480;
+const MIN_HEIGHT: i32 = 420;
 const PANEL_Y: i32 = 108;
 const FOOTER_H: i32 = 64;
 /// Right inset of controls on a card, measured from the panel's right edge.
@@ -605,17 +620,38 @@ struct App {
     /// was built; a resize that changes the wrapping rebuilds the page.
     wrap_texts: Vec<(String, String)>,
     wrap_key: Vec<(i32, i32)>,
+    /// Notes and values sized to their wrapped words: (text, small font, margin in
+    /// units, most lines, lines when built).
+    wrap_blocks: Vec<(String, bool, i32, i32, i32)>,
+    /// Multi-line value boxes sized to the lines they wrapped to when built.
+    wrap_edits: Vec<(HWND, i32)>,
     /// The panel width the page's wrapping and guide columns were last found
     /// right for; a resize that keeps it (height only) skips measuring text.
     checked_width: i32,
     /// The guide card as last painted.  Scrolling repaints it often, and its
     /// layout and antialiased text cost far more than one copy.
     guide_cache: RefCell<Option<(GuideKey, Surface)>>,
+    /// Wheel movement smaller than one pixel, carried to the next wheel message.
+    wheel_rest: i32,
+    /// The control the page last scrolled into view for gaining the focus.  The page
+    /// follows the focus when it moves, not on every message: the wheel may scroll a
+    /// focused text box out of view and the page must stay where it was put.
+    revealed_focus: HWND,
 }
 /// Pages that show the running manager (Home, Displays, Diagnostics): they have
 /// the Refresh button and are rebuilt when the IPC worker replies.
 fn shows_runtime(page: usize) -> bool {
     matches!(page, 0 | 4 | 5)
+}
+/// Right edge of the content column for a client `width` (all device pixels).
+fn content_right_px(width: i32, left: i32, margin: i32, max_width: i32) -> i32 {
+    (width - margin).min(left + max_width)
+}
+/// Pixels a wheel `delta` scrolls the page by, given `rest` left over from earlier
+/// deltas (precision touchpads send many small ones).  Returns (pixels, new rest).
+fn wheel_pixels(delta: i32, notch_px: i32, rest: i32) -> (i32, i32) {
+    let total = delta * notch_px + rest;
+    (total / 120, total % 120)
 }
 /// Whether a REBUILD is posted to `hwnd` and has not run yet.
 unsafe fn rebuild_pending(hwnd: HWND) -> bool {
@@ -790,8 +826,12 @@ impl App {
             guide_y: 0,
             wrap_texts: Vec::new(),
             wrap_key: Vec::new(),
+            wrap_blocks: Vec::new(),
+            wrap_edits: Vec::new(),
             checked_width: 0,
             guide_cache: RefCell::new(None),
+            wheel_rest: 0,
+            revealed_focus: HWND::default(),
             guide_mod: String::new(),
             form_y: 0,
             cards: 0,
@@ -1077,8 +1117,15 @@ impl App {
             None,
         )?;
         self.theme_control(self.panel);
-        self.status_label =
-            self.control(self.hwnd, w!("STATIC"), &self.status, WINDOW_STYLE(0), 0)?;
+        // One line that ends in an ellipsis: wrapped, the second line fell below
+        // the footer and showed as a sliver of cut-off text.
+        self.status_label = self.control(
+            self.hwnd,
+            w!("STATIC"),
+            &self.status,
+            SS_ENDELLIPSIS_STYLE,
+            0,
+        )?;
         SendMessageW(
             self.status_label,
             WM_SETFONT,
@@ -1146,6 +1193,31 @@ impl App {
     ) -> Result<HWND> {
         self.child_ex(class, value, style, id, r, false, false)
     }
+    /// Width in device pixels of a checkbox's box as the theme draws it at this DPI.
+    unsafe fn checkbox_glyph_px(&self, hwnd: HWND) -> i32 {
+        let theme = OpenThemeDataForDpi(hwnd, w!("BUTTON"), self.dpi);
+        let size = if theme.is_invalid() {
+            None
+        } else {
+            let size = GetThemePartSize(
+                theme,
+                None,
+                BP_CHECKBOX.0,
+                CBS_UNCHECKEDNORMAL.0,
+                None,
+                TS_DRAW,
+            )
+            .ok()
+            .filter(|s| s.cx > 0);
+            let _ = CloseThemeData(theme);
+            size
+        };
+        if let Some(size) = size {
+            size.cx
+        } else {
+            GetSystemMetricsForDpi(SM_CXMENUCHECK, self.dpi)
+        }
+    }
     /// A rounded card behind the controls created after it.
     unsafe fn card(&mut self, y: i32, height: i32) -> Result<()> {
         self.cards += 1;
@@ -1194,16 +1266,20 @@ impl App {
         )?;
         Ok(())
     }
-    unsafe fn note(&mut self, value: &str, y: i32, height: i32) -> Result<()> {
+    /// A small note across the panel, at least `height` units tall and as tall as its
+    /// wrapped words; returns how much taller than `height` it became.
+    unsafe fn note(&mut self, value: &str, y: i32, height: i32) -> Result<i32> {
+        let lines = self.block_lines(value, true, 10, 6);
+        let needed = (lines * 20 + 2).max(height);
         self.label(
             value,
-            (2, y, -8, height),
+            (2, y, -8, needed),
             self.small_font,
             false,
             false,
             false,
         )?;
-        Ok(())
+        Ok(needed - height)
     }
     unsafe fn button(&mut self, value: &str, id: usize, x: i32, y: i32, width: i32) -> Result<()> {
         self.child(w!("BUTTON"), value, WS_TABSTOP, id, (x, y, width, 32))?;
@@ -1400,12 +1476,56 @@ impl App {
         }
         Ok(extra)
     }
+    /// Lines `text` takes in a block `margin` units narrower than the panel (both
+    /// sides together), at most `max`.  Embedded line breaks count.
+    unsafe fn measure_block(&self, text: &str, small: bool, margin: i32, max: i32) -> i32 {
+        let font = if small { self.small_font } else { self.font };
+        // A little narrower than the block: an edit control keeps its own margins.
+        let width = self.panel_width_px() - self.scale(margin + 8);
+        self.wrapped_lines(text, font, width, max)
+    }
+    /// Height of one line of `font` in 96-dpi units, rounded up.
+    unsafe fn line_units(&self, font: HFONT) -> i32 {
+        let dc = CreateCompatibleDC(HDC::default());
+        let old = SelectObject(dc, font);
+        let mut metrics = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut metrics);
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let dpi = self.dpi.max(96) as i32;
+        ((metrics.tmHeight.max(1) * 96 + dpi - 1) / dpi).max(16)
+    }
+    /// Lines a multi-line edit wraps its text to at `width` device pixels, as the
+    /// control itself breaks them.  Sizes the control; the layout places it after.
+    unsafe fn edit_lines(&self, edit: HWND, width: i32) -> i32 {
+        let _ = MoveWindow(edit, 0, 0, width.max(1), self.scale(400), false);
+        (SendMessageW(edit, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32).max(1)
+    }
+    /// `measure_block`, remembered so a resize that wraps the words differently
+    /// rebuilds the page instead of cutting off their last lines.
+    unsafe fn block_lines(&mut self, text: &str, small: bool, margin: i32, max: i32) -> i32 {
+        let lines = self.measure_block(text, small, margin, max);
+        self.wrap_blocks
+            .push((text.to_owned(), small, margin, max, lines));
+        lines
+    }
     /// Whether the page's setting cards would wrap differently at the current width.
     unsafe fn wrapping_changed(&self) -> bool {
         self.wrap_texts
             .iter()
             .map(|(label, hint)| self.row_lines(label, hint, 262))
             .ne(self.wrap_key.iter().copied())
+            || self
+                .wrap_blocks
+                .iter()
+                .any(|(text, small, margin, max, lines)| {
+                    self.measure_block(text, *small, *margin, *max) != *lines
+                })
+            // The layout has already given these their new width.
+            || self.wrap_edits.iter().any(|(edit, lines)| {
+                (SendMessageW(*edit, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32).max(1)
+                    != *lines
+            })
     }
     unsafe fn field(&mut self, index: usize, y: i32) -> Result<i32> {
         let f = fields::FIELDS[index];
@@ -1533,12 +1653,38 @@ impl App {
     /// end on the header's right edge.  It never changes with the scroll bar: the
     /// panel window is wider by `scrollbar_px`, and the bar sits in that gutter, so
     /// every page has the same card width whether it scrolls or not.
-    fn panel_width_px(&self) -> i32 {
+    fn client_width_px(&self) -> i32 {
         let mut r = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut r);
         }
-        (r.right - self.scale(CONTENT_X) - self.scale(RIGHT) + self.scale(8)).max(self.scale(200))
+        r.right
+    }
+    /// A narrow window (a thin tile) shows the navigation as an icon rail.  Without an
+    /// icon font the words are all the navigation has, so it stays full width.
+    fn compact(&self) -> bool {
+        self.has_icons && self.client_width_px() * 96 / (self.dpi.max(96) as i32) < COMPACT_BELOW
+    }
+    /// Left edge of the header, page and footer, in device pixels.
+    fn content_x(&self) -> i32 {
+        self.scale(if self.compact() {
+            COMPACT_X
+        } else {
+            CONTENT_X
+        })
+    }
+    /// Right edge of the header, page and footer, in device pixels: the window's
+    /// right margin, but never more than `MAX_CONTENT` past the left edge.
+    fn content_right(&self) -> i32 {
+        content_right_px(
+            self.client_width_px(),
+            self.content_x(),
+            self.scale(RIGHT),
+            self.scale(MAX_CONTENT),
+        )
+    }
+    fn panel_width_px(&self) -> i32 {
+        (self.content_right() - self.content_x() + self.scale(8)).max(self.scale(200))
     }
     /// The vertical scroll bar's width at this DPI: the gutter right of the cards.
     fn scrollbar_px(&self) -> i32 {
@@ -1642,6 +1788,8 @@ impl App {
         self.guide_sections.clear();
         self.wrap_texts.clear();
         self.wrap_key.clear();
+        self.wrap_blocks.clear();
+        self.wrap_edits.clear();
         self.content_height = 0;
         self.scroll = 0;
         self.cards = 0;
@@ -1896,7 +2044,7 @@ impl App {
         // caption is clipped to the glyph because themed checkboxes ignore the
         // dark palette's text color; the words beside it are a label that
         // toggles it too.
-        let replace_text = "Replace the shortcut already on these keys";
+        let replace_text = "Replace any shortcut on these keys";
         let hwnd = self.child_ex(
             w!("BUTTON"),
             replace_text,
@@ -1907,10 +2055,16 @@ impl App {
             false,
         )?;
         set_checked(hwnd, self.replace);
+        // Clip the box to the glyph itself: 20 units also showed the first stroke
+        // of the caption, a stray "I" before the label.
+        let glyph = self.checkbox_glyph_px(hwnd);
+        if let Some(c) = self.children.last_mut() {
+            c.width = (glyph * 96 + self.dpi as i32 - 1) / self.dpi as i32 + 1;
+        }
         let label = self.child_ex(
             w!("STATIC"),
             replace_text,
-            SS_NOTIFY_STYLE,
+            SS_NOTIFY_STYLE | SS_ENDELLIPSIS_STYLE,
             REPLACE_LABEL,
             (42, y + 148, -214, 22),
             true,
@@ -1929,6 +2083,7 @@ impl App {
             y,
             22,
         )
+        .map(|_| ())
     }
     unsafe fn build_applications(&mut self) -> Result<()> {
         let rules = self.document.as_ref().unwrap().root_rules()?;
@@ -1936,7 +2091,7 @@ impl App {
         self.heading_beside("Rules in your config", y, 186)?;
         self.link_right("Open config file", OPEN_CONFIG, y - 4, 140)?;
         y += 30;
-        self.note(
+        y += self.note(
             "Order is kept. Rules in included files stay in those files.",
             y,
             22,
@@ -1952,14 +2107,20 @@ impl App {
             y += 64 + extra;
         } else {
             // The list, the selected rule's KDL and its edit action share one card.
-            let card_h = 16 + 124 + 12 + 168 + 12 + 32 + 16;
+            // The list is as tall as its rules, up to four rows (30 units each) before
+            // it scrolls: a fixed four rows left a large empty box for one rule.
+            let list_h = rules.len().clamp(1, 4) as i32 * 30 + 4;
+            let hint = "Edit the KDL directly, or load the rule into the form below.";
+            let hint_lines = self.block_lines(hint, true, 18 + 210, 3);
+            let footer_h = (hint_lines * 20 + 12).max(32);
+            let card_h = 16 + list_h + 12 + 168 + 12 + footer_h + 16;
             self.card(y, card_h)?;
             let list = self.child_ex(
                 w!("LISTBOX"),
                 "",
                 WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32),
                 RULE_LIST,
-                (18, y + 16, -INSET, 124),
+                (18, y + 16, -INSET, list_h),
                 true,
                 false,
             )?;
@@ -1988,7 +2149,7 @@ impl App {
                         })
                     })
                     .unwrap_or_default();
-            let editor_y = y + 16 + 124 + 12;
+            let editor_y = y + 16 + list_h + 12;
             self.child_ex(
                 w!("STATIC"),
                 "",
@@ -2025,8 +2186,8 @@ impl App {
             )?;
             let _ = EnableWindow(edit, self.selected_rule.is_some());
             self.label(
-                "Edit the KDL directly, or load the rule into the form below.",
-                (18, editor_y + 168 + 18, -210, 20),
+                hint,
+                (18, editor_y + 168 + 18, -210, hint_lines * 20),
                 self.small_font,
                 true,
                 false,
@@ -2049,7 +2210,7 @@ impl App {
         )?;
         self.link_right("New rule", NEW_RULE, y - 4, 90)?;
         y += 30;
-        self.note(
+        y += self.note(
             if editing {
                 "Its match and any advanced settings stay as they are."
             } else {
@@ -2153,6 +2314,7 @@ impl App {
             y + 44,
             22,
         )
+        .map(|_| ())
     }
     unsafe fn build_displays(&mut self) -> Result<()> {
         let mut y = self.grouped_fields(4, 0)?;
@@ -2183,12 +2345,12 @@ impl App {
             false,
         )?;
         y += height + 14;
-        self.note(
+        let extra = self.note(
             "Named workspaces and per-display settings are in the config file. Resolution and refresh rate are in Windows Settings.",
             y,
             40,
         )?;
-        self.button("Open config file", OPEN_CONFIG, 0, y + 50, 180)?;
+        self.button("Open config file", OPEN_CONFIG, 0, y + 50 + extra, 180)?;
         Ok(())
     }
     unsafe fn build_diagnostics(&mut self) -> Result<()> {
@@ -2247,21 +2409,13 @@ impl App {
             ("Start with Windows", startup),
             ("Last backup", backup),
         ];
-        let heights: Vec<i32> = rows
-            .iter()
-            .map(|(_, value)| {
-                let lines: i32 = value
-                    .lines()
-                    .map(|l| 1 + l.chars().count() as i32 / 80)
-                    .sum::<i32>()
-                    .max(1);
-                lines * 20 + 4
-            })
-            .collect();
-        let total: i32 = heights.iter().map(|h| h + 20).sum::<i32>() + 8;
-        self.card(0, total)?;
+        // Each value is as tall as the edit control wraps it in the column beside the
+        // labels (196 units in, 24 from the right); the control is asked, since it
+        // breaks paths at backslashes where a text measure would not.  A guess of 80
+        // characters per line cut paths and messages off mid-line on a narrow window.
+        let line = self.line_units(self.font);
         let mut y = 12;
-        for ((label, value), height) in rows.iter().zip(&heights) {
+        for (label, value) in &rows {
             self.label(
                 label,
                 (18, y + 2, 170, 20),
@@ -2270,17 +2424,27 @@ impl App {
                 false,
                 false,
             )?;
-            self.child_ex(
+            let edit = self.child_ex(
                 w!("EDIT"),
                 &crlf(value),
                 WS_TABSTOP | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
                 0,
-                (196, y, -24, *height),
+                (196, y, -24, line + 4),
                 true,
                 false,
             )?;
+            let lines = self.edit_lines(edit, self.panel_width_px() - self.scale(196 + 24));
+            self.wrap_edits.push((edit, lines));
+            let height = lines * line + 4;
+            if let Some(c) = self.children.last_mut() {
+                c.height = height;
+            }
+            self.content_height = self.content_height.max(y + height + 16);
             y += height + 20;
         }
+        let total = y - 12 + 8;
+        // Created last, but `order_decorations` puts every card behind its controls.
+        self.card(0, total)?;
         y = total + 18;
         self.button("Open config file", OPEN_CONFIG, 0, y, 180)?;
         self.button("Open config folder", OPEN_FOLDER, 192, y, 180)?;
@@ -2975,7 +3139,13 @@ impl App {
             } else {
                 c.text
             };
-            let mut x = self.scale(14);
+            let compact = self.compact();
+            let mut x = if compact {
+                // Icons only: centre the glyph in the narrow rail.
+                (s.width() - self.scale(18)) / 2
+            } else {
+                self.scale(14)
+            };
             if self.has_icons {
                 if let Some(glyph) = NAV_ICONS.get(item.itemID as usize) {
                     s.text(
@@ -2992,6 +3162,9 @@ impl App {
                     );
                 }
                 x += self.scale(30);
+            }
+            if compact {
+                return;
             }
             s.text(
                 self.font,
@@ -3116,9 +3289,9 @@ impl App {
         };
         let y = r.bottom - self.scale(FOOTER_H);
         let line = RECT {
-            left: self.scale(CONTENT_X),
+            left: self.content_x(),
             top: y,
-            right: r.right - self.scale(RIGHT),
+            right: self.content_right(),
             bottom: y + self.line_width() as i32,
         };
         let brush = Brush::new(cref(color));
@@ -3140,9 +3313,16 @@ impl App {
         let mut r = RECT::default();
         GetClientRect(self.hwnd, &mut r)?;
         let (w, h) = (r.right, r.bottom);
-        let x = self.scale(CONTENT_X);
+        let x = self.content_x();
         let right = self.scale(RIGHT);
-        let content_w = (w - x - right).max(1);
+        // The content column's right edge: the window's margin, or MAX_CONTENT in.
+        let content_r = self.content_right();
+        let content_w = (content_r - x).max(1);
+        let compact = self.compact();
+        // The icon rail has no room for the name; the window title still says it.
+        for label in [self.brand, self.byline] {
+            let _ = ShowWindow(label, if compact { SW_HIDE } else { SW_SHOWNA });
+        }
         MoveWindow(
             self.brand,
             self.scale(24),
@@ -3159,12 +3339,17 @@ impl App {
             self.scale(20),
             false,
         )?;
+        let (nav_top, nav_w) = if compact {
+            (self.scale(22), self.scale(48))
+        } else {
+            (self.scale(92), self.scale(196))
+        };
         MoveWindow(
             self.nav,
             self.scale(12),
-            self.scale(92),
-            self.scale(196),
-            (h - self.scale(108)).max(self.scale(100)),
+            nav_top,
+            nav_w,
+            (h - nav_top - self.scale(16)).max(self.scale(100)),
             false,
         )?;
         let refresh_w = self.scale(104);
@@ -3191,7 +3376,7 @@ impl App {
         )?;
         MoveWindow(
             self.refresh_button,
-            w - right - refresh_w,
+            content_r - refresh_w,
             self.scale(30),
             refresh_w,
             self.scale(32),
@@ -3202,11 +3387,15 @@ impl App {
         // The panel window adds the scroll bar's gutter in the right margin;
         // controls are laid out in `inner` either way (see `panel_width_px`).
         let inner = self.panel_width_px();
+        // On a window wider than the content column the panel still reaches the
+        // window's right margin: the scroll bar sits at the edge, and the wheel
+        // scrolls the page anywhere beside it.
+        let full = (w - x - right + self.scale(8)).max(inner);
         MoveWindow(
             self.panel,
             x,
             panel_top,
-            (inner + self.scrollbar_px()).min((w - x).max(inner)),
+            (full + self.scrollbar_px()).min((w - x).max(inner)),
             (footer_top - panel_top - self.scale(8)).max(self.scale(90)),
             false,
         )?;
@@ -3214,7 +3403,7 @@ impl App {
         let button_y = footer_top + self.scale(16);
         MoveWindow(
             self.save_button,
-            w - right - save_w,
+            content_r - save_w,
             button_y,
             save_w,
             self.scale(32),
@@ -3222,7 +3411,7 @@ impl App {
         )?;
         MoveWindow(
             self.revert_button,
-            w - right - save_w - self.scale(8) - revert_w,
+            content_r - save_w - self.scale(8) - revert_w,
             button_y,
             revert_w,
             self.scale(32),
@@ -3318,6 +3507,33 @@ impl App {
         }
         Ok(())
     }
+    /// Move any control that is not where `child_rects` puts it (one `ScrollWindowEx`
+    /// left behind) and let it repaint there.  Only the position is compared: a
+    /// closed choice box reports its closed height, not the dropdown's.
+    unsafe fn settle_children(&self, inner: i32) {
+        for (hwnd, x, y, w, h) in self.child_rects(inner) {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                continue;
+            }
+            let mut at = [windows::Win32::Foundation::POINT {
+                x: r.left,
+                y: r.top,
+            }];
+            MapWindowPoints(HWND::default(), self.panel, &mut at);
+            if (at[0].x, at[0].y) != (x, y) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
     /// Scroll the page to `scroll` (clamped).  Only the page's controls move and
     /// only the panel repaints: the header, navigation and footer stay put.
     unsafe fn scroll_to(&mut self, scroll: i32) -> Result<()> {
@@ -3327,6 +3543,7 @@ impl App {
         if scroll == self.scroll {
             return Ok(());
         }
+        let dy = self.scroll - scroll;
         self.scroll = scroll;
         SetScrollInfo(
             self.panel,
@@ -3339,13 +3556,39 @@ impl App {
             },
             true,
         );
-        // The range is unchanged, so the bar (and the panel's width) is too.
-        self.place_children(self.panel_width_px().min(panel.right.max(1)))?;
+        // Shift what is already on screen and move the controls with it, then paint
+        // only the strip that scrolled into view.  Moving every control and repainting
+        // the whole page instead showed each control's repaint as it landed: the page
+        // flickered and tore while it scrolled.  The range is unchanged, so the bar (and
+        // the panel's width) is too, and every control ends where `child_rects` puts it.
+        let scrolled = ScrollWindowEx(
+            self.panel,
+            0,
+            dy,
+            None,
+            None,
+            None,
+            None,
+            SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE,
+        );
+        let inner = self.panel_width_px().min(panel.right.max(1));
+        if scrolled == 0 {
+            // ERROR: lay the controls out and repaint the page the slow way.
+            self.place_children(inner)?;
+            let _ = RedrawWindow(
+                self.panel,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        } else {
+            self.settle_children(inner);
+        }
         let _ = RedrawWindow(
             self.panel,
             None,
             None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            RDW_UPDATENOW | RDW_ALLCHILDREN,
         );
         Ok(())
     }
@@ -3361,8 +3604,16 @@ impl App {
             }
         }
     }
+    /// Scroll a control into view when it has just taken the focus (Tab, a click,
+    /// a mnemonic).  Run after every message, so it must not act again while the
+    /// focus stays put: the wheel and the scroll bar move the page away from it.
     unsafe fn reveal_focus(&mut self) -> Result<()> {
-        self.reveal_control(GetFocus())
+        let focus = GetFocus();
+        if focus == self.revealed_focus {
+            return Ok(());
+        }
+        self.revealed_focus = focus;
+        self.reveal_control(focus)
     }
     /// Scroll so a focused control is visible; lays out again only on a change.
     unsafe fn reveal_control(&mut self, focus: HWND) -> Result<()> {
@@ -3804,6 +4055,15 @@ unsafe extern "system" fn combo_proc(
             }
             DefSubclassProc(hwnd, msg, wp, lp)
         }
+        // A closed choice box changes its value on the wheel.  Turning the wheel
+        // to scroll the page silently changed whichever setting passed under the
+        // pointer, so the wheel scrolls the page unless the list is open.
+        WM_MOUSEWHEEL if SendMessageW(hwnd, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 == 0 => {
+            match GetParent(hwnd) {
+                Ok(parent) => SendMessageW(parent, msg, wp, lp),
+                Err(_) => LRESULT(0),
+            }
+        }
         WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | CB_SETCURSEL | WM_SETTEXT => {
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             let _ = InvalidateRect(hwnd, None, false);
@@ -3962,7 +4222,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => Ok(()),
         WM_SIZE => {
             let result = app.layout();
-            // Wrapping and guide columns depend only on the panel's width.
+            // Wrapping and guide columns depend only on the panel's width.  Wiri
+            // animates a tile into place, so one resize is many WM_SIZE messages:
+            // decide about rebuilding once they stop, not once per frame (each
+            // rebuild destroys and recreates every control on the page).
+            if app.panel_width_px() != app.checked_width {
+                SetTimer(hwnd, RESIZE_SETTLED, RESIZE_SETTLE_MS, None);
+            }
+            result
+        }
+        WM_TIMER if wp.0 == RESIZE_SETTLED => {
+            let _ = KillTimer(hwnd, RESIZE_SETTLED);
             let width = app.panel_width_px();
             if width != app.checked_width && !rebuild_pending(hwnd) {
                 if app.guide_needs_rebuild() || app.wrapping_changed() {
@@ -3971,7 +4241,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     app.checked_width = width;
                 }
             }
-            result
+            Ok(())
         }
         REBUILD => {
             app.capture();
@@ -4024,8 +4294,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) as u16 as i16) as i32;
-            let scroll = app.scroll - delta * app.scale(90) / 120;
-            app.scroll_to(scroll)
+            let rest = if (delta < 0) == (app.wheel_rest < 0) {
+                app.wheel_rest
+            } else {
+                // A change of direction starts afresh.
+                0
+            };
+            let (pixels, rest) = wheel_pixels(delta, app.scale(90), rest);
+            let before = app.scroll;
+            let result = app.scroll_to(before - pixels);
+            // At either end the rest would only build up against the stop.
+            app.wheel_rest = if app.scroll == before && pixels != 0 {
+                0
+            } else {
+                rest
+            };
+            result
         }
         WORKER_REPLY => {
             let replies = app
@@ -4111,8 +4395,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ACTIVATEAPP if wp.0 != 0 => app.refresh_from_disk(),
         WM_GETMINMAXINFO => {
             let m = &mut *(lp.0 as *mut MINMAXINFO);
-            m.ptMinTrackSize.x = app.scale(720);
-            m.ptMinTrackSize.y = app.scale(540);
+            m.ptMinTrackSize.x = app.scale(MIN_WIDTH);
+            m.ptMinTrackSize.y = app.scale(MIN_HEIGHT);
             Ok(())
         }
         _ => {
@@ -4311,8 +4595,9 @@ impl Drop for Window {
 pub fn run(options: Options) -> Result<()> {
     unsafe {
         ensure!(
-            (720..=3000).contains(&options.width) && (540..=2000).contains(&options.height),
-            "Window size must be between 720×540 and 3000×2000."
+            (MIN_WIDTH..=3000).contains(&options.width)
+                && (MIN_HEIGHT..=2000).contains(&options.height),
+            "Window size must be between {MIN_WIDTH}×{MIN_HEIGHT} and 3000×2000."
         );
         ensure!(
             options.dpi == 0 || (96..=288).contains(&options.dpi),
@@ -5168,6 +5453,32 @@ mod tests {
             let _ = RemovePropW(hwnd, REBUILD_PENDING);
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    /// A full-screen tile keeps the page, header and footer at a readable width;
+    /// a window narrower than that uses its whole width less the margin.
+    #[test]
+    fn content_column_stops_growing_at_its_maximum() {
+        assert_eq!(content_right_px(1120, 228, 28, 1000), 1092);
+        assert_eq!(content_right_px(2560, 228, 28, 1000), 1228);
+        assert_eq!(content_right_px(600, 72, 28, 1000), 572);
+    }
+
+    /// Wheel notches scroll 90 px each; a touchpad's small deltas add up to the
+    /// same distance instead of rounding away.
+    #[test]
+    fn small_wheel_deltas_add_up() {
+        assert_eq!(wheel_pixels(-120, 90, 0), (-90, 0));
+        let (mut total, mut rest) = (0, 0);
+        for _ in 0..40 {
+            let (px, r) = wheel_pixels(-6, 90, rest);
+            total += px;
+            rest = r;
+        }
+        assert_eq!((total, rest), (-180, 0));
+        // One delta of 1 moves nothing yet but is not lost.
+        assert_eq!(wheel_pixels(1, 90, 0), (0, 90));
+        assert_eq!(wheel_pixels(1, 90, 90), (1, 60));
     }
 
     /// Scrolling moves only the page controls, by exactly the scroll offset;

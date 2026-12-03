@@ -1070,7 +1070,7 @@ async fn run(args: Args) -> Result<()> {
                 TrayAction::Settings => {
                     // An open Settings comes forward as it is; otherwise one starts.
                     let result = wiri::settings::launch::open(None, |hwnd| {
-                        let _ = handle.activate_window(hwnd);
+                        wiri::backend::message_loop::bring_settings_forward(&engine, &handle, hwnd);
                     });
                     if let Err(error) = result {
                         warn!(%error, "Could not open Wiri Settings; repair the installation");

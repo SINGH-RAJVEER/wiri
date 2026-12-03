@@ -539,7 +539,6 @@ pub struct SkipFacts {
 
 /// Window classes that are never managed.  Compared case-insensitively.
 const SKIP_CLASSES: &[&str] = &[
-    "WiriSettingsWindow",
     "Progman",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
@@ -1119,10 +1118,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_companion_is_never_tiled() {
+    fn settings_companion_is_tiled_like_any_app() {
         let mut facts = normal_window();
         facts.class_name = "WiriSettingsWindow".into();
-        assert!(classify_skip(&facts).is_some());
+        assert_eq!(classify_skip(&facts), None);
+        assert!(!should_auto_float(&facts));
     }
 
     #[test]
