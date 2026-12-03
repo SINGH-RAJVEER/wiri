@@ -1,0 +1,570 @@
+gpui 0.2.2 (Windows): park the vsync thread while no window wants a frame
+
+Upstream: zed-industries/zed crates/gpui, published as gpui 0.2.2 (vcs sha
+69e2130295c2649963eb639fc70b4f2ee8ea1624). Apply from the crate root:
+    patch -p1 < gpui-idle-vsync.patch        (or: git apply -p1)
+
+Problem. The Windows `VSyncProvider` thread waits on DwmFlush every vblank and
+calls RedrawWindow(RDW_INVALIDATE) on every gpui window, so each UI thread
+handles a WM_PAINT and runs `on_request_frame` 160-240 times a second even when
+nothing is dirty and nothing is drawn. An idle status bar costs ~2.5% of a core.
+
+Fix. A `VSyncGate` (an atomic pending-request mask, a `parked` flag and an
+auto-reset event) is owned by the Windows platform and shared with the vsync
+thread and every window. The thread keeps ticking while frames are wanted and
+parks with no timeout once nothing has asked for one for a grace period:
+100 ms after a frame request, 1.25 s after input (longer than gpui's "keep
+presenting an active window for 1 s after input"). On waking it checks for
+device loss before it resumes. While parked it also waits on an
+ID3D11Device4::RegisterDeviceRemovedEvent event, so device loss is still
+handled promptly.
+
+Wake sources:
+  * gpui core, through a new defaulted `PlatformWindow::frame_waker()` that is
+    stored on `WindowInvalidator`: window creation (it starts dirty),
+    `invalidate_view` (every `cx.notify()`), `set_dirty(true)` (`Window::refresh`,
+    `App::refresh_windows`, bounds/activation/hover changes), `on_next_frame`
+    (so `request_animation_frame` too), and the end of `Window::draw` (draws
+    outside a frame callback, like window creation and key dispatch, still
+    get presented). Work done off the UI thread reaches a window only through
+    these paths, after the executor runs it on the UI thread. The waker is
+    Send + Sync anyway.
+  * Windows platform: `open_window`, and in the window procedure, mouse,
+    keyboard, IME and non-client mouse messages, WM_MOUSELEAVE/NCMOUSELEAVE,
+    WM_ACTIVATE, WM_SIZE, WM_DPICHANGED, WM_DISPLAYCHANGE and WM_SHOWWINDOW.
+Other platforms keep `frame_waker() == None` and are unchanged.
+
+Also: `taffy.rs` gets two `_f32` literal suffixes for the
+`float_literal_f32_fallback` future-incompat warning, which fails
+`RUSTFLAGS=-D warnings` builds once gpui is a path dependency.
+
+diff -ruN a/src/platform/windows/events.rs b/src/platform/windows/events.rs
+--- a/src/platform/windows/events.rs
++++ b/src/platform/windows/events.rs
+@@ -38,6 +38,9 @@
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> LRESULT {
++        if wants_frames(msg) {
++            self.vsync_gate.request(FrameRequest::Input);
++        }
+         let handled = match msg {
+             WM_ACTIVATE => self.handle_activate_msg(wparam),
+             WM_CREATE => self.handle_create_msg(handle),
+@@ -1561,3 +1564,23 @@
+         .log_err();
+     }
+ }
++
++/// Messages after which a window may need frames even if nothing invalidates it: input (gpui
++/// keeps presenting an active window for a second after input) and size, DPI or visibility
++/// changes. Wakes the vsync thread if it is parked.
++fn wants_frames(msg: u32) -> bool {
++    matches!(
++        msg,
++        WM_MOUSEFIRST..=WM_MOUSELAST
++            | WM_KEYFIRST..=WM_KEYLAST
++            | WM_IME_STARTCOMPOSITION..=WM_IME_KEYLAST
++            | WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
++            | WM_MOUSELEAVE
++            | WM_NCMOUSELEAVE
++            | WM_ACTIVATE
++            | WM_SIZE
++            | WM_DPICHANGED
++            | WM_DISPLAYCHANGE
++            | WM_SHOWWINDOW
++    )
++}
+diff -ruN a/src/platform/windows/platform.rs b/src/platform/windows/platform.rs
+--- a/src/platform/windows/platform.rs
++++ b/src/platform/windows/platform.rs
+@@ -40,6 +40,7 @@
+     drop_target_helper: IDropTargetHelper,
+     handle: HWND,
+     disable_direct_composition: bool,
++    vsync_gate: Arc<VSyncGate>,
+ }
+ 
+ struct WindowsPlatformInner {
+@@ -145,6 +146,7 @@
+                 .context("Error creating drop target helper.")?
+         };
+         let icon = load_icon().unwrap_or_default();
++        let vsync_gate = Arc::new(VSyncGate::new()?);
+         let windows_version = WindowsVersion::new().context("Error retrieve windows version")?;
+ 
+         Ok(Self {
+@@ -158,6 +160,7 @@
+             disable_direct_composition,
+             windows_version,
+             drop_target_helper,
++            vsync_gate,
+         })
+     }
+ 
+@@ -191,6 +194,7 @@
+             platform_window_handle: self.handle,
+             disable_direct_composition: self.disable_direct_composition,
+             directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
++            vsync_gate: self.vsync_gate.clone(),
+         }
+     }
+ 
+@@ -243,12 +247,14 @@
+         let validation_number = self.inner.validation_number;
+         let all_windows = Arc::downgrade(&self.raw_window_handles);
+         let text_system = Arc::downgrade(&self.text_system);
++        let gate = self.vsync_gate.clone();
+         std::thread::Builder::new()
+             .name("VSyncProvider".to_owned())
+             .spawn(move || {
+                 let vsync_provider = VSyncProvider::new();
+-                loop {
+-                    vsync_provider.wait_for_vsync();
++                let mut schedule = VSyncSchedule::new();
++                let mut device_removed = DeviceRemovedWatch::new(&directx_device.device);
++                let mut check_device = |device_removed: &mut Option<DeviceRemovedWatch>| {
+                     if check_device_lost(&directx_device.device) {
+                         handle_gpu_device_lost(
+                             &mut directx_device,
+@@ -257,7 +263,20 @@
+                             &all_windows,
+                             &text_system,
+                         );
++                        *device_removed = DeviceRemovedWatch::new(&directx_device.device);
++                    }
++                };
++                loop {
++                    // Nothing has asked for a frame lately: sleep until something does, rather
++                    // than waking every window on every vblank for nothing.
++                    if !schedule.should_tick(&gate) {
++                        gate.park(device_removed.as_ref());
++                        // The device may have been lost while parked.
++                        check_device(&mut device_removed);
++                        continue;
+                     }
++                    vsync_provider.wait_for_vsync();
++                    check_device(&mut device_removed);
+                     let Some(all_windows) = all_windows.upgrade() else {
+                         break;
+                     };
+@@ -413,6 +432,8 @@
+         let window = WindowsWindow::new(handle, options, self.generate_creation_info())?;
+         let handle = window.get_raw_handle();
+         self.raw_window_handles.write().push(handle.into());
++        // Present the first frame; gpui also keeps presenting a new window as if it had input.
++        self.vsync_gate.request(FrameRequest::Input);
+ 
+         Ok(Box::new(window))
+     }
+@@ -826,6 +847,7 @@
+     pub(crate) platform_window_handle: HWND,
+     pub(crate) disable_direct_composition: bool,
+     pub(crate) directx_devices: DirectXDevices,
++    pub(crate) vsync_gate: Arc<VSyncGate>,
+ }
+ 
+ struct PlatformWindowCreateContext {
+diff -ruN a/src/platform/windows/vsync.rs b/src/platform/windows/vsync.rs
+--- a/src/platform/windows/vsync.rs
++++ b/src/platform/windows/vsync.rs
+@@ -1,14 +1,26 @@
+ use std::{
+-    sync::LazyLock,
++    sync::{
++        LazyLock,
++        atomic::{AtomicBool, AtomicU8, Ordering},
++    },
+     time::{Duration, Instant},
+ };
+ 
+ use anyhow::{Context, Result};
+ use util::ResultExt;
+-use windows::Win32::{
+-    Foundation::HWND,
+-    Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
+-    System::Performance::QueryPerformanceFrequency,
++use windows::{
++    Win32::{
++        Foundation::{CloseHandle, HANDLE, HWND},
++        Graphics::{
++            Direct3D11::{ID3D11Device, ID3D11Device4},
++            Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
++        },
++        System::{
++            Performance::QueryPerformanceFrequency,
++            Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
++        },
++    },
++    core::Interface,
+ };
+ 
+ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
+@@ -79,3 +91,197 @@
+     let ticks_per_microsecond = ticks_per_second / 1_000_000;
+     Duration::from_micros(counts / ticks_per_microsecond)
+ }
++
++/// How long the vsync thread keeps ticking after a window asked for a frame. Covers a slow
++/// frame and back-to-back animation frames, which re-request every frame.
++const FRAME_GRACE: Duration = Duration::from_millis(100);
++/// How long it keeps ticking after input. Longer than the 1 s for which gpui keeps presenting
++/// an active window after input, so the display is not underclocked mid-interaction.
++const INPUT_GRACE: Duration = Duration::from_millis(1250);
++
++/// Why a frame is wanted; decides how long the vsync thread stays awake.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u8)]
++pub(crate) enum FrameRequest {
++    /// A window was invalidated, drew, or queued a next-frame callback.
++    Frame = 1,
++    /// A window received input, or was shown, resized or moved between DPIs.
++    Input = 2,
++}
++
++/// Lets the vsync thread sleep while no window wants a frame.
++///
++/// Without it, the thread wakes every window on every vblank (160-240 times a second on a
++/// high refresh rate display) even when nothing has changed. Windows call [`Self::request`]
++/// when they need a frame; the thread runs for a grace period after the last request and then
++/// parks on an auto-reset event with no timeout.
++pub(crate) struct VSyncGate {
++    /// `FrameRequest` bits set since the vsync thread last looked.
++    pending: AtomicU8,
++    /// True while the vsync thread is parked, or about to park.
++    parked: AtomicBool,
++    /// Auto-reset event the parked thread waits on.
++    event: HANDLE,
++}
++
++// SAFETY: `event` is a kernel event handle, usable from any thread; it is closed only on drop.
++unsafe impl Send for VSyncGate {}
++unsafe impl Sync for VSyncGate {}
++
++impl VSyncGate {
++    pub(crate) fn new() -> Result<Self> {
++        let event = unsafe { CreateEventW(None, false, false, None) }
++            .context("Creating the vsync wake event")?;
++        Ok(Self {
++            pending: AtomicU8::new(0),
++            parked: AtomicBool::new(false),
++            event,
++        })
++    }
++
++    /// Asks for frame callbacks on the next vblank. Cheap when a request is already pending;
++    /// callable from any thread.
++    pub(crate) fn request(&self, kind: FrameRequest) {
++        let bit = kind as u8;
++        if self.pending.load(Ordering::Relaxed) & bit != 0 {
++            return;
++        }
++        // SeqCst pairs with `park`: either it sees this bit, or this sees `parked` and wakes it.
++        let previous = self.pending.fetch_or(bit, Ordering::SeqCst);
++        if previous & bit == 0 && self.parked.load(Ordering::SeqCst) {
++            unsafe { SetEvent(self.event) }.log_err();
++        }
++    }
++
++    /// Takes the pending requests (`FrameRequest` bits).
++    fn take(&self) -> u8 {
++        self.pending.swap(0, Ordering::SeqCst)
++    }
++
++    /// Blocks until a request arrives or `device_removed` (if any) fires. May return
++    /// spuriously; callers re-check.
++    pub(crate) fn park(&self, device_removed: Option<&DeviceRemovedWatch>) {
++        self.parked.store(true, Ordering::SeqCst);
++        if self.pending.load(Ordering::SeqCst) == 0 {
++            let handles = match device_removed {
++                Some(watch) => [self.event, watch.event],
++                None => [self.event, self.event],
++            };
++            let count = if device_removed.is_some() { 2 } else { 1 };
++            unsafe { WaitForMultipleObjects(&handles[..count], false, INFINITE) };
++        }
++        self.parked.store(false, Ordering::SeqCst);
++    }
++}
++
++impl Drop for VSyncGate {
++    fn drop(&mut self) {
++        unsafe { CloseHandle(self.event) }.log_err();
++    }
++}
++
++/// The vsync thread's run/park decision: tracks how long it must keep ticking.
++pub(crate) struct VSyncSchedule {
++    awake_until: Instant,
++}
++
++impl VSyncSchedule {
++    pub(crate) fn new() -> Self {
++        Self {
++            awake_until: Instant::now(),
++        }
++    }
++
++    /// Folds in the gate's pending requests; returns false once nothing has asked for a frame
++    /// for the grace period, meaning the thread should park.
++    pub(crate) fn should_tick(&mut self, gate: &VSyncGate) -> bool {
++        let pending = gate.take();
++        let now = Instant::now();
++        if pending & FrameRequest::Input as u8 != 0 {
++            self.awake_until = self.awake_until.max(now + INPUT_GRACE);
++        }
++        if pending & FrameRequest::Frame as u8 != 0 {
++            self.awake_until = self.awake_until.max(now + FRAME_GRACE);
++        }
++        now < self.awake_until
++    }
++}
++
++/// An event the D3D11 runtime signals when the device is removed, so a parked vsync thread
++/// still notices device loss (driver update, TDR) instead of on the next requested frame.
++pub(crate) struct DeviceRemovedWatch {
++    device: ID3D11Device4,
++    cookie: u32,
++    event: HANDLE,
++}
++
++impl DeviceRemovedWatch {
++    /// `None` when the runtime is too old for `ID3D11Device4` (before Windows 10 1703).
++    pub(crate) fn new(device: &ID3D11Device) -> Option<Self> {
++        let device = device.cast::<ID3D11Device4>().ok()?;
++        let event = unsafe { CreateEventW(None, false, false, None) }.log_err()?;
++        match unsafe { device.RegisterDeviceRemovedEvent(event) } {
++            Ok(cookie) => Some(Self {
++                device,
++                cookie,
++                event,
++            }),
++            Err(err) => {
++                log::warn!("RegisterDeviceRemovedEvent failed: {err}");
++                unsafe { CloseHandle(event) }.log_err();
++                None
++            }
++        }
++    }
++}
++
++impl Drop for DeviceRemovedWatch {
++    fn drop(&mut self) {
++        unsafe {
++            self.device.UnregisterDeviceRemoved(self.cookie);
++            CloseHandle(self.event).log_err();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn requests_keep_the_thread_awake_for_their_grace_period() {
++        let gate = VSyncGate::new().unwrap();
++        let mut schedule = VSyncSchedule::new();
++        assert!(!schedule.should_tick(&gate), "idle at start");
++
++        gate.request(FrameRequest::Frame);
++        assert!(schedule.should_tick(&gate));
++        std::thread::sleep(FRAME_GRACE + Duration::from_millis(20));
++        assert!(!schedule.should_tick(&gate), "frame grace elapsed");
++
++        gate.request(FrameRequest::Input);
++        assert!(schedule.should_tick(&gate));
++        std::thread::sleep(FRAME_GRACE + Duration::from_millis(20));
++        assert!(
++            schedule.should_tick(&gate),
++            "input grace outlasts frame grace"
++        );
++    }
++
++    #[test]
++    fn a_request_wakes_a_parked_thread() {
++        let gate = std::sync::Arc::new(VSyncGate::new().unwrap());
++        let parked = std::thread::spawn({
++            let gate = gate.clone();
++            move || {
++                let mut schedule = VSyncSchedule::new();
++                while !schedule.should_tick(&gate) {
++                    gate.park(None);
++                }
++            }
++        });
++        std::thread::sleep(Duration::from_millis(50));
++        gate.request(FrameRequest::Frame);
++        parked.join().unwrap();
++    }
++}
+diff -ruN a/src/platform/windows/window.rs b/src/platform/windows/window.rs
+--- a/src/platform/windows/window.rs
++++ b/src/platform/windows/window.rs
+@@ -74,6 +74,7 @@
+     pub(crate) validation_number: usize,
+     pub(crate) main_receiver: flume::Receiver<Runnable>,
+     pub(crate) platform_window_handle: HWND,
++    pub(crate) vsync_gate: Arc<VSyncGate>,
+ }
+ 
+ impl WindowsWindowState {
+@@ -231,6 +232,7 @@
+             validation_number: context.validation_number,
+             main_receiver: context.main_receiver.clone(),
+             platform_window_handle: context.platform_window_handle,
++            vsync_gate: context.vsync_gate.clone(),
+             system_settings: RefCell::new(WindowsSystemSettings::new(context.display)),
+         }))
+     }
+@@ -356,6 +358,7 @@
+     appearance: WindowAppearance,
+     disable_direct_composition: bool,
+     directx_devices: DirectXDevices,
++    vsync_gate: Arc<VSyncGate>,
+ }
+ 
+ impl WindowsWindow {
+@@ -375,6 +378,7 @@
+             platform_window_handle,
+             disable_direct_composition,
+             directx_devices,
++            vsync_gate,
+         } = creation_info;
+         register_window_class(icon);
+         let hide_title_bar = params
+@@ -435,6 +439,7 @@
+             appearance,
+             disable_direct_composition,
+             directx_devices,
++            vsync_gate,
+         };
+         let creation_result = unsafe {
+             CreateWindowExW(
+@@ -805,6 +810,11 @@
+         self.0.state.borrow_mut().callbacks.request_frame = Some(callback);
+     }
+ 
++    fn frame_waker(&self) -> Option<FrameWaker> {
++        let gate = self.0.vsync_gate.clone();
++        Some(Arc::new(move || gate.request(FrameRequest::Frame)))
++    }
++
+     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+         self.0.state.borrow_mut().callbacks.input = Some(callback);
+     }
+diff -ruN a/src/platform.rs b/src/platform.rs
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -457,6 +457,13 @@
+     pub(crate) force_render: bool,
+ }
+ 
++/// Tells a platform that a window wants its next `on_request_frame` callback.
++///
++/// Platforms whose frame source can stop while nothing changes (Windows parks its vsync
++/// thread) hand one out from [`PlatformWindow::frame_waker`]. gpui calls it whenever a window
++/// is invalidated or a frame callback is queued. It must be cheap and callable from any thread.
++pub(crate) type FrameWaker = Arc<dyn Fn() + Send + Sync>;
++
+ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn bounds(&self) -> Bounds<Pixels>;
+     fn is_maximized(&self) -> bool;
+@@ -488,6 +495,10 @@
+     fn toggle_fullscreen(&self);
+     fn is_fullscreen(&self) -> bool;
+     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
++    /// See [`FrameWaker`]. `None` (the default) means frame callbacks never stop.
++    fn frame_waker(&self) -> Option<FrameWaker> {
++        None
++    }
+     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
+     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
+diff -ruN a/src/taffy.rs b/src/taffy.rs
+--- a/src/taffy.rs
++++ b/src/taffy.rs
+@@ -309,7 +309,7 @@
+             unit: &Option<u16>,
+         ) -> Vec<taffy::GridTemplateComponent<T>> {
+             // grid-template-columns: repeat(<number>, minmax(0, 1fr));
+-            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0), fr(1.0))])])
++            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0_f32), fr(1.0_f32))])])
+                 .unwrap_or_default()
+         }
+ 
+diff -ruN a/src/window.rs b/src/window.rs
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -100,20 +100,33 @@
+ #[derive(Clone)]
+ pub(crate) struct WindowInvalidator {
+     inner: Rc<RefCell<WindowInvalidatorInner>>,
++    frame_waker: Option<crate::FrameWaker>,
+ }
+ 
+ impl WindowInvalidator {
+-    pub fn new() -> Self {
+-        WindowInvalidator {
++    pub fn new(frame_waker: Option<crate::FrameWaker>) -> Self {
++        let this = WindowInvalidator {
+             inner: Rc::new(RefCell::new(WindowInvalidatorInner {
+                 dirty: true,
+                 draw_phase: DrawPhase::None,
+                 dirty_views: FxHashSet::default(),
+             })),
++            frame_waker,
++        };
++        // A new window starts dirty.
++        this.request_frame();
++        this
++    }
++
++    /// Tells the platform this window wants its next frame callback.
++    pub fn request_frame(&self) {
++        if let Some(waker) = &self.frame_waker {
++            waker();
+         }
+     }
+ 
+     pub fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
++        self.request_frame();
+         let mut inner = self.inner.borrow_mut();
+         inner.dirty_views.insert(entity);
+         if inner.draw_phase == DrawPhase::None {
+@@ -130,6 +143,9 @@
+     }
+ 
+     pub fn set_dirty(&self, dirty: bool) {
++        if dirty {
++            self.request_frame();
++        }
+         self.inner.borrow_mut().dirty = dirty
+     }
+ 
+@@ -986,7 +1002,7 @@
+         let scale_factor = platform_window.scale_factor();
+         let appearance = platform_window.appearance();
+         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
+-        let invalidator = WindowInvalidator::new();
++        let invalidator = WindowInvalidator::new(platform_window.frame_waker());
+         let active = Rc::new(Cell::new(platform_window.is_active()));
+         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+         let needs_present = Rc::new(Cell::new(false));
+@@ -1643,6 +1659,7 @@
+     /// Schedule the given closure to be run directly after the current frame is rendered.
+     pub fn on_next_frame(&self, callback: impl FnOnce(&mut Window, &mut App) + 'static) {
+         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
++        self.invalidator.request_frame();
+     }
+ 
+     /// Schedule a frame to be drawn on the next animation frame.
+@@ -1976,6 +1993,8 @@
+         self.refreshing = false;
+         self.invalidator.set_phase(DrawPhase::None);
+         self.needs_present.set(true);
++        // Drawn outside a frame callback (window creation, key dispatch): present it next frame.
++        self.invalidator.request_frame();
+ 
+         ArenaClearNeeded
+     }
