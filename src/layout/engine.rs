@@ -71,6 +71,7 @@ mod native_clip;
 mod native_move;
 mod overview;
 mod overview_input;
+mod overview_stage;
 mod presets;
 mod recent;
 mod rule_effects;
@@ -846,6 +847,8 @@ pub struct TilingEngine {
     /// See `OverviewState` for the per-workspace Y-offset layout.
     overview: Option<OverviewState>,
     overview_camera: overview::OverviewCamera,
+    /// Windows held cloaked so the overview's thumbnails of them stay live.
+    overview_stage: overview_stage::OverviewStage,
     /// Lets the keyboard hook gate Enter without taking the engine lock.
     overview_input_open: Arc<AtomicBool>,
     /// Counts of consecutive `set_window_position` failures per window.
@@ -1031,6 +1034,7 @@ impl TilingEngine {
             animation: crate::layout::AnimationManager::disabled(),
             overview: None,
             overview_camera: overview::OverviewCamera::default(),
+            overview_stage: overview_stage::OverviewStage::default(),
             overview_input_open: Arc::new(AtomicBool::new(false)),
             failed_position: HashMap::new(),
             last_activated: None,
@@ -6499,6 +6503,7 @@ impl TilingEngine {
             || !self.animating_rects.is_empty()
             || self.pending_viewport_outputs().next().is_some()
             || self.has_overview_scroll_sources()
+            || self.overview_holds_pending()
             || self.transitions.active()
             || self.overview_camera.animating()
             || self.overview_camera.closing
@@ -6839,6 +6844,8 @@ impl TilingEngine {
             self.maintain_empty_workspace(output);
             self.scroll_to_focused_column(output, backend);
         }
+        // The exit layout has put every staged window back; drop each cloak as it lands.
+        self.begin_overview_unstage();
         crate::a11y::announce_overview(false);
     }
 

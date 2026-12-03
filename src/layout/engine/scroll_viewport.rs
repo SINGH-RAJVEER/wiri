@@ -26,6 +26,13 @@ pub(super) struct SharedScrollPlacement {
     stopped: bool,
 }
 
+impl SharedScrollPlacement {
+    /// A frame was submitted and has not been confirmed yet.
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 pub(super) enum Placement {
     Standard,
     Submitted(Rect),

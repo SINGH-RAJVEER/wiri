@@ -342,6 +342,7 @@ impl TilingEngine {
             return;
         }
         // Stop in-flight geometry before opening the camera; source surfaces keep normal size.
+        self.reset_overview_stage();
         self.animation.cancel_all();
         for wid in self.animating_rects.keys() {
             if let Some(state) = self.applied_state.get_mut(wid) {
@@ -365,8 +366,10 @@ impl TilingEngine {
         self.start_overview_camera(overview_geometry::configured_zoom(
             self.overview_options().zoom,
         ));
-        self.park_scroll_sources_for_overview(output, backend);
+        // Staging (in the publish) takes the scroll-clipped windows it can keep live;
+        // only those it cannot are parked off screen to lift their clip.
         self.publish_overview_frame(output, backend, true);
+        self.park_scroll_sources_for_overview(output, backend);
     }
 
     pub(super) fn publish_overview_frame(
@@ -380,7 +383,11 @@ impl TilingEngine {
         else {
             return;
         };
-        for &wid in frame.tiles.keys() {
+        let tiles: Vec<WindowId> = frame.tiles.keys().copied().collect();
+        for wid in tiles {
+            // Keep the source rendering (see overview_stage); a staged window is held
+            // cloaked, so the show below makes it live without drawing it.
+            self.stage_overview_source(output, wid, backend);
             let state = self
                 .applied_state
                 .entry(wid)

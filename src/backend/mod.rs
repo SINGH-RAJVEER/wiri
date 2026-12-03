@@ -7,6 +7,7 @@ pub mod hooks;
 pub mod hotkey_conflicts;
 pub mod message_loop;
 pub mod osversion;
+pub mod overview_hold;
 // Lane D: on-demand output identity/config and event-driven monitor refresh.
 pub mod output_runtime;
 pub mod outputs;
@@ -1364,12 +1365,15 @@ impl BackendHandle {
     pub fn show_window(&self, hwnd: isize, show: bool) -> Result<()> {
         let hwnd_win = HWND(hwnd as *mut std::ffi::c_void);
         let visible = unsafe { IsWindowVisible(hwnd_win).as_bool() };
+        let staged = overview_hold::preserve(hwnd, show);
         // Leave a window's own hide in place, even if layout runs before the
-        // WinEvent arrives. This also keeps it out of crash recovery.
-        if !visible && !hidden::owns_native_hide(hwnd) {
+        // WinEvent arrives. This also keeps it out of crash recovery. A window the
+        // overview holds was hidden by wiri, whose show may still be queued.
+        if !visible && !staged && !hidden::owns_native_hide(hwnd) {
             return Ok(());
         }
-        let composited = crate::overlay::compositor::preserve_cloak(hwnd, show);
+        // Both temporary cloaks note the wanted visibility, so neither short-circuits.
+        let composited = crate::overlay::compositor::preserve_cloak(hwnd, show) || staged;
         if show {
             let needs_native_show = hidden::request_show(hwnd, composited);
             if !composited {
@@ -1392,8 +1396,15 @@ impl BackendHandle {
             }
         }
         hidden::note_hidden(hwnd, true, false);
-        // The method may have been changed while the window was cloaked.
-        cloak::uncloak(hwnd);
+        // The method may have been changed while the window was cloaked. The shell can
+        // only uncloak a window it still has a view of, so this must come before the
+        // hide lands. A window the overview held is hidden by its exit layout, under
+        // the opaque host, so it never shows in its staging place.
+        if staged {
+            overview_hold::release(hwnd, true);
+        } else {
+            cloak::uncloak(hwnd);
+        }
         unsafe {
             let _ = ShowWindowAsync(hwnd_win, SW_HIDE);
         }

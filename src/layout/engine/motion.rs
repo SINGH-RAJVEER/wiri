@@ -143,6 +143,7 @@ impl TilingEngine {
         self.frame_in_progress = false;
         self.tick_composited_transitions(delta_ms, backend);
         self.settle_overview_scroll_sources();
+        self.release_overview_holds(false);
         self.tick_overview_camera(delta_ms, overview_moved, backend);
         self.has_active_animations()
     }

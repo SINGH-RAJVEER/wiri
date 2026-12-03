@@ -372,6 +372,17 @@ pub fn note_hidden(hwnd: isize, hidden: bool, cloaked: bool) {
     }
 }
 
+/// Drop the cloak record of `hwnd` alone. Unlike `note_hidden(hwnd, false, true)`, which
+/// forgets the window entirely, a plain hide recorded beside the cloak is kept.
+pub fn forget_cloak(hwnd: isize) {
+    let mut registry = REGISTRY.lock();
+    let before = registry.windows.len();
+    registry.windows.retain(|w| !(w.hwnd == hwnd && w.cloaked));
+    if registry.windows.len() != before {
+        registry.persist();
+    }
+}
+
 /// A shell cloak leaves WS_VISIBLE set. Only a plain hide accounts for an
 /// invisible native window.
 pub(super) fn owns_native_hide(hwnd: isize) -> bool {

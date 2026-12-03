@@ -1,0 +1,38 @@
+<!doctype html>
+<!--
+  Live-preview fixture for Chromium-based apps (scripts/probes/live-preview-probe.ps1).
+  Chromium stops issuing animation frames to a window it believes is hidden or occluded,
+  which is what freezes a video in an overview thumbnail. The document title carries the
+  requestAnimationFrame count, so the probe reads it with GetWindowText from outside.
+  Open it as `--app=file:///.../raf-probe.html#<tag>`.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>raf-probe</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 48px system-ui; }
+  #box { position: absolute; inset: 20% 30%; border-radius: 24px; }
+</style>
+</head>
+<body>
+<div id="box"></div>
+<script>
+  const tag = location.hash.slice(1) || 'probe';
+  const box = document.getElementById('box');
+  let frames = 0;
+  let lastTitle = 0;
+  function tick(now) {
+    frames++;
+    box.style.background = `hsl(${(now / 10) % 360} 80% 55%)`;
+    // Updating the title every frame would flood the shell with name changes.
+    if (now - lastTitle > 200) {
+      lastTitle = now;
+      document.title = `raf-probe ${tag} f=${frames} v=${document.visibilityState}`;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+</script>
+</body>
+</html>
