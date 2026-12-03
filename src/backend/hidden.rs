@@ -126,13 +126,16 @@ pub fn originals_from_json(text: &str) -> Vec<OriginalWindow> {
 /// An entry qualifies when the handle still refers to a window, that window
 /// belongs to the same process and has the same class as when it was hidden
 /// (guards against recycled handles), and it is currently not visible - or it was
-/// cloaked, which leaves a window visible.
+/// cloaked, which leaves a window visible.  A window of a class wiri no longer
+/// manages is left alone: an older build hid it, and its application may have
+/// meant it to stay hidden since (Explorer's finished transfer dialog).
 pub fn select_restorable(
     entries: &[HiddenWindow],
     probe: impl Fn(isize) -> Option<WindowProbe>,
 ) -> Vec<isize> {
     entries
         .iter()
+        .filter(|entry| !crate::window::is_skipped_class(&entry.class))
         .filter(|entry| match probe(entry.hwnd) {
             Some(p) => {
                 (!p.visible || entry.cloaked) && p.pid == entry.pid && p.class == entry.class
@@ -656,6 +659,19 @@ mod tests {
             _ => None,
         };
         assert_eq!(select_restorable(&entries, probe), vec![1]);
+    }
+
+    #[test]
+    fn test_an_unmanaged_class_is_not_shown_again() {
+        let entries = vec![win(1, 10, "OperationStatusWindow"), win(2, 10, "A")];
+        let probe = |hwnd: isize| {
+            Some(WindowProbe {
+                pid: 10,
+                class: if hwnd == 1 { "OperationStatusWindow" } else { "A" }.into(),
+                visible: false,
+            })
+        };
+        assert_eq!(select_restorable(&entries, probe), vec![2]);
     }
 
     #[test]

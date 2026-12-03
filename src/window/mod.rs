@@ -551,7 +551,22 @@ const SKIP_CLASSES: &[&str] = &[
     "Microsoft.UI.Content.DesktopChildSiteBridge",
     // Hidden helper window every console session owns.
     "PseudoConsoleWindow",
+    // Explorer's copy/move/delete progress dialog.  Explorer keeps one per
+    // process and only hides it when a transfer ends; it is not destroyed and
+    // its close button does nothing once the transfer is over.  If wiri had
+    // hidden it (another workspace, floats under a fullscreen tile) when the
+    // transfer finished, Explorer's own SW_HIDE was a no-op that raised no
+    // event, so wiri later showed the finished dialog again and it stayed on
+    // screen as a "100% complete" window nothing could close.
+    "OperationStatusWindow",
 ];
+
+/// Is `class_name` one of the classes wiri never manages?
+pub(crate) fn is_skipped_class(class_name: &str) -> bool {
+    SKIP_CLASSES
+        .iter()
+        .any(|skip| contains_ignore_ascii_case(class_name, skip))
+}
 
 /// Include owned dialogs, whose keyboard input belongs to Settings as well.
 pub fn foreground_is_settings() -> bool {
@@ -601,10 +616,7 @@ pub fn classify_skip(f: &SkipFacts) -> Option<&'static str> {
     if !has_tileable_area(f.width, f.height) {
         return Some("too small");
     }
-    if SKIP_CLASSES
-        .iter()
-        .any(|skip| contains_ignore_ascii_case(&f.class_name, skip))
-    {
+    if is_skipped_class(&f.class_name) {
         return Some("system or hosted window class");
     }
     None
@@ -1097,6 +1109,13 @@ mod tests {
         let mut f = normal_window();
         f.class_name = "CASCADIA_HOSTING_WINDOW_CLASS".to_string();
         assert_eq!(classify_skip(&f), None);
+    }
+
+    #[test]
+    fn explorer_transfer_dialog_is_never_managed() {
+        let mut facts = normal_window();
+        facts.class_name = "OperationStatusWindow".into();
+        assert!(classify_skip(&facts).is_some());
     }
 
     #[test]
