@@ -1,5 +1,6 @@
 //! Overview background rasterization, reusing the decoration shadow renderer.
 use crate::config::overview_config::OverviewConfig;
+use crate::layout::overview_geometry::intersect;
 use crate::overlay::decor::paint::{draw_shadow, RRect, Rgba, Surface};
 use crate::utils::Rect;
 
@@ -8,18 +9,50 @@ pub(super) fn backdrop_pixel(rgba: [u8; 4]) -> u32 {
     0xff00_0000 | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255)
 }
 
+/// Scale the full wallpaper to the workspace, then clip it to the monitor.
+pub(super) fn workspace_wallpaper(
+    pixels: &mut [u32],
+    wallpaper: &[u32],
+    bounds: Rect,
+    workspace: Rect,
+    opacity: u8,
+) {
+    let Some(visible) = intersect(bounds, workspace) else {
+        return;
+    };
+    let stride = bounds.size.w as usize;
+    let left = (visible.loc.x - bounds.loc.x) as usize;
+    let top = (visible.loc.y - bounds.loc.y) as usize;
+    let source_left = (visible.loc.x - workspace.loc.x) as usize;
+    let source_top = (visible.loc.y - workspace.loc.y) as usize;
+    let width = visible.size.w as usize;
+    for y in 0..visible.size.h as usize {
+        let source_y = (source_top + y) * bounds.size.h as usize / workspace.size.h as usize;
+        let dst = (top + y) * stride + left;
+        let source = &wallpaper[source_y * stride..][..stride];
+        for (x, pixel) in pixels[dst..][..width].iter_mut().enumerate() {
+            let source_x = (source_left + x) * stride / workspace.size.w as usize;
+            let color = source[source_x];
+            *pixel = if opacity == 255 {
+                color
+            } else {
+                0xff00_0000 | super::blend_colorref(color, *pixel, opacity)
+            };
+        }
+    }
+}
+
 /// The host is opaque for DWM thumbnails. Workspace shadows are painted over
-/// an already composited wallpaper or solid backdrop.
+/// the solid overview backdrop.
 #[cfg(test)]
 pub(super) fn background(
     bounds: Rect,
     workspaces: impl IntoIterator<Item = Rect>,
     style: OverviewConfig,
     zoom: f64,
-    wallpaper: Option<&[u32]>,
 ) -> Vec<u32> {
     let mut pixels = Vec::new();
-    background_into(&mut pixels, bounds, workspaces, style, zoom, wallpaper);
+    background_into(&mut pixels, bounds, workspaces, style, zoom);
     pixels
 }
 
@@ -32,14 +65,10 @@ pub(super) fn background_into(
     workspaces: impl IntoIterator<Item = Rect>,
     style: OverviewConfig,
     zoom: f64,
-    wallpaper: Option<&[u32]>,
 ) {
     let len = bounds.size.w as usize * bounds.size.h as usize;
     pixels.clear();
-    match wallpaper {
-        Some(wallpaper) if wallpaper.len() == len => pixels.extend_from_slice(wallpaper),
-        _ => pixels.resize(len, backdrop_pixel(style.backdrop_color)),
-    }
+    pixels.resize(len, backdrop_pixel(style.backdrop_color));
     let shadow = style.workspace_shadow;
     if shadow.off || shadow.color[3] == 0 {
         return;
@@ -110,8 +139,7 @@ mod tests {
                 Rect::new(-10, -20, 40, 40),
                 [Rect::new(0, 0, 10, 10)],
                 style,
-                0.5,
-                None
+                0.5
             ),
             vec![0xff14_283c; 1600]
         );
@@ -126,10 +154,10 @@ mod tests {
         };
         style.workspace_shadow.color = [0, 0, 0, 255];
         style.workspace_shadow.offset_y = 8.0;
-        let a = background(bounds, [tile], style, 0.5, None);
+        let a = background(bounds, [tile], style, 0.5);
         style.workspace_shadow.spread = -8.0;
         style.workspace_shadow.softness = 0.0;
-        let b = background(bounds, [tile], style, 0.5, None);
+        let b = background(bounds, [tile], style, 0.5);
         assert_ne!(a, b);
         assert!(a.iter().any(|p| *p != 0xffff_ffff));
         assert!(
@@ -143,8 +171,6 @@ mod tests {
         let bounds = Rect::new(-40, 0, 120, 90);
         let style = OverviewConfig::default();
         let cards = [Rect::new(-20, 10, 50, 30), Rect::new(40, 50, 30, 30)];
-        let wallpaper: Vec<u32> = (0..120 * 90).map(|i| 0xff00_0000 | i * 977).collect();
-        let short = vec![0xff11_2233; 10];
         let mut reused = Vec::new();
         // A larger and a dirtier buffer first: both must be overwritten completely.
         background_into(
@@ -153,27 +179,38 @@ mod tests {
             [Rect::new(5, 5, 100, 100)],
             style,
             1.0,
-            None,
         );
         reused.iter_mut().step_by(7).for_each(|p| *p = 0x1234_5678);
-        for wall in [None, Some(&wallpaper[..]), Some(&short[..])] {
-            for zoom in [0.25, 0.5, 1.0] {
-                background_into(&mut reused, bounds, cards, style, zoom, wall);
-                assert_eq!(
-                    reused,
-                    background(bounds, cards, style, zoom, wall),
-                    "zoom {zoom}"
-                );
-            }
+        for zoom in [0.25, 0.5, 1.0] {
+            background_into(&mut reused, bounds, cards, style, zoom);
+            assert_eq!(
+                reused,
+                background(bounds, cards, style, zoom),
+                "zoom {zoom}"
+            );
         }
-        // The base under the shadows: the wallpaper when it fits the bounds, else the
-        // backdrop colour (the rule of the one-shot construction this replaced).
-        let mut off = style;
-        off.workspace_shadow.off = true;
-        background_into(&mut reused, bounds, cards, off, 0.5, Some(&wallpaper));
-        assert_eq!(reused, wallpaper);
-        background_into(&mut reused, bounds, cards, off, 0.5, Some(&short));
-        assert_eq!(reused, vec![backdrop_pixel(off.backdrop_color); 120 * 90]);
+    }
+
+    #[test]
+    fn wallpaper_fills_each_workspace_and_keeps_its_scale_when_clipped() {
+        let bounds = Rect::new(-4, -4, 4, 4);
+        let wallpaper = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mut pixels = [0; 16];
+        workspace_wallpaper(
+            &mut pixels,
+            &wallpaper,
+            bounds,
+            Rect::new(-4, -5, 2, 2),
+            255,
+        );
+        workspace_wallpaper(
+            &mut pixels,
+            &wallpaper,
+            bounds,
+            Rect::new(-3, -2, 2, 2),
+            255,
+        );
+        assert_eq!(pixels, [9, 11, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 9, 11, 0]);
     }
 
     /// `cargo test --release --lib overview_appearance -- --ignored --nocapture`
@@ -220,7 +257,7 @@ mod tests {
         let mut reused = Vec::new();
         let start = Instant::now();
         for _ in 0..runs {
-            background_into(&mut reused, bounds, cards, style, 0.5, None);
+            background_into(&mut reused, bounds, cards, style, 0.5);
             std::hint::black_box(&reused);
         }
         let new = start.elapsed().as_secs_f64() * 1e3 / runs as f64;

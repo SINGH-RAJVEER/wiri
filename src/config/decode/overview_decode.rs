@@ -145,9 +145,9 @@ mod tests {
         assert!(d.config.overview.workspace_shadow.off);
     }
     #[test]
-    fn overview_wallpaper_is_opt_in_and_accepts_blur_and_opacity() {
+    fn overview_wallpaper_is_on_by_default_and_accepts_blur_and_opacity() {
         let cfg = decode_text("", "", None).config.overview;
-        assert!(!cfg.wallpaper.enabled);
+        assert!(cfg.wallpaper.enabled);
         let d = decode_text("overview { wallpaper { opacity 0.82; blur 8; } }", "", None);
         assert!(d.issues.is_empty(), "{:?}", d.issues);
         assert!(d.config.overview.wallpaper.enabled);

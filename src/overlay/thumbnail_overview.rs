@@ -49,7 +49,7 @@ pub(crate) fn row_opacity(workspaces: &[OverviewWorkspace], clip: Option<Rect>) 
     .map_or(255, |ws| ws.opacity)
 }
 
-/// `color` (0x00BBGGRR) shown at `opacity` over `under`: GDI fills have no alpha.
+/// Blend the three low bytes independently. Callers supply matching channel order.
 pub(crate) fn blend_colorref(color: u32, under: u32, opacity: u8) -> u32 {
     let t = opacity as u32;
     let ch = |shift: u32| {
@@ -736,8 +736,18 @@ mod win {
                     self.scene.context.workspaces.iter().map(|ws| ws.rect),
                     self.scene.appearance,
                     self.scene.zoom,
-                    self.wallpaper.pixels(),
                 );
+                if let Some(wallpaper) = self.wallpaper.pixels() {
+                    for ws in &self.scene.context.workspaces {
+                        appearance::workspace_wallpaper(
+                            &mut self.background,
+                            wallpaper,
+                            self.bounds,
+                            ws.rect,
+                            ws.opacity,
+                        );
+                    }
+                }
                 property(
                     hwnd,
                     "WiriOverviewWallpaperLoaded",
@@ -770,11 +780,13 @@ mod win {
                 let _ = SetTextColor(dc, COLORREF(0x00df_d8d0));
                 for ws in &context.workspaces {
                     let r = local(ws.rect, self.bounds);
-                    fill(
-                        dc,
-                        r,
-                        super::blend_colorref(WORKSPACE, BACKDROP, ws.opacity),
-                    );
+                    if self.wallpaper.pixels().is_none() {
+                        fill(
+                            dc,
+                            r,
+                            super::blend_colorref(WORKSPACE, BACKDROP, ws.opacity),
+                        );
+                    }
                     ring(dc, r, if ws.active { HOVER } else { BACKDROP }, 1);
                     let caption =
                         workspace_caption(r, previous_bottom, metrics.tmHeight.max(1) as u32);

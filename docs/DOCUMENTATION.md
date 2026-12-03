@@ -397,7 +397,7 @@ gesture settling. The shipped configuration enables this effect. Set `horizontal
 overview {
     zoom 0.5                      // 0 to 1; lower values make the workspaces smaller
     backdrop-color "#262626"      // behind the workspaces
-    wallpaper {                   // optional Windows wallpaper backdrop
+    wallpaper {                   // Windows wallpaper inside each workspace, on by default
         opacity 0.82              // 0 to 1, blended with backdrop-color
         blur 8                    // 0 for sharp, up to 64 for softer detail
     }
@@ -412,7 +412,8 @@ overview {
 
 The overview draws live DWM previews in a horizontal strip for each workspace at the
 configured zoom. Short strips shift fully into view. Longer strips extend off screen
-and can be panned horizontally.
+and can be panned horizontally. The monitor's wallpaper fills each workspace, including
+empty ones. Use `wallpaper { off; }` for solid workspace backgrounds.
 Applications keep their native size. The overview spring is `animations {
 overview-open-close { ... } }` (it follows `off` and `slowdown`). The host is opaque (previews of
 other applications need that), so an alpha in `backdrop-color` or the shadow colour blends with

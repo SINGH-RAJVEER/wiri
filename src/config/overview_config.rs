@@ -32,7 +32,7 @@ pub struct WallpaperConfig {
 impl Default for WallpaperConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             opacity: 0.82,
             blur: 8.0,
         }
