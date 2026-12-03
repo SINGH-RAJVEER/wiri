@@ -153,8 +153,9 @@ impl TilingEngine {
 mod tests {
     use super::*;
     use crate::layout::{Column, Monitor, Tile, Workspace};
+    use crate::overlay::thumbnail_overview::ThumbnailOverviewSink;
     use crate::overlay::MockThumbnailOverview;
-    use crate::utils::Rect;
+    use crate::utils::{Point, Rect};
     fn engine() -> (TilingEngine, OutputId) {
         let output = OutputId::from_name("overview-input");
         let mut e = TilingEngine::new(Default::default());
@@ -212,31 +213,51 @@ mod tests {
 
     #[test]
     fn enter_over_a_preview_and_clicking_it_accept_the_same_window_immediately() {
+        use crate::backend::activation_attempt_test_support::{with_native_foreground, Activation};
+
         for keyboard in [true, false] {
             let (mut e, output) = engine();
             let backend = BackendHandle::default_for_test();
+            let target = WindowId::new(4);
+            e.tiled_windows.insert(
+                target,
+                crate::backend::WindowInfo {
+                    hwnd: target.as_isize(),
+                    title: "Selected preview".into(),
+                    class_name: "TestWindow".into(),
+                    process_id: 1,
+                    bounds: Rect::new(0, 0, 500, 400),
+                    state: crate::backend::WindowState::Normal,
+                    is_visible: true,
+                },
+            );
             let sink = MockThumbnailOverview::new();
             e.install_thumbnail_overview(sink.clone());
             e.set_animation_notifier(std::sync::Arc::new(tokio::sync::Notify::new()));
             e.enter_overview(&backend);
             e.tick_animations_with_backend(60_000, &backend);
 
-            let target = WindowId::new(4);
             let preview = crate::layout::overview_geometry::intersect(
                 sink.last_dst_rect(target).unwrap(),
                 sink.last_clip(target).unwrap(),
             )
             .unwrap();
-            if keyboard {
-                e.overview_select_at(preview.loc, &backend);
-            } else {
-                e.overview_command(
-                    crate::overlay::thumbnail_overview::OverviewCommand::SelectWindow(target),
-                    &backend,
-                );
-            }
+            let (foreground, attempts) = with_native_foreground(
+                WindowId::new(3).as_isize(),
+                Activation::SwitchWithoutNotice,
+                || {
+                    if keyboard {
+                        e.overview_select_at(preview.loc, &backend);
+                    } else {
+                        e.overview_command(sink.selection_at(preview.loc).unwrap(), &backend);
+                    }
+                    backend.foreground_window()
+                },
+            );
 
             let monitor = e.monitors.get(&output).unwrap();
+            assert_eq!(attempts, [target.as_isize()]);
+            assert_eq!(foreground, target.as_isize());
             assert_eq!(monitor.active_workspace, 1);
             assert_eq!(monitor.focus_window, Some(target));
             assert!(!e.is_overview());
@@ -244,6 +265,73 @@ mod tests {
             assert_eq!(sink.exit_calls(), 1);
         }
     }
+
+    #[test]
+    fn enter_keeps_keyboard_focus_when_a_preview_moves_under_a_stationary_pointer() {
+        let (mut e, output) = engine();
+        let backend = BackendHandle::default_for_test();
+        let sink = MockThumbnailOverview::new();
+        e.install_thumbnail_overview(sink.clone());
+        e.enter_overview(&backend);
+
+        let neighbor = WindowId::new(2);
+        let preview = crate::layout::overview_geometry::intersect(
+            sink.last_dst_rect(neighbor).unwrap(),
+            sink.last_context().unwrap().bounds,
+        )
+        .unwrap();
+        let point = Point::new(preview.loc.x + 1, preview.loc.y + 1);
+        assert_eq!(
+            sink.selection_at(point),
+            Some(crate::overlay::thumbnail_overview::OverviewCommand::SelectWindow(neighbor))
+        );
+        e.note_overview_keyboard_navigation(point);
+        e.overview_select_at(point, &backend);
+        assert_eq!(
+            e.monitors.get(&output).unwrap().focus_window,
+            Some(WindowId::new(1))
+        );
+        assert!(!e.is_overview());
+
+        // The parked point belongs to that session: the next overview opens the
+        // preview under the pointer again.
+        e.enter_overview(&backend);
+        assert_eq!(
+            sink.selection_at(point),
+            Some(crate::overlay::thumbnail_overview::OverviewCommand::SelectWindow(neighbor))
+        );
+        e.overview_select_at(point, &backend);
+        assert_eq!(
+            e.monitors.get(&output).unwrap().focus_window,
+            Some(neighbor)
+        );
+        assert!(!e.is_overview());
+    }
+
+    #[test]
+    fn enter_over_a_workspace_background_keeps_the_keyboard_selection() {
+        let (mut e, output) = engine();
+        let backend = BackendHandle::default_for_test();
+        let sink = MockThumbnailOverview::new();
+        e.install_thumbnail_overview(sink.clone());
+        e.enter_overview(&backend);
+
+        let context = sink.last_context().unwrap();
+        let workspace = context.workspaces.iter().find(|ws| ws.id == 1).unwrap();
+        let point = crate::layout::overview_geometry::intersect(context.bounds, workspace.rect)
+            .unwrap()
+            .loc;
+        assert_eq!(
+            sink.selection_at(point),
+            Some(crate::overlay::thumbnail_overview::OverviewCommand::SelectWorkspace(1))
+        );
+        e.overview_select_at(point, &backend);
+        let monitor = e.monitors.get(&output).unwrap();
+        assert_eq!(monitor.active_workspace, 0);
+        assert_eq!(monitor.focus_window, Some(WindowId::new(1)));
+        assert!(!e.is_overview());
+    }
+
     /// The visible 0-based place of the workspace `window` is on.
     fn place_of(e: &TilingEngine, o: OutputId, window: isize) -> usize {
         let (_, workspace, _) = e.locate_window(WindowId::new(window)).unwrap();

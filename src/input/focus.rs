@@ -228,6 +228,7 @@ pub fn initialize(engine: Arc<RwLock<TilingEngine>>, backend: BackendHandle, hwn
         policy: FocusSubConfig::default(),
         dwell: Dwell::default(),
         timer_armed: false,
+        overview_selection_point: None,
         foreground_hook: None,
         geometry_hook: None,
         foreground: ForegroundState::default(),
@@ -240,6 +241,18 @@ pub fn initialize(engine: Arc<RwLock<TilingEngine>>, backend: BackendHandle, hwn
 /// with mouse, foreground and timer messages on the input thread.
 pub fn reload() {
     let _ = post(WM_RELOAD_FOCUS);
+}
+
+/// Called on the input thread when a preview is accepted. Its screen point
+/// may cover a different window once the desktop layout is restored.
+pub(crate) fn overview_window_selected() {
+    MOTION_PENDING.store(false, Ordering::Release);
+    STATE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.cancel();
+            state.overview_selection_point = cursor_position();
+        }
+    });
 }
 
 /// Called before the owning message loop destroys the hidden HWND.
@@ -299,6 +312,7 @@ struct FocusState {
     policy: FocusSubConfig,
     dwell: Dwell,
     timer_armed: bool,
+    overview_selection_point: Option<Point>,
     foreground_hook: Option<HWINEVENTHOOK>,
     geometry_hook: Option<HWINEVENTHOOK>,
     foreground: ForegroundState,
@@ -348,6 +362,7 @@ impl FocusState {
         );
         FOLLOWS_MOUSE.store(self.policy.follows_mouse, Ordering::Release);
         MOTION_PENDING.store(false, Ordering::Release);
+        self.overview_selection_point = None;
         WARP_PENDING.store(false, Ordering::Release);
         let observe_foreground = self.policy.warp_on_focus || self.policy.follows_mouse;
         if observe_foreground && self.foreground_hook.is_none() {
@@ -438,7 +453,20 @@ impl FocusState {
             let engine = self.engine.read();
             let output_change = pointer_output(&engine, point)
                 .filter(|output| Some(*output) != engine.focused_output());
-            (target_at(&engine, point), output_change)
+            let target = target_at(&engine, point);
+            if !engine.is_overview()
+                && output_change.is_none()
+                && same_hover_after_overview(
+                    self.overview_selection_point,
+                    point,
+                    target,
+                    |origin| target_at(&engine, origin),
+                )
+            {
+                return;
+            }
+            self.overview_selection_point = None;
+            (target, output_change)
         };
         // Output focus follows entry even over an empty workspace or an
         // unmanaged window. It must not activate the output's selected window
@@ -765,6 +793,15 @@ struct FocusTarget {
     column: Option<usize>,
 }
 
+fn same_hover_after_overview(
+    selection: Option<Point>,
+    point: Point,
+    target: Option<FocusTarget>,
+    target_at_origin: impl FnOnce(Point) -> Option<FocusTarget>,
+) -> bool {
+    selection.is_some_and(|origin| point == origin || target_at_origin(origin) == target)
+}
+
 fn pointer_output(engine: &TilingEngine, point: Point) -> Option<OutputId> {
     if engine.is_overview() {
         return None;
@@ -965,6 +1002,34 @@ mod tests {
             workspace: 0,
             column: Some(0),
         }
+    }
+
+    #[test]
+    fn accepting_overview_does_not_enter_the_window_revealed_under_the_pointer() {
+        let selection = Point::new(100, 100);
+        let nearby = Point::new(101, 100);
+        let neighbor = Some(target(2));
+        assert!(same_hover_after_overview(
+            Some(selection),
+            selection,
+            neighbor,
+            |_| None
+        ));
+        assert!(same_hover_after_overview(
+            Some(selection),
+            nearby,
+            neighbor,
+            |_| neighbor
+        ));
+        assert!(!same_hover_after_overview(
+            Some(selection),
+            nearby,
+            Some(target(3)),
+            |_| neighbor
+        ));
+        assert!(!same_hover_after_overview(None, nearby, neighbor, |_| {
+            neighbor
+        }));
     }
 
     #[test]

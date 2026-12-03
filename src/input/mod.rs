@@ -312,6 +312,32 @@ pub enum Action {
     OpenSettings(Option<u8>),
 }
 
+impl Action {
+    /// Whether this action moves the overview's keyboard selection (a window or a
+    /// workspace row), as opposed to changing the layout.
+    pub fn moves_overview_selection(&self) -> bool {
+        matches!(
+            self,
+            Action::FocusColumnLeft
+                | Action::FocusColumnRight
+                | Action::FocusUp
+                | Action::FocusDown
+                | Action::OverviewLeft
+                | Action::OverviewRight
+                | Action::LayoutFocus(_)
+                | Action::Grid(_)
+                | Action::TabNext
+                | Action::TabPrev
+                | Action::FocusWorkspace(_)
+                | Action::FocusWorkspaceNext
+                | Action::FocusWorkspacePrevious
+                | Action::FocusWorkspaceLast
+                | Action::FocusWorkspaceNamed(_)
+                | Action::WorkspaceAction(WorkspaceAction::Focus { .. })
+        )
+    }
+}
+
 /// niri's size argument (`set-column-width`, `set-window-height`): `"50%"` sets a
 /// proportion of the view, `"+10%"` / `"-10%"` adjust it, `"1200"` sets a size in
 /// pixels and `"+100"` / `"-100"` adjust it.  Proportions are kept in thousandths of a

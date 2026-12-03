@@ -20,6 +20,9 @@ pub(super) struct OverviewCamera {
     pub closing: bool,
     pub output: Option<OutputId>,
     pub selected_float: Option<WindowId>,
+    /// Where the pointer was at the last keyboard navigation. Enter at that same
+    /// point accepts the keyboard selection, not a preview the camera slid under it.
+    keyboard_navigation_pointer: Option<Point>,
     /// niri's `workspace_render_idx`: the fractional index of the workspace the
     /// camera is centred on.  It pans (never jumps) when the focused workspace
     /// changes, exactly like niri's workspace-switch animation.
@@ -358,6 +361,7 @@ impl TilingEngine {
         // focused index, so opening never pans.
         self.overview_camera.render_index = self.overview_camera_target(output).unwrap_or(0.0);
         self.overview_camera.pan = None;
+        self.overview_camera.keyboard_navigation_pointer = None;
         self.start_overview_camera(overview_geometry::configured_zoom(
             self.overview_options().zoom,
         ));
@@ -534,8 +538,8 @@ impl TilingEngine {
             )
         });
         for (clip, focus, strip) in strips {
-            let Some(shift) = shared_shift
-                .or_else(|| shift_for(focus, &mut strip.iter().map(|(_, rect)| *rect)))
+            let Some(shift) =
+                shared_shift.or_else(|| shift_for(focus, &mut strip.iter().map(|(_, rect)| *rect)))
             else {
                 continue;
             };
@@ -576,22 +580,39 @@ impl TilingEngine {
         .map(|ws| (output, ws.id))
     }
 
+    pub(crate) fn note_overview_keyboard_navigation(&mut self, point: Point) {
+        if self.is_overview() {
+            self.overview_camera.keyboard_navigation_pointer = Some(point);
+        }
+    }
+
     pub(crate) fn overview_select_at(&mut self, point: Point, backend: &BackendHandle) {
         if !self.is_overview() {
+            return;
+        }
+        // A camera pan can slide a different preview underneath a parked pointer.
+        if self.overview_camera.keyboard_navigation_pointer == Some(point) {
+            self.overview_select(backend);
             return;
         }
         let selection = self
             .thumbnail_overview
             .as_ref()
             .and_then(|sink| sink.selection_at(point));
-        if let Some(command) = selection {
-            if self.accept_overview_target(command, backend) {
-                return;
+        let accepted = match selection {
+            Some(command @ OverviewCommand::SelectWindow(_)) => {
+                self.accept_overview_target(command, backend)
             }
+            // Over a workspace background, Enter keeps the keyboard selection.
+            _ => false,
+        };
+        if !accepted {
+            self.overview_select(backend);
         }
-        self.overview_select(backend);
     }
 
+    /// Close the overview on `command`'s target. False, with the overview still open,
+    /// when the target is gone or cannot take focus (a minimized window).
     fn accept_overview_target(
         &mut self,
         command: OverviewCommand,
@@ -623,6 +644,7 @@ impl TilingEngine {
                 } else {
                     return false;
                 }
+                crate::input::focus::overview_window_selected();
             }
             OverviewCommand::SelectWorkspace(workspace) => {
                 let Some(output) = self
@@ -1160,7 +1182,10 @@ mod tests {
         assert!((centre - (view.loc.x * 2 + view.size.w as i32)).abs() <= 1);
         // The neighbours keep their spacing to the right and run past the monitor edge.
         let last = frame.tiles[&WindowId::new(1003)].rect;
-        assert_eq!(frame.tiles[&WindowId::new(1001)].rect.loc.x - current.right(), 8);
+        assert_eq!(
+            frame.tiles[&WindowId::new(1001)].rect.loc.x - current.right(),
+            8
+        );
         assert!(last.right() > bounds.right());
 
         // Focusing a middle window puts it in the centre with columns past both edges.

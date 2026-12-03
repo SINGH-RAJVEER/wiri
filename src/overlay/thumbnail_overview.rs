@@ -372,7 +372,7 @@ mod win {
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+        BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
@@ -651,6 +651,21 @@ mod win {
                 let mut targets = self.session.hit_targets.lock();
                 targets.scene = Some(self.scene.clone());
                 std::mem::swap(&mut targets.tiles, &mut self.hit_tiles);
+                // The camera can move a thumbnail away from a stationary pointer.
+                let mut cursor = POINT::default();
+                self.hovered = if GetPhysicalCursorPos(&mut cursor).is_ok() {
+                    match hit_test(
+                        Some(&self.scene.context),
+                        targets.tiles.iter().copied(),
+                        cursor.x,
+                        cursor.y,
+                    ) {
+                        OverviewCommand::SelectWindow(id) => Some(id),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
             }
             if self.session.closed.load(Ordering::Acquire) {
                 return;

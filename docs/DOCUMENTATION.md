@@ -421,10 +421,10 @@ black, not with your wallpaper. In the overview: click a window to focus it, dra
 workspace or into the gap above, between or below workspaces, use the wheel to change workspace,
 and drag with the right button to scroll the view. The `focus-window-or-workspace-up` and
 `focus-window-or-workspace-down` bindings move between workspace rows in Overview.
-Press Enter to open the window or workspace
-under the pointer. With the pointer in a gap or off the overview, Enter confirms the selected
-workspace. These selections switch immediately. On a touchscreen, the primary finger pans
-and resting on a window picks it up. All normal binds keep working.
+Press Enter over a window preview to open that window. Anywhere else, and after keyboard
+navigation until you move the pointer, Enter confirms the highlighted selection. Either way
+the switch is immediate. On a touchscreen, the primary finger pans and resting on a window
+picks it up. All normal binds keep working.
 
 ### `gestures {}`
 

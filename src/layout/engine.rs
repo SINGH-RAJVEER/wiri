@@ -6944,6 +6944,9 @@ impl TilingEngine {
             return None;
         }
         let focused_wid = self.monitors.focused().and_then(|m| m.focus_window);
+        if focused_wid.is_some() {
+            crate::input::focus::overview_window_selected();
+        }
         self.finish_overview_close(backend, overview::Handoff::Immediate);
         focused_wid
     }

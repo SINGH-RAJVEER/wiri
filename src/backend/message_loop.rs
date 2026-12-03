@@ -11,9 +11,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, ShowWindow, TranslateMessage,
-    SW_MINIMIZE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_DISPLAYCHANGE, WM_USER, WNDCLASSW,
-    WNDCLASS_STYLES,
+    GetMessageW, GetPhysicalCursorPos, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    ShowWindow, TranslateMessage, SW_MINIMIZE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_USER, WNDCLASSW, WNDCLASS_STYLES,
 };
 
 use super::BackendHandle;
@@ -1289,6 +1289,18 @@ pub(crate) fn perform_action_on(
                 return;
             }
             _ => {}
+        }
+    }
+
+    // Remember where the pointer rests when the keyboard moves the overview selection,
+    // so Enter there confirms that selection (see `overview_select_at`).
+    if action.moves_overview_selection() && engine.read().is_overview() {
+        let mut cursor = windows::Win32::Foundation::POINT::default();
+        // SAFETY: cursor is writable stack storage of the required size.
+        if unsafe { GetPhysicalCursorPos(&mut cursor) }.is_ok() {
+            engine
+                .write()
+                .note_overview_keyboard_navigation(crate::utils::Point::new(cursor.x, cursor.y));
         }
     }
 

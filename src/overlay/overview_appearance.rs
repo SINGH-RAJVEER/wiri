@@ -17,6 +17,11 @@ pub(super) fn workspace_wallpaper(
     workspace: Rect,
     opacity: u8,
 ) {
+    // Both buffers cover `bounds`; a wallpaper decoded for other bounds is skipped.
+    let len = bounds.size.w as usize * bounds.size.h as usize;
+    if wallpaper.len() != len || pixels.len() != len {
+        return;
+    }
     let Some(visible) = intersect(bounds, workspace) else {
         return;
     };

@@ -551,7 +551,7 @@ unsafe extern "system" fn keyboard_hook_callback(
             && action == super::Action::OverviewSelect
         {
             let mut cursor = POINT::default();
-            if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor).is_ok() {
+            if windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos(&mut cursor).is_ok() {
                 crate::input::dispatch::send_overview_accept(Point::new(cursor.x, cursor.y));
             } else {
                 crate::input::dispatch::send(action);
