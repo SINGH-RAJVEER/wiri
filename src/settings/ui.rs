@@ -91,6 +91,8 @@ const NEW_RULE: usize = 129;
 const HOME_SURFACE: usize = 130;
 const GUIDE_HOME: usize = 131;
 const GUIDE_FULL: usize = 132;
+/// The guide's `[Mod] = [Ctrl] + [Alt]` keycaps beside a shortcuts heading.
+const MOD_LEGEND: usize = 133;
 const ALL_SHORTCUTS: usize = 143;
 const FIELD_BASE: usize = 200;
 /// Owner-drawn frame around the edit control whose id is added.
@@ -597,6 +599,8 @@ struct App {
     cards: usize,
     /// The panel had room for notes beside headings when the page was built.
     wide: bool,
+    /// The Mod key the page's shortcut lists were built with.
+    guide_mod: String,
     /// Each setting card's words and how many lines they wrapped to when the page
     /// was built; a resize that changes the wrapping rebuilds the page.
     wrap_texts: Vec<(String, String)>,
@@ -788,6 +792,7 @@ impl App {
             wrap_key: Vec::new(),
             checked_width: 0,
             guide_cache: RefCell::new(None),
+            guide_mod: String::new(),
             form_y: 0,
             cards: 0,
             wide: true,
@@ -1419,18 +1424,79 @@ impl App {
             }
             FieldKind::Choice(choices) => {
                 let mut items: Vec<String> = choices.iter().map(|c| choice_label(c)).collect();
-                let selected = match choices.iter().position(|v| *v == value) {
-                    Some(i) => i,
-                    None => {
-                        // A valid alias the list does not name keeps its own word.
-                        items.push(value.clone());
-                        choices.len()
+                // A valid alias the list does not name keeps its own word, and the saved
+                // one stays in the list while another is picked, so it can be picked back.
+                let saved = self.baseline.get(f.key).cloned().unwrap_or_default();
+                let mut extra: Vec<String> = Vec::new();
+                for word in [saved, value.clone()] {
+                    if !word.is_empty()
+                        && !choices.contains(&word.as_str())
+                        && !extra.contains(&word)
+                    {
+                        extra.push(word);
                     }
-                };
+                }
+                let selected = choices
+                    .iter()
+                    .position(|v| *v == value)
+                    .or_else(|| {
+                        extra
+                            .iter()
+                            .position(|w| *w == value)
+                            .map(|i| choices.len() + i)
+                    })
+                    .unwrap_or(0);
+                items.extend(extra);
                 self.combo(id, &items, selected, INSET, y + 16, 220, true)?;
             }
         }
         Ok(top + 68 + extra)
+    }
+    /// The Mod key as it will be saved: the draft when it is a valid choice.
+    fn preview_mod_key(&self) -> Option<String> {
+        let saved = &self.document.as_ref()?.config.input.mod_key;
+        Some(
+            self.draft
+                .get("mod_key")
+                .filter(|key| crate::input::mod_key_flags(key).is_some())
+                .unwrap_or(saved)
+                .clone(),
+        )
+    }
+    /// The config as it will be once the drafts are saved, for everything that shows
+    /// shortcuts: the saved config with the draft Mod key and the added shortcuts.
+    fn preview_config(&self) -> Option<crate::config::Config> {
+        use crate::input::keynames::ChordIdentity;
+        let mut config = self.document.as_ref()?.config.clone();
+        config.input.mod_key = self.preview_mod_key()?;
+        if !self.shortcuts.is_empty() {
+            // The same text Save writes, decoded the way the manager will read it.
+            let mut text = String::from("binds {\n");
+            for (chord, (action, _)) in &self.shortcuts {
+                text.push_str(&format!("{} {{ {action}; }}\n", fields::quoted(chord)));
+            }
+            text.push_str("}\n");
+            let prefix = crate::input::mod_key_flags(&config.input.mod_key)
+                .unwrap_or(crate::input::DEFAULT_MOD_KEY);
+            let identity = |b: &crate::config::HotkeyBinding| {
+                ChordIdentity::new(&b.modifiers, &b.key, prefix).ok()
+            };
+            for bind in crate::config::decode::decode_text(&text, "", None)
+                .config
+                .binds
+                .hotkeys
+            {
+                let id = identity(&bind);
+                config.binds.hotkeys.retain(|b| identity(b) != id);
+                config.binds.hotkeys.push(bind);
+            }
+        }
+        Some(config)
+    }
+    /// Whether the shortcut lists show another Mod key than the one now picked.
+    fn shortcuts_stale(&self) -> bool {
+        self.preview_mod_key()
+            .is_some_and(|key| key != self.guide_mod)
     }
     /// Whether a setting is shown: one that depends on a switch needs it on.
     fn shown(&self, key: &str) -> bool {
@@ -1518,6 +1584,33 @@ impl App {
         )?;
         Ok(y + height)
     }
+    /// The guide's `[Mod] = [Ctrl] + [Alt]` keycaps at the right of a heading row at `y`,
+    /// `margin` units from the panel's right edge; its text gives screen readers the same
+    /// words.  Returns the width it takes in units (0 when no shortcut uses Mod).
+    unsafe fn mod_legend(&mut self, y: i32, margin: i32) -> Result<i32> {
+        let keys = self
+            .guide
+            .as_ref()
+            .map(|g| g.mod_keys.clone())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let dpi = self.dpi.max(96) as i32;
+        let (width_px, _) = guide_paint::legend_size(&keys, dpi as f64 / 96.0);
+        let width = (width_px * 96 + dpi - 1) / dpi + 2;
+        let words = self.mod_line();
+        self.child_ex(
+            w!("STATIC"),
+            &words,
+            SS_OWNERDRAW_STYLE,
+            MOD_LEGEND,
+            (margin, y - 3, width, 30),
+            false,
+            true,
+        )?;
+        Ok(width)
+    }
     fn mod_line(&self) -> String {
         match self.guide.as_ref() {
             Some(g) if !g.mod_keys.is_empty() => format!("Mod is {}", g.mod_keys.join(" + ")),
@@ -1555,15 +1648,22 @@ impl App {
         self.wide = self.is_wide();
         self.checked_width = self.panel_width_px();
         *self.guide_cache.get_mut() = None;
-        self.guide = self.document.as_ref().map(|d| {
-            let prefix = crate::input::mod_key_flags(&d.config.input.mod_key)
+        // Every shortcut list shows the config as it will be saved: the Mod key just
+        // picked and the shortcuts just added count before Save.
+        let preview = self.preview_config();
+        self.guide_mod = preview
+            .as_ref()
+            .map(|c| c.input.mod_key.clone())
+            .unwrap_or_default();
+        self.guide = preview.map(|config| {
+            let prefix = crate::input::mod_key_flags(&config.input.mod_key)
                 .unwrap_or(crate::input::DEFAULT_MOD_KEY);
             shortcut_guide::with_pointer_section(
                 shortcut_guide::build(
-                    &crate::backend::message_loop::config_bindings(&d.config),
+                    &crate::backend::message_loop::config_bindings(&config),
                     prefix,
                 ),
-                &d.config,
+                &config,
             )
         });
         set_text(self.title, PAGES[self.page]);
@@ -1699,14 +1799,7 @@ impl App {
         self.heading_beside("Everyday shortcuts", y, if show_mod { 356 } else { 146 })?;
         self.link_right("See all shortcuts", ALL_SHORTCUTS, y - 4, 130)?;
         if show_mod {
-            self.label(
-                &mod_line,
-                (148, y + 4, 200, 20),
-                self.small_font,
-                false,
-                true,
-                true,
-            )?;
+            self.mod_legend(y, 152)?;
         }
         let rows = self
             .guide
@@ -1736,25 +1829,9 @@ impl App {
     }
     unsafe fn build_shortcuts(&mut self, mut y: i32) -> Result<()> {
         self.guide_y = y;
-        // The note beside the heading only when it fits; narrow windows keep the heading.
-        let show_note = self.wide;
-        self.heading_beside("All shortcuts", y, if show_note { 436 } else { 8 })?;
-        if show_note {
-            let mod_line = self.mod_line();
-            let line = if mod_line.is_empty() {
-                "Mod+Shift+/ shows them anywhere".to_string()
-            } else {
-                format!("{mod_line}. Mod+Shift+/ shows them anywhere")
-            };
-            self.label(
-                &line,
-                (8, y + 4, 420, 20),
-                self.small_font,
-                false,
-                true,
-                true,
-            )?;
-        }
+        // What Mod stands for, as keycaps that follow the Mod key picked above.
+        let legend = self.mod_legend(y, 8)?;
+        self.heading_beside("All shortcuts", y, 16 + legend)?;
         y += 36;
         let sections = self
             .guide
@@ -2789,6 +2866,25 @@ impl App {
             );
             let y = self.scale(82);
             s.rect(lw as i32, y, s.width() - lw as i32, y + lw as i32, c.line);
+        } else if id == MOD_LEGEND {
+            let keys = self
+                .guide
+                .as_ref()
+                .map(|g| g.mod_keys.clone())
+                .unwrap_or_default();
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: s.width(),
+                bottom: s.height(),
+            };
+            guide_paint::paint_legend(
+                s.dc(),
+                full,
+                &keys,
+                &Palette::on(&self.theme, c.canvas),
+                self.dpi as f64 / 96.0,
+            );
         } else if id == GUIDE_HOME || id == GUIDE_FULL {
             let p = Palette::on(&self.theme, c.surface);
             let inner = RECT {
@@ -3346,6 +3442,41 @@ impl App {
         self.rebuild_keeping_scroll()
     }
     unsafe fn revert(&mut self) -> Result<()> {
+        self.reload_document()?;
+        self.status = "Reloaded the saved configuration. Unsaved changes were discarded.".into();
+        self.build_page()
+    }
+    /// Pick up the config files when Settings comes back to the front and they changed
+    /// outside it (an editor, another tool), so every page shows the current config.
+    /// Unsaved changes are never thrown away: then the status says how to load it.
+    unsafe fn refresh_from_disk(&mut self) -> Result<()> {
+        let changed = self.document.as_ref().is_none_or(|d| d.changed_on_disk());
+        if !changed || self.busy {
+            return Ok(());
+        }
+        if self.dirty() {
+            self.status = "The config file changed outside Settings. Revert loads it; until then your unsaved changes are kept.".into();
+            self.update_status();
+            return Ok(());
+        }
+        let had_document = self.document.is_some();
+        if let Err(error) = self.reload_document() {
+            if had_document {
+                self.status = format!(
+                    "The config file changed outside Settings and no longer loads: {error:#}"
+                );
+                self.update_status();
+            }
+            return Ok(());
+        }
+        self.status = "Updated from the config file.".into();
+        let scroll = self.scroll;
+        self.build_page()?;
+        self.scroll = scroll;
+        self.layout()
+    }
+    /// Load the config files again and drop every draft.
+    unsafe fn reload_document(&mut self) -> Result<()> {
         let d = SettingsDocument::load(&self.path)?;
         self.baseline = fields::initial_values(&d.config);
         self.draft = self.baseline.clone();
@@ -3366,8 +3497,7 @@ impl App {
             }
         }
         self.startup = self.saved_startup;
-        self.status = "Reloaded the saved configuration. Unsaved changes were discarded.".into();
-        self.build_page()
+        Ok(())
     }
     unsafe fn command(&mut self, id: usize, n: u16) -> Result<()> {
         if self.rebuilding {
@@ -3574,10 +3704,19 @@ impl App {
             if let Some(frame) = self.controls.get(&(FRAME_BASE + id)) {
                 let _ = InvalidateRect(*frame, None, false);
             }
-        } else if n == EN_CHANGE as u16 || n == CBN_SELCHANGE as u16 {
+        } else if n == EN_CHANGE as u16 || n == CBN_SELCHANGE as u16 || n == CBN_CLOSEUP as u16 {
             self.capture();
             if let Some(swatch) = self.controls.get(&(SWATCH_BASE + id)) {
                 let _ = InvalidateRect(*swatch, None, false);
+            }
+            // The shortcut lists follow a newly picked Mod key at once (once its list
+            // has closed: the rebuild replaces the control).  Posted, because the
+            // control is still inside its own notification.
+            let open = self.controls.get(&id).is_some_and(|control| {
+                SendMessageW(*control, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 != 0
+            });
+            if !open && self.shortcuts_stale() {
+                let _ = PostMessageW(self.hwnd, REBUILD, WPARAM(0), LPARAM(0));
             }
         }
         self.update_status();
@@ -3968,6 +4107,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             result
         }
+        // Back to the front from another application: show the config as it is now.
+        WM_ACTIVATEAPP if wp.0 != 0 => app.refresh_from_disk(),
         WM_GETMINMAXINFO => {
             let m = &mut *(lp.0 as *mut MINMAXINFO);
             m.ptMinTrackSize.x = app.scale(720);
@@ -4312,6 +4453,80 @@ pub fn self_test(out: &Path) -> Result<()> {
             !window.state.borrow().dirty(),
             "Turning a switch on and off again left unsaved changes"
         );
+        // The shortcut lists follow a Mod key picked in the list at once, before Save,
+        // and go back with it.
+        let mod_field = index_of("mod_key").context("No Mod key field")?;
+        let alt = match fields::FIELDS[mod_field - FIELD_BASE].kind {
+            FieldKind::Choice(choices) => choices.iter().position(|v| *v == "alt"),
+            _ => None,
+        }
+        .context("No Alt choice")?;
+        let combo = window.state.borrow().controls[&mod_field];
+        let original = SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0))
+            .0
+            .max(0) as usize;
+        for (index, line) in [(alt, "Mod is Alt"), (original, "Mod is Win")] {
+            let combo = window.state.borrow().controls[&mod_field];
+            SendMessageW(combo, CB_SETCURSEL, WPARAM(index), LPARAM(0));
+            window.send(mod_field, CBN_SELCHANGE as u16);
+            SendMessageW(window.hwnd(), REBUILD, WPARAM(0), LPARAM(0));
+            let shown = window.state.borrow().mod_line();
+            let legend = window
+                .state
+                .borrow()
+                .controls
+                .get(&MOD_LEGEND)
+                .map(|hwnd| text(*hwnd));
+            ensure!(
+                shown == line && legend.as_deref() == Some(line),
+                "The shortcut lists did not follow the picked Mod key: {shown:?} {legend:?}, wanted {line:?}"
+            );
+        }
+        ensure!(
+            !window.state.borrow().dirty(),
+            "Picking the Mod key and picking it back left unsaved changes"
+        );
+        // A change made outside Settings shows when Settings comes back to the front...
+        let outside = |mark: &str| -> Result<()> {
+            let text = std::fs::read_to_string(&config)?;
+            std::fs::write(&config, format!("{text}// {mark}\n"))?;
+            Ok(())
+        };
+        let on_disk = |mark: &str| {
+            window
+                .state
+                .borrow()
+                .document
+                .as_ref()
+                .is_some_and(|d| d.text().contains(mark))
+        };
+        outside("Edited outside Settings.")?;
+        SendMessageW(window.hwnd(), WM_ACTIVATEAPP, WPARAM(1), LPARAM(0));
+        ensure!(
+            on_disk("Edited outside Settings.") && !window.state.borrow().dirty(),
+            "Settings did not pick up a config change made outside it"
+        );
+        // ...but never at the cost of unsaved changes; Revert then loads it.
+        window.page(1);
+        window.field("inner_gaps", "13")?;
+        outside("Edited again.")?;
+        SendMessageW(window.hwnd(), WM_ACTIVATEAPP, WPARAM(1), LPARAM(0));
+        ensure!(
+            !on_disk("Edited again.")
+                && window.state.borrow().draft["inner_gaps"] == "13"
+                && window
+                    .state
+                    .borrow()
+                    .status
+                    .contains("changed outside Settings"),
+            "An outside change discarded unsaved changes or went unannounced"
+        );
+        window.send(REVERT, BN_CLICKED as u16);
+        ensure!(
+            on_disk("Edited again.") && !window.state.borrow().dirty(),
+            "Revert did not load the config changed outside Settings"
+        );
+        window.page(2);
         window.page(1);
         window.field("inner_gaps", "27.5")?;
         for (appearance, name) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {

@@ -20,6 +20,137 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Merged upstream 0.2.0 changes, including native Settings, Windows setup,
   the shortcut guide, and optional overview wallpaper.
 
+### Start-up guide (2026-12-01)
+
+- **The shortcut guide shown at start-up is no longer skipped now and then.** It could open a
+  moment before Wiri had registered its shortcuts, find none to list, and stay closed. It now
+  waits up to two seconds for them.
+
+### Shortcuts follow the config (2026-12-01)
+
+- **Settings shows shortcuts with the Mod key you just picked.** Changing the Mod key updates
+  Home's everyday shortcuts, the full list and the "Mod is ..." note at once, before you
+  save. Shortcuts you add show in the lists right away too.
+- **What Mod stands for is shown as keycaps.** Settings shows `[Mod] = [Ctrl] + [Alt]` beside
+  both shortcut headings, like the on-screen guide, in place of a small line of text, so a new
+  Mod key is easy to see.
+- **Settings picks up changes made outside it.** When you come back to Settings after editing
+  the config file somewhere else, every page shows the file as it is now. If you have unsaved
+  changes, nothing is thrown away: the status line says the file changed, and Revert loads it.
+- **Your config's own word for a choice stays in the list.** A Mod key written as, say,
+  `"Meta"` used to vanish from the list once you picked something else, so you could not pick
+  it back.
+
+### Settings and tray menu fixes (2026-12-01)
+
+- **Cards keep one width on every page.** The scroll bar used to take its width from the
+  cards on pages that scroll, so cards and controls jumped sideways when you changed page.
+  It now has its own space in the right margin.
+- **Long names and hints wrap instead of being cut off.** In a narrow window a setting's
+  hint used to stop mid-sentence. The card now grows to fit two or three lines, and the page
+  re-flows when you resize the window.
+- **Settings that need a switch appear with it.** Mouse focus delay, depth height and
+  animation speed are hidden while focus follows mouse, 3D depth or animation is off. Their
+  saved values are kept.
+- **Plainer words.** "Add shortcut", "Add rule" and "Update rule" replace "Stage", and the
+  notes on Displays and Diagnostics are shorter. Home no longer repeats the menu as buttons.
+- **The tray menu's "Focus previous window" focuses the previous window.** It used to hide
+  every tiled window, like Show/Hide.
+- **"Capture focused window" in the tray captures the window Wiri has focused.** Clicking
+  the tray icon makes the taskbar the foreground window, which is what it captured before.
+- **The tray menu follows the Windows theme**, so it is dark in dark mode, and its items use
+  sentence case. About shows the right project link.
+
+## [0.2.0] — 2026-12-01
+
+Native Settings app, a shortcut guide that lists every bound key, optional 3D depth, wheel and
+touchpad navigation, and fullscreen and navigation fixes. The release ZIPs now include
+`wiri-settings.exe`.
+
+### Fullscreen and navigation fixes (2026-12-01)
+
+- **Leaving fullscreen takes one toggle again.** Putting the window frame back made Windows
+  report the window, still as big as its monitor, before wiri moved it, and wiri took that
+  for the application going fullscreen on its own and put the window straight back. wiri
+  now marks its own style changes, like its moves, before making them.
+- **An application that goes fullscreen right after wiri moved it is followed.** Focusing a
+  window and pressing F11 at once (or a video going fullscreen as its window scrolls into
+  view) fell inside the moment wiri ignores the echo of its own move, so wiri never noticed
+  and the next layout put the window back on its tile. The echo is now compared with the
+  frame wiri asked for, and a fullscreen or maximized state wiri did not ask for is
+  reported.
+- **Window animations play to the end.** Any key release, held-key auto-repeat or mouse
+  movement used to stop a workspace slide (and open, close and resize animations) at once,
+  so letting go of Mod+2 a moment after pressing it, or nudging the mouse, made the slide
+  jump. Now only a new key press, a click, the wheel or a drag (moving with a button held)
+  stops one early.
+- **No flicker when focusing the workspace you are on.** Holding Mod+number repeats the
+  action, and each repeat hid every window of the workspace and showed it again; a slide to
+  that workspace that is still playing is now left alone.
+- **Release ZIPs include Settings.** The tray, the shortcut guide and the Start menu open
+  `wiri-settings.exe`, which the ZIPs did not contain; the packager now adds it, with the same
+  machine-type check as the other executables.
+
+### 3D depth, wheel and touchpad navigation, Settings from the guide (2026-11-30)
+
+- **3D depth** (`layout { depth { ... } }`, a wiri extension; the shipped config turns it on,
+  wiri's built-in default stays flat like niri). Every window floats on a soft shadow and the
+  focused one floats higher; solid borders and the focus ring are lit from above; with
+  animations on, the windows of a sliding workspace sink back toward the middle of the screen
+  and dim, deepest halfway; in the overview, workspaces away from the current one are smaller
+  and dimmer. `lift 0.25-3` sets how high windows float, and `light-edge`, `motion` and
+  `overview` switch the parts off. A configured `shadow {}` becomes the look of the other
+  windows. Settings has **3D depth** and **Depth height** under Layout > Depth.
+- **Wheel navigation.** With `extend-defaults`, Mod+wheel switches workspace (one step per
+  flick) and Mod+Shift+wheel or a sideways wheel moves the focus between columns, as in niri's
+  default config. The shipped config writes them out; a config bind on the same trigger wins.
+- **Touchpad.** Settings has **Touchpad swipes** (three fingers scroll the view and switch
+  workspace, four open and close the overview; Windows' own swipes must be set to Nothing) and
+  **Overview hot corner** under Input & shortcuts > Touchpad and gestures.
+- **The guide lists the mouse and touchpad too:** a "Mouse and touchpad" section with the wheel
+  binds, the swipes when they are on, Mod+middle-drag and the hot corners.
+- **Open Settings from the guide.** The footer says "Open Wiri Settings  S": press S or click
+  it to close the guide and open Settings on its shortcuts page. A click anywhere else on the
+  card closes it. New action `open-settings [page]` (home, layout, shortcuts, applications,
+  displays, diagnostics) brings an open Settings window forward on that page or starts one;
+  the tray's Settings item uses it, so it no longer opens a second copy.
+
+### Keyboard shortcuts guide, one keymap and a calmer Settings (2026-11-30)
+
+- **Shortcut guide.** `Mod+Shift+/` now shows every bound key, grouped by what it does
+  (Focus, Workspaces, Move, Size, Window, Launch and capture, Wiri), in plain words with
+  key caps; opposite directions share a row ("Focus left / right"). The card has a
+  `Mod = Ctrl + Alt` legend, balances its columns to the screen, pages when it must, and
+  keeps short guides in one column. `hotkey-overlay-title` still replaces a row's words,
+  and its Pango markup is painted styled (bold, italic, colour); `null` still hides it.
+  One model (`overlay/shortcut_guide.rs`) feeds the overlay, Settings and
+  `wiri-ctl` (its built-in shortcut table prints the same groups).
+- **Guide toggling fixed.** Pressing the guide's own chord no longer closes it on the
+  modifier press and reopens it on the key: as in niri, any key press closes the guide (a
+  modifier too) and that key is swallowed, and when a modifier closed it the guide stays
+  closed until that modifier is released. Auto-repeat of a key held since the guide opened
+  neither closes it nor toggles it.
+- **Live gates h75 and h89.** `hide-not-bound` now expects the same rows with and without
+  it (the guide never lists unbound placeholders), and the bold-markup ink check measures
+  contrast against the card, since the guide follows the Windows light or dark appearance.
+- **One keymap.** The built-in defaults now match the shipped config, so `extend-defaults`
+  no longer hides different actions under the same keys: `Mod+[` / `Mod+]` set ⅓ / ⅔
+  column widths, `Mod+\` cycles width presets, and `Mod+Shift+T` toggles a tabbed
+  column (`Mod+Up` / `Mod+Down` move between its tabs). Unit tests pin that the
+  defaults agree with `resources/default_config.kdl` and read as a complete guide.
+- **Settings.** Cards for every setting, grouped under headings, with switches,
+  Windows-style choice boxes and framed text fields (accent underline on focus, colour
+  swatches); a Home status card with the one lifecycle button that applies; the
+  everyday shortcuts as key caps; navigation icons; **Refresh** in the page header; a
+  footer with Save (primary only when there is something to save) and Revert. The window
+  opens centered inside the monitor's work area. `--render` falls back to painting the
+  window tree when the desktop is locked or headless; `--render-guide` captures the
+  guide card.
+- **Live gate h80** now checks the guide's rows for its 22-bind config (16 rows, pinned by
+  the unit test `the_live_guide_gate_config_reads_as_sixteen_plain_rows`). This departs
+  from niri's curated 18-action Important Hotkeys list on purpose: the guide lists
+  everything. The overlay's window title stays "Important Hotkeys" for the h21 gates.
+
 ## [0.1.2] — 2026-11-22
 
 - Overview displays workspace names in the gap above previews when a full line fits. Long names are shortened to the card width.

@@ -696,6 +696,11 @@ pub fn current_bindings() -> Vec<RegisteredBinding> {
     BINDING_SNAPSHOT.lock().0.clone()
 }
 
+/// Whether the hotkey thread has published any bindings yet.
+pub fn has_bindings() -> bool {
+    !BINDING_SNAPSHOT.lock().0.is_empty()
+}
+
 pub struct MessageLoop {
     running: Arc<Mutex<bool>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
