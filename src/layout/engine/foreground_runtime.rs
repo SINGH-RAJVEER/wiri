@@ -19,7 +19,7 @@ impl TilingEngine {
     /// foreground window, instead of waiting for an EVENT_SYSTEM_FOREGROUND that Windows
     /// does not always raise (it raised none for a successful `SetForegroundWindow` in
     /// the aa6c884 h15 run, and a request for the window that already is foreground
-    /// never raises one). Call under the engine lock, right after the request returned.
+    /// never raises one). Call under the engine lock when queuing or completing a request.
     ///
     /// This is a native observation, not a synthetic one: it runs only when
     /// `GetForegroundWindow` itself names the requested window, mirrors that fact through
@@ -28,7 +28,7 @@ impl TilingEngine {
     /// timeline still gets entries only from the hook FIFO; a late real notice for the
     /// window ends the previous visit at its own native time. A refused request, or one
     /// Windows accepted but did not carry out yet, moves nothing.
-    pub(super) fn converge_live_focus(&mut self, window: WindowId, backend: &BackendHandle) {
+    pub fn converge_live_focus(&mut self, window: WindowId, backend: &BackendHandle) {
         if self.os_foreground == Some(window) || !self.tiled_windows.contains_key(&window) {
             return;
         }

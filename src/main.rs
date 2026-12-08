@@ -1583,6 +1583,9 @@ fn handle_backend_event(
         }
         // The backend task refreshes all monitors once the notifications settle.
         BackendEvent::DisplaysChanged => {}
+        BackendEvent::WindowActivationCompleted { hwnd } => {
+            engine.write().converge_live_focus(WindowId::new(hwnd), handle);
+        }
         BackendEvent::ForegroundChanged { hwnd, stamp } => {
             let window_id = WindowId::new(hwnd);
             let was_managed = engine.read().tiled_windows().contains_key(&window_id);
