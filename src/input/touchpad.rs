@@ -491,7 +491,22 @@ fn perform_swipe(
         }
         _ => {}
     }
-    if engine.is_overview() || engine.is_resize_mode() {
+    if engine.is_resize_mode() {
+        return;
+    }
+    if engine.is_overview() {
+        // Three fingers move the selection one preview, in the same sense as outside
+        // the overview: drag left for the one on the right, up for the one below.
+        // Enter then confirms the selection, not the preview under a parked pointer.
+        if let Some(point) = cursor_position() {
+            engine.note_overview_keyboard_navigation(point);
+        }
+        match swipe {
+            Swipe::Window { next: true } => engine.focus_right(backend),
+            Swipe::Window { next: false } => engine.focus_left(backend),
+            Swipe::Workspace(direction) => engine.overview_focus_vertical(direction, backend),
+            Swipe::Overview | Swipe::Start => unreachable!(),
+        };
         return;
     }
     engine.cancel_composited_transitions(backend);
@@ -502,6 +517,19 @@ fn perform_swipe(
             engine.focus_workspace_window(next, target.map(|target| target.window), backend);
         }
         Swipe::Overview | Swipe::Start => unreachable!(),
+    }
+}
+
+fn cursor_position() -> Option<crate::utils::Point> {
+    #[cfg(test)]
+    return None;
+    #[cfg(not(test))]
+    {
+        let mut cursor = windows::Win32::Foundation::POINT::default();
+        // SAFETY: cursor is writable stack storage of the required size.
+        unsafe { GetPhysicalCursorPos(&mut cursor) }
+            .is_ok()
+            .then(|| crate::utils::Point::new(cursor.x, cursor.y))
     }
 }
 
@@ -797,6 +825,70 @@ mod tests {
         assert_eq!(sink.exit_calls(), 1);
         assert_eq!(start_opens, 2);
     }
+    #[test]
+    fn three_finger_swipes_move_the_overview_selection_in_every_direction() {
+        use crate::backend::{WindowInfo, WindowState};
+        use crate::layout::Monitor;
+        use crate::overlay::MockThumbnailOverview;
+        use crate::utils::{OutputId, Rect, WindowId};
+        let output = OutputId::from_name("touchpad-overview-select");
+        let backend = BackendHandle::default_for_test();
+        let mut e = TilingEngine::new(Default::default());
+        e.monitors_mut().insert(
+            output,
+            Monitor::new(
+                output,
+                Rect::new(0, 0, 1366, 768),
+                Rect::new(0, 0, 1366, 728),
+            ),
+        );
+        e.monitors_mut().set_focused(output);
+        let [a, b, c] = [-21, -22, -23];
+        for hwnd in [a, b, c] {
+            e.add_window(
+                WindowInfo {
+                    hwnd,
+                    title: format!("window {hwnd}"),
+                    class_name: "TestWindow".into(),
+                    process_id: 1,
+                    bounds: Rect::new(0, 0, 500, 400),
+                    state: WindowState::Normal,
+                    is_visible: true,
+                },
+                &backend,
+            );
+        }
+        // Column one holds A above B, column two C.
+        e.focus_left(&backend);
+        e.focus_left(&backend);
+        e.consume_window_into_column(&backend);
+        let home = e.monitors().focused().unwrap().active_workspace;
+        let sink = MockThumbnailOverview::new();
+        e.install_thumbnail_overview(sink);
+        e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
+        e.enter_overview(&backend);
+        let engine = RwLock::new(e);
+        let selected = || engine.read().monitors().focused().unwrap().focus_window;
+        let workspace = || engine.read().monitors().focused().unwrap().active_workspace;
+        let swipe = |swipe| perform_swipe(&engine, &backend, swipe, || unreachable!());
+        assert_eq!(selected(), Some(WindowId::new(a)));
+
+        swipe(Swipe::Window { next: true });
+        assert_eq!(selected(), Some(WindowId::new(c)));
+        swipe(Swipe::Window { next: false });
+        assert_eq!(selected(), Some(WindowId::new(a)));
+        // Down the column, then past its end on to the next workspace, and back.
+        swipe(Swipe::Workspace(WorkspaceDirection::Next));
+        assert_eq!(selected(), Some(WindowId::new(b)));
+        swipe(Swipe::Workspace(WorkspaceDirection::Next));
+        assert_ne!(workspace(), home);
+        swipe(Swipe::Workspace(WorkspaceDirection::Previous));
+        assert_eq!(workspace(), home);
+        swipe(Swipe::Workspace(WorkspaceDirection::Previous));
+        assert_eq!(selected(), Some(WindowId::new(a)));
+        assert!(engine.read().is_overview());
+    }
+
     #[test]
     fn serial_reports_assemble_before_recognition_and_abandon_incomplete_frame() {
         let mut a = Assembly::default();

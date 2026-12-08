@@ -441,6 +441,11 @@ the workspace below, or down to reveal the workspace above. Swipe left for the n
 right for the previous window in the active workspace, including stacked and floating windows.
 Navigation stops at the first and last windows.
 
+In the overview, three-finger swipes move the selection between previews in every direction. Swipe
+left or right for the column on the right or left. Swipe up or down for the window below or above
+in the same column, and past the end of the column for the workspace below or above. Press Enter to
+open the selected window.
+
 Swipe up with four fingers to open Wiri's overview, or down to open the Start menu.
 With the default bindings, Win+Space toggles Start. A tap of Win alone has no effect.
 On supported Windows 11 builds, Wiri temporarily takes over three-finger swipes and four-finger vertical

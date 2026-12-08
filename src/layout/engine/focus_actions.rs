@@ -183,6 +183,27 @@ fn tile_target(monitor: &Monitor, step: FocusStep) -> Option<WindowId> {
 }
 
 impl TilingEngine {
+    /// Overview: move the selection to the window above or below in its column, and
+    /// past the column's end on to the neighbouring workspace. A vertical touchpad
+    /// swipe reaches every preview this way (the keyboard's up/down step whole rows).
+    pub fn overview_focus_vertical(
+        &mut self,
+        direction: WorkspaceDirection,
+        backend: &BackendHandle,
+    ) -> Option<WindowId> {
+        let step = match direction {
+            WorkspaceDirection::Next => FocusStep::Down,
+            WorkspaceDirection::Previous => FocusStep::Up,
+        };
+        let target = self.monitors.focused().and_then(|m| tile_target(m, step));
+        if let Some(target) = target {
+            self.focus_action_window(target, backend);
+            return Some(target);
+        }
+        self.focus_workspace_relative(direction, backend);
+        self.monitors.focused().and_then(|m| m.focus_window)
+    }
+
     pub fn focus_layout_action(
         &mut self,
         action: &crate::input::FocusAction,
