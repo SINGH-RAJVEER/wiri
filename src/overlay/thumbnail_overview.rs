@@ -314,6 +314,44 @@ fn thumbnail_destination(dst: Rect, bounds: Rect, clip: Option<Rect>) -> Option<
     intersect(dst, clip_bounds)
 }
 
+/// Width of the ring painted around the focused tile, outside the tile.
+#[cfg(any(target_os = "windows", test))]
+const FOCUS_RING: u32 = 4;
+
+/// Keep a neighbouring preview off the focus ring. DWM draws previews over anything
+/// the host paints, and a fullscreen column has no gap, so the column beside it
+/// would cover the ring. A preview that reaches into the ring band without covering
+/// the focused tile itself is trimmed to its largest part outside the band.
+#[cfg(any(target_os = "windows", test))]
+fn clear_of_focus_ring(visible: Rect, focused: Rect) -> Option<Rect> {
+    let w = FOCUS_RING as i32;
+    let ring = Rect::new(
+        focused.loc.x - w,
+        focused.loc.y - w,
+        focused.size.w + 2 * FOCUS_RING,
+        focused.size.h + 2 * FOCUS_RING,
+    );
+    if intersect(visible, ring).is_none() || intersect(visible, focused).is_some() {
+        return Some(visible);
+    }
+    let (x, y, right, bottom) = (
+        visible.loc.x,
+        visible.loc.y,
+        visible.right(),
+        visible.bottom(),
+    );
+    let span = |from: i32, to: i32| (to > from).then(|| (to - from) as u32);
+    [
+        span(x, ring.loc.x).map(|w| Rect::new(x, y, w, visible.size.h)),
+        span(ring.right(), right).map(|w| Rect::new(ring.right(), y, w, visible.size.h)),
+        span(y, ring.loc.y).map(|h| Rect::new(x, y, visible.size.w, h)),
+        span(ring.bottom(), bottom).map(|h| Rect::new(x, ring.bottom(), visible.size.w, h)),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|r| u64::from(r.size.w) * u64::from(r.size.h))
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn source_crop(dst: Rect, bounds: Rect, visible: Rect, source: (i32, i32)) -> Option<(Rect, Rect)> {
     if source.0 <= 0 || source.1 <= 0 {
@@ -597,7 +635,16 @@ mod win {
                     return;
                 }
                 let (rect, clip) = self.tile_geometry(id, tile);
-                let visible = thumbnail_destination(rect, bounds, clip);
+                let focused = self.scene.context.focused.filter(|&focused| focused != id);
+                let visible = thumbnail_destination(rect, bounds, clip).and_then(|visible| {
+                    // A dragged preview floats over everything, the ring included.
+                    match focused.and_then(|f| self.scene.tiles.get(&f)) {
+                        Some(focused) if clip.is_some() => {
+                            clear_of_focus_ring(visible, focused.rect)
+                        }
+                        _ => Some(visible),
+                    }
+                });
                 let thumbnail = match self.thumbnails.entry(id) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -829,7 +876,7 @@ mod win {
                     .and_then(|id| self.scene.tiles.get(&id))
                     .map(|t| t.rect)
                 {
-                    ring(dc, local(rect, self.bounds), FOCUS, 4);
+                    ring(dc, local(rect, self.bounds), FOCUS, FOCUS_RING);
                 }
             }
             let _ = EndPaint(hwnd, &ps);
@@ -1243,6 +1290,36 @@ pub use win::DwmThumbnailOverview;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_flush_against_the_focused_tile_leaves_its_ring_visible() {
+        let focused = Rect::new(81, 104, 1280, 800);
+        // The column left of a fullscreen one, with no gap between them.
+        assert_eq!(
+            clear_of_focus_ring(Rect::new(-500, 104, 581, 800), focused),
+            Some(Rect::new(-500, 104, 577, 800))
+        );
+        // Below it, overlapping the band by two pixels.
+        assert_eq!(
+            clear_of_focus_ring(Rect::new(81, 906, 1280, 300), focused),
+            Some(Rect::new(81, 908, 1280, 298))
+        );
+        // Clear of the band already, or wholly inside it: left alone / dropped.
+        let far = Rect::new(1400, 104, 300, 800);
+        assert_eq!(clear_of_focus_ring(far, focused), Some(far));
+        assert_eq!(
+            clear_of_focus_ring(Rect::new(79, 300, 2, 100), focused),
+            None
+        );
+    }
+
+    #[test]
+    fn a_preview_over_the_focused_tile_is_not_trimmed() {
+        // A floating window drawn over the focused tile keeps its whole preview.
+        let focused = Rect::new(81, 104, 1280, 800);
+        let float = Rect::new(60, 200, 400, 300);
+        assert_eq!(clear_of_focus_ring(float, focused), Some(float));
+    }
 
     #[test]
     fn a_thumbnail_takes_its_rows_depth_opacity() {
