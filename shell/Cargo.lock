@@ -5803,6 +5803,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows",
+ "windows-collections",
+ "windows-core",
 ]
 
 [[package]]

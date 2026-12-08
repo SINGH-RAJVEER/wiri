@@ -7,12 +7,12 @@ use gpui::{
     point, px, size, App, AppContext, AsyncApp, Bounds, DisplayId, Entity,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use wiri_shell_core::ipc::CommandSender;
 
 use crate::appbar::{self, Geometry, NativeEvent};
 use crate::monitors::{self, Monitor};
+use crate::popup;
 use crate::state::Store;
 use crate::ui::Bar;
 
@@ -172,7 +172,7 @@ fn open_bar(
     let commands = commands.clone();
     let mut hwnd = None;
     let handle = cx.open_window(options, |window, cx| {
-        hwnd = hwnd_of(window);
+        hwnd = popup::hwnd_of(window);
         cx.new(|cx| Bar::new(device, store, commands, window, cx))
     })?;
     let hwnd = hwnd.ok_or_else(|| anyhow::anyhow!("gpui window has no Win32 handle"))?;
@@ -193,9 +193,19 @@ fn display_for(cx: &App, bounds: &Bounds<gpui::Pixels>) -> Option<DisplayId> {
         .map(|d| d.id())
 }
 
-fn hwnd_of(window: &gpui::Window) -> Option<HWND> {
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
-        _ => None,
-    }
+/// The gpui display of a monitor, for opening other windows (panels, the
+/// OSD) on it.
+pub fn display_of(cx: &App, monitor: &Monitor) -> Option<DisplayId> {
+    let scale = monitor.dpi as f32 / 96.0;
+    let bounds = Bounds {
+        origin: point(
+            px(monitor.rect.left as f32 / scale),
+            px(monitor.rect.top as f32 / scale),
+        ),
+        size: size(
+            px(monitor.rect.width() as f32 / scale),
+            px(monitor.rect.height() as f32 / scale),
+        ),
+    };
+    display_for(cx, &bounds)
 }

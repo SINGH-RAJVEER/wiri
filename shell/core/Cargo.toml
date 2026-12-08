@@ -12,9 +12,60 @@ serde_json.workspace = true
 async-channel.workspace = true
 tracing.workspace = true
 
+# One feature per provider (src/providers/*.rs), so a provider compiles only
+# when a build asks for it. The bar enables the ones it draws.
+[features]
+default = []
+provider-audio = []
+provider-bluetooth = []
+provider-brightness = []
+provider-media = []
+provider-network = []
+provider-power = []
+all-providers = [
+    "provider-audio",
+    "provider-bluetooth",
+    "provider-brightness",
+    "provider-media",
+    "provider-network",
+    "provider-power",
+]
+
 [target.'cfg(windows)'.dependencies]
+# `#[implement]` (COM callbacks) expands to `::windows_core` paths.
+windows-core = "0.61"
+# `IIterable<HSTRING>` from a `Vec` (DeviceWatcher additional properties).
+windows-collections = "0.2"
+# The providers' Windows features are listed unconditionally: `windows` is
+# then built once for every feature combination of this crate.
 windows = { version = "0.61", features = [
+    # WinRT (Bluetooth, radios, connectivity, media sessions, app names).
+    "ApplicationModel",
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Networking_Connectivity",
+    # Win32.
+    "Win32_Devices_Display",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Rpc",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
