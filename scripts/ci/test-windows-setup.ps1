@@ -96,7 +96,7 @@ try {
     $app = Join-Path $root ('Programs\Wiri caf' + [char]0xe9 + ' ' + $unicode)
     $data = Join-Path $root 'Roaming\wiri'
     foreach ($dir in @($bin, $legacy, $data)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) $nativeMachine 2 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) $nativeMachine 2 }
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { New-PeFixture (Join-Path $legacy $name) $nativeMachine 1 }
     $legacyDaemonHash = Hash (Join-Path $legacy 'wiri.exe')
     $legacyCtlHash = Hash (Join-Path $legacy 'wiri-ctl.exe')
@@ -121,19 +121,19 @@ try {
     Assert ($manifest.version -ceq '0.2.0') 'Wrong product version.'
     Assert ($manifest.build_commit -ceq '1234567890abcdef') 'Missing source identity.'
     Assert ($manifest.target -ceq $nativeTarget) 'Wrong target identity.'
-    Assert (@($manifest.files | Where-Object { $_.name -like '*.exe' }).Count -eq 3) 'Setup must contain daemon, CLI and settings.'
+    Assert (@($manifest.files | Where-Object { $_.name -like '*.exe' }).Count -eq 4) 'Setup must contain daemon, CLI, settings and shell.'
     Assert ((Get-Content -LiteralPath $package.Sha256 -Raw).StartsWith((Hash $package.Setup))) 'Setup checksum mismatch.'
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) {
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) {
         Assert (@($manifest.files | Where-Object { $_.name -ceq $name -and $_.sha256 -ceq (Hash (Join-Path $bin $name)) }).Count -eq 1) "Missing payload hash: $name"
     }
     $upgradeBin = Join-Path $root 'upgrade binaries'
     New-Item -ItemType Directory -Path $upgradeBin | Out-Null
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $upgradeBin $name) $nativeMachine 4 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $upgradeBin $name) $nativeMachine 4 }
     $upgradeArgs = $packageArgs.Clone(); $upgradeArgs.Bin = $upgradeBin; $upgradeArgs.Version = '0.2.1'; $upgradeArgs.BuildCommit = 'fedcba0987654321'
     $upgrade = & $packager @upgradeArgs
     $sameVersionBin = Join-Path $root 'same version new commit binaries'
     New-Item -ItemType Directory -Path $sameVersionBin | Out-Null
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $sameVersionBin $name) $nativeMachine 3 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $sameVersionBin $name) $nativeMachine 3 }
     $sameVersionArgs = $packageArgs.Clone(); $sameVersionArgs.Bin = $sameVersionBin; $sameVersionArgs.BuildCommit = 'abcdef1234567890'
     $sameVersion = & $packager @sameVersionArgs
 
@@ -161,7 +161,7 @@ try {
     Remove-Item -LiteralPath $foreignMetadata
     [IO.Directory]::Delete((Join-Path $app '.setup'), $false)
     Run-Setup $package.Setup $setupArgs (Join-Path $root 'install.log')
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) {
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) {
         Assert ((Hash (Join-Path $app $name)) -ceq (Hash (Join-Path $bin $name))) "Wrong installed bytes: $name"
     }
     Assert (-not (Test-Path -LiteralPath (Join-Path $legacy 'wiri.exe'))) 'Competing legacy daemon remains.'
@@ -228,7 +228,7 @@ try {
     Assert ($stringBackup.Count -eq 1 -and $stringBackup[0]['kind'] -ceq '2' -and $stringBackup[0]['bytes.hex'] -ceq $expectedStringBytes) 'Registration backup did not preserve exact Unicode value bytes/type.'
 
     Run-Setup $sameVersion.Setup $setupArgs (Join-Path $root 'same-version-new-commit-upgrade.log')
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) {
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) {
         Assert ((Hash (Join-Path $app $name)) -ceq (Hash (Join-Path $sameVersionBin $name))) "Same-version upgrade failed to replace owned bytes: $name"
     }
     $sameVersionInstalled = Get-Content -LiteralPath (Join-Path $app '.setup\package.json') -Raw | ConvertFrom-Json
@@ -251,7 +251,7 @@ try {
     Assert ([IO.File]::ReadAllText((Join-Path $app 'wiri-settings.exe')) -ceq 'user-modified packaged image') 'Upgrade overwrote a modified package file.'
     Copy-Item -LiteralPath (Join-Path $sameVersionBin 'wiri-settings.exe') -Destination (Join-Path $app 'wiri-settings.exe') -Force
     Run-Setup $upgrade.Setup $setupArgs (Join-Path $root 'upgrade.log')
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) {
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) {
         Assert ((Hash (Join-Path $app $name)) -ceq (Hash (Join-Path $upgradeBin $name))) "Upgrade failed to replace owned bytes: $name"
     }
     Assert ((Hash $config) -ceq $configHash -and (Hash $include) -ceq $includeHash) 'Upgrade changed configuration.'
@@ -317,7 +317,7 @@ try {
 
     # The same source builds the other architecture and rejects mixed component architectures.
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { Copy-Item -LiteralPath (Join-Path $recovery ('legacy\' + $name)) -Destination (Join-Path $legacy $name) }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { New-PeFixture (Join-Path $bin $name) $otherMachine 3 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) $otherMachine 3 }
     $otherArgs = $packageArgs.Clone(); $otherArgs.Target = $otherTarget
     $otherPackage = & $packager @otherArgs
     Assert (Test-Path -LiteralPath $otherPackage.Setup) 'Other architecture package build failed.'

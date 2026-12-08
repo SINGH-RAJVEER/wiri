@@ -65,6 +65,7 @@ SolidCompression=yes
 Source: "{#Stage}\payload\wiri.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\wiri-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\wiri-settings.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "{#Stage}\payload\wiri-shell.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\README.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\LICENSE"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\WINDOWS-SETUP.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
@@ -261,6 +262,9 @@ begin
   Value.Value := UnhexText(GetIniString('registry', Prefix + '.utf16hex', '', FileName));
 end;
 
+const
+  PayloadCount = 8;
+
 function PayloadName(I: Integer): String;
 begin
   case I of
@@ -271,6 +275,7 @@ begin
     4: Result := 'WINDOWS-SETUP.md';
     5: Result := 'examples\default_config.kdl';
     6: Result := 'LICENSE';
+    7: Result := 'wiri-shell.exe';
   end;
 end;
 
@@ -400,7 +405,7 @@ begin
         end;
       end;
     end;
-    for I := 0 to 6 do begin
+    for I := 0 to PayloadCount - 1 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
       if DirExists(FileName) then RaiseException('A directory occupies a package file: ' + FileName);
       if FileExists(FileName) then begin
@@ -470,7 +475,7 @@ begin
     SaveRegistration('run.after', RunAfter, RecoveryDir + '\recovery.ini');
     WriteIni('install', 'directory.utf16hex', HexText(ExpandConstant('{app}')), RecoveryDir + '\recovery.ini');
     WriteIni('install', 'legacy.utf16hex', HexText(LegacyDir), RecoveryDir + '\recovery.ini');
-    for I := 0 to 6 do begin
+    for I := 0 to PayloadCount - 1 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
       if FileExists(FileName) then BackupFile(FileName, RecoveryDir + '\previous\' + Name);
     end;
@@ -614,7 +619,7 @@ begin
         WriteRegistration(RunKey, 'wiri', Current);
       end;
     end;
-    for I := 0 to 6 do begin
+    for I := 0 to PayloadCount - 1 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
       RemoveOwnedFile(FileName, GetIniString('files', Name, '', Receipt));
     end;

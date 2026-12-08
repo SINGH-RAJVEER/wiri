@@ -6,6 +6,9 @@ param(
     [Parameter(Mandatory = $true)][string]$Compiler,
     [string]$Version = '0.2.0',
     [Parameter(Mandatory = $true)][string]$BuildCommit,
+    # wiri-shell.exe comes from its own Cargo workspace (shell/), so it has its own
+    # target directory. Defaults to -Bin.
+    [string]$ShellBin,
     [string]$FixtureRoot,
     [string]$FixtureId,
     [string]$FixtureLegacyBin
@@ -53,17 +56,20 @@ function Require-File([string]$Path) {
 }
 
 $Bin = (Get-Item -LiteralPath $Bin).FullName
+if ([string]::IsNullOrEmpty($ShellBin)) { $ShellBin = $Bin }
+$ShellBin = (Get-Item -LiteralPath $ShellBin).FullName
 $Compiler = Require-File $Compiler
 $files = [ordered]@{
     'wiri.exe' = (Join-Path $Bin 'wiri.exe')
     'wiri-ctl.exe' = (Join-Path $Bin 'wiri-ctl.exe')
     'wiri-settings.exe' = (Join-Path $Bin 'wiri-settings.exe')
+    'wiri-shell.exe' = (Join-Path $ShellBin 'wiri-shell.exe')
     'README.md' = (Join-Path $repo 'README.md')
     'LICENSE' = (Join-Path $repo 'LICENSE')
     'examples\default_config.kdl' = (Join-Path $repo 'resources\default_config.kdl')
     'WINDOWS-SETUP.md' = (Join-Path $repo 'docs\WINDOWS-SETUP.md')
 }
-foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe')) { Assert-PeMachine $files[$name] $machines[$Target] }
+foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { Assert-PeMachine $files[$name] $machines[$Target] }
 foreach ($name in @($files.Keys)) { $files[$name] = Require-File $files[$name] }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 New-Item -ItemType Directory -Path $Out -Force | Out-Null

@@ -182,7 +182,7 @@ jobs:
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Unable to read product version' }
           $version = ($metadata.packages | Where-Object name -ceq 'wiri').version
-          ./scripts/package-windows.ps1 -Bin target/release -Out .scratch/release -Version $version -Target $env:RELEASE_TARGET -BuildCommit $env:RELEASE_SHA -Compiler $env:WIRI_ISCC
+          ./scripts/package-windows.ps1 -Bin target/release -ShellBin shell/target/release -Out .scratch/release -Version $version -Target $env:RELEASE_TARGET -BuildCommit $env:RELEASE_SHA -Compiler $env:WIRI_ISCC
 
       - name: Upload release package
         uses: actions/upload-artifact@v4
