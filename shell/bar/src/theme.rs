@@ -27,6 +27,24 @@ pub struct Theme {
     /// Hairline under the bar.
     pub border: Hsla,
 
+    // Panels (flyouts) and the OSD.
+    /// A panel's card.
+    pub panel_bg: Hsla,
+    /// The card's outline.
+    pub panel_border: Hsla,
+    /// The card's drop shadow.
+    pub panel_shadow: Hsla,
+    /// A control inside a panel under the pointer (on `panel_bg`).
+    pub panel_surface_hover: Hsla,
+    /// The keyboard focus ring.
+    pub focus_ring: Hsla,
+    /// A level bar's empty part.
+    pub level_track: Hsla,
+    /// A level bar's filled part.
+    pub level_fill: Hsla,
+    /// Links (the footer's "settings" link).
+    pub link: Hsla,
+
     // Typography.
     pub font_family: SharedString,
     pub text_size: Pixels,
@@ -41,6 +59,38 @@ pub struct Theme {
     pub pill_height: Pixels,
     pub pill_min_width: Pixels,
     pub urgent_ring: Pixels,
+
+    // Icons.
+    /// A glyph on the bar.
+    pub icon_size: Pixels,
+    /// A glyph heading a panel or in the OSD.
+    pub icon_size_large: Pixels,
+
+    // Panels.
+    /// A panel's card width (its height follows its content).
+    pub panel_width: Pixels,
+    pub panel_radius: Pixels,
+    /// Inside the card, around its content.
+    pub panel_padding: Pixels,
+    /// Between a panel's rows.
+    pub panel_gap: Pixels,
+    /// Between the bar and the card.
+    pub panel_offset: Pixels,
+    /// Room around the card for its shadow (the window is this much larger
+    /// than the card on the sides away from the bar).
+    pub panel_margin: Pixels,
+    pub panel_shadow_blur: Pixels,
+    pub panel_shadow_offset: Pixels,
+    pub focus_ring_width: Pixels,
+    pub level_height: Pixels,
+    /// Larger text: a panel's headline value.
+    pub text_size_large: Pixels,
+
+    // OSD.
+    pub osd_width: Pixels,
+    pub osd_height: Pixels,
+    /// Between the bottom of the work area and the OSD.
+    pub osd_bottom_offset: Pixels,
 }
 
 impl Theme {
@@ -63,6 +113,14 @@ impl Theme {
             accent_fg: rgb(0x111218).into(),
             urgent: rgb(0xf7768e).into(),
             border: rgba(0xffffff14).into(),
+            panel_bg: rgb(0x1c1d24).into(),
+            panel_border: rgba(0xffffff1f).into(),
+            panel_shadow: rgba(0x00000080).into(),
+            panel_surface_hover: rgb(0x323543).into(),
+            focus_ring: rgb(0x7aa2f7).into(),
+            level_track: rgb(0x323543).into(),
+            level_fill: rgb(0x7aa2f7).into(),
+            link: rgb(0x8fb0ff).into(),
             ..Self::shared()
         }
     }
@@ -79,6 +137,14 @@ impl Theme {
             accent_fg: rgb(0xffffff).into(),
             urgent: rgb(0xd6336c).into(),
             border: rgba(0x0000001a).into(),
+            panel_bg: rgb(0xfafbfd).into(),
+            panel_border: rgba(0x0000001f).into(),
+            panel_shadow: rgba(0x00000040).into(),
+            panel_surface_hover: rgb(0xe1e3ec).into(),
+            focus_ring: rgb(0x3d63d8).into(),
+            level_track: rgb(0xd2d5e2).into(),
+            level_fill: rgb(0x3d63d8).into(),
+            link: rgb(0x2f55c8).into(),
             ..Self::shared()
         }
     }
@@ -106,6 +172,14 @@ impl Theme {
             accent_fg: Hsla::default(),
             urgent: Hsla::default(),
             border: Hsla::default(),
+            panel_bg: Hsla::default(),
+            panel_border: Hsla::default(),
+            panel_shadow: Hsla::default(),
+            panel_surface_hover: Hsla::default(),
+            focus_ring: Hsla::default(),
+            level_track: Hsla::default(),
+            level_fill: Hsla::default(),
+            link: Hsla::default(),
             font_family: "Segoe UI".into(),
             text_size: px(13.),
             text_size_small: px(12.),
@@ -117,6 +191,22 @@ impl Theme {
             pill_height: px(22.),
             pill_min_width: px(26.),
             urgent_ring: px(2.),
+            icon_size: px(14.),
+            icon_size_large: px(20.),
+            panel_width: px(320.),
+            panel_radius: px(8.),
+            panel_padding: px(16.),
+            panel_gap: px(12.),
+            panel_offset: px(6.),
+            panel_margin: px(16.),
+            panel_shadow_blur: px(12.),
+            panel_shadow_offset: px(4.),
+            focus_ring_width: px(2.),
+            level_height: px(6.),
+            text_size_large: px(20.),
+            osd_width: px(220.),
+            osd_height: px(52.),
+            osd_bottom_offset: px(64.),
         }
     }
 }
@@ -132,11 +222,21 @@ mod tests {
         assert_ne!(d.fg, l.fg);
         assert_eq!(d.text_size, l.text_size);
         assert_eq!(d.pill_height, l.pill_height);
+        assert_eq!(d.panel_width, l.panel_width);
+        assert!((d.fg.l - d.panel_bg.l).abs() > 0.5);
+        assert!((l.fg.l - l.panel_bg.l).abs() > 0.5);
         // Text must be readable: foreground and background lightness far apart.
         assert!((d.fg.l - d.bg.l).abs() > 0.5);
         assert!((l.fg.l - l.bg.l).abs() > 0.5);
         assert!((d.accent_fg.l - d.accent.l).abs() > 0.3);
         assert!((l.accent_fg.l - l.accent.l).abs() > 0.3);
+    }
+
+    #[test]
+    fn the_shadow_fits_in_the_panel_margin() {
+        let t = Theme::dark();
+        assert!(t.panel_shadow_blur + t.panel_shadow_offset <= t.panel_margin);
+        assert!(t.panel_offset < t.panel_margin);
     }
 
     #[test]

@@ -5,13 +5,15 @@
 //! physical pixels: the process is per-monitor-v2 DPI aware (see `main`).
 
 use windows::core::BOOL;
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW, MONITOR_DEFAULTTONULL,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
 
 /// A rectangle in physical screen pixels, right/bottom exclusive (Win32 `RECT`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -29,6 +31,11 @@ impl Rect {
 
     pub fn height(&self) -> i32 {
         self.bottom - self.top
+    }
+
+    /// The horizontal centre.
+    pub fn center_x(&self) -> i32 {
+        self.left + self.width() / 2
     }
 
     /// Whether `self` covers all of `other`.
@@ -112,7 +119,38 @@ pub fn device_of_window(hwnd: HWND) -> Option<String> {
     describe(monitor).map(|m| m.device)
 }
 
+/// The monitor a screen rect is (mostly) on, or the nearest one, with its
+/// work area (the monitor minus app bars and the taskbar).
+pub fn at_rect(rect: Rect) -> Option<(Monitor, Rect)> {
+    let monitor = unsafe { MonitorFromRect(&RECT::from(rect), MONITOR_DEFAULTTONEAREST) };
+    describe_with_work_area(monitor)
+}
+
+/// Where an OSD goes: the monitor of the foreground window, else the one
+/// under the cursor; with its work area.
+pub fn for_osd() -> Option<(Monitor, Rect)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if !monitor.is_invalid() {
+                return describe_with_work_area(monitor);
+            }
+        }
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        describe_with_work_area(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
 fn describe(monitor: HMONITOR) -> Option<Monitor> {
+    describe_with_work_area(monitor).map(|(m, _)| m)
+}
+
+fn describe_with_work_area(monitor: HMONITOR) -> Option<(Monitor, Rect)> {
+    if monitor.is_invalid() {
+        return None;
+    }
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let ok = unsafe {
@@ -136,12 +174,13 @@ fn describe(monitor: HMONITOR) -> Option<Monitor> {
         dpi_x = 96;
     }
 
-    Some(Monitor {
+    let monitor = Monitor {
         device,
         rect: info.monitorInfo.rcMonitor.into(),
         dpi: dpi_x.max(1),
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-    })
+    };
+    Some((monitor, info.monitorInfo.rcWork.into()))
 }
 
 #[cfg(test)]
@@ -166,6 +205,7 @@ mod tests {
         assert!(!monitor.contains(&window));
         assert_eq!(monitor.width(), 1920);
         assert_eq!(monitor.height(), 1080);
+        assert_eq!(monitor.center_x(), -960);
     }
 
     #[test]

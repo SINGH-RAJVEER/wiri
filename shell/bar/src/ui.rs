@@ -4,19 +4,31 @@
 //! `bar.right` zones, in order.  Components are plain functions from data +
 //! [`Theme`] to elements, so they stay consistent and every colour/size comes
 //! from the theme tokens.
+//!
+//! Provider-backed modules (battery; volume, network, ... next) read their
+//! feed from [`Services`] and draw nothing while it has no snapshot.  Clicking
+//! one toggles its panel ([`module_button`]); a click anywhere else on the bar
+//! closes an open panel (the bar never activates, so the panel would not see
+//! that click as a deactivation).
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, Context, Entity, FontWeight, IntoElement,
-    SharedString, Subscription, Window,
+    div, prelude::*, px, relative, AnyElement, App, Bounds, Context, Entity, FontWeight,
+    IntoElement, MouseButton, Pixels, SharedString, Subscription, Window,
 };
 use wiri_shell_core::config::{BarPosition, Module};
 use wiri_shell_core::ipc::CommandSender;
 use wiri_shell_core::{Command, ShellState, Workspace};
 
+use crate::monitors::Rect;
+use crate::panel::{self, PanelKind, PanelRequest};
+use crate::services::Services;
 use crate::state::Store;
 use crate::theme::Theme;
+use crate::widgets;
 
 /// One monitor's bar.
 pub struct Bar {
@@ -35,10 +47,11 @@ impl Bar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _subscriptions = vec![
+        let mut _subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
         ];
+        _subscriptions.extend(Services::observe_all(cx));
         Self {
             device: device.into(),
             store,
@@ -58,7 +71,9 @@ impl Render for Bar {
         let modules = Modules {
             theme: &theme,
             store,
+            app: cx,
             device: self.device.as_ref(),
+            edge: bar.position,
             commands: &self.commands,
         };
 
@@ -72,7 +87,8 @@ impl Render for Bar {
             .bg(theme.bg)
             .font_family(theme.font_family.clone())
             .text_size(theme.text_size)
-            .text_color(theme.fg);
+            .text_color(theme.fg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| panel::close(cx));
         // The hairline faces the desktop.
         let root = match bar.position {
             BarPosition::Top => root.border_b_1(),
@@ -114,7 +130,11 @@ impl Render for Bar {
 struct Modules<'a> {
     theme: &'a Theme,
     store: &'a Store,
+    /// For the provider feeds.
+    app: &'a App,
     device: &'a str,
+    /// The bar's edge, which decides which way panels open.
+    edge: BarPosition,
     commands: &'a CommandSender,
 }
 
@@ -128,9 +148,9 @@ impl Modules<'_> {
     fn module(&self, module: Module) -> Option<AnyElement> {
         let (theme, shell) = (self.theme, &self.store.shell);
         match module {
-            Module::Workspaces if shell.connected => Some(
-                workspace_strip(theme, shell, self.device, self.commands).into_any_element(),
-            ),
+            Module::Workspaces if shell.connected => {
+                Some(workspace_strip(theme, shell, self.device, self.commands).into_any_element())
+            }
             Module::Workspaces => Some(notice(theme, "wiri is not running").into_any_element()),
             Module::Title => shell
                 .connected
@@ -145,10 +165,19 @@ impl Modules<'_> {
                 .filter(|_| shell.connected)
                 .map(|layout| chip(theme, layout).into_any_element()),
             Module::Clock => Some(clock(theme, self.store.time.clone()).into_any_element()),
+            Module::Battery => {
+                let power = self.app.global::<Services>().power.read(self.app).state()?;
+                let content = widgets::battery::module(theme, power)?;
+                Some(module_button(
+                    "battery",
+                    theme,
+                    content,
+                    self.opens(PanelKind::Battery),
+                ))
+            }
             Module::Volume
             | Module::Network
             | Module::Bluetooth
-            | Module::Battery
             | Module::Media
             | Module::Tray
             | Module::Unknown => {
@@ -157,6 +186,66 @@ impl Modules<'_> {
             }
         }
     }
+}
+
+impl Modules<'_> {
+    /// A click handler that toggles `kind`'s panel, anchored to the module.
+    fn opens(&self, kind: PanelKind) -> impl Fn(Rect, &mut App) + 'static {
+        let (device, edge) = (self.device.to_string(), self.edge);
+        move |anchor, cx| {
+            panel::toggle(
+                PanelRequest {
+                    kind,
+                    device: device.clone(),
+                    anchor,
+                    edge,
+                },
+                cx,
+            )
+        }
+    }
+}
+
+/// A clickable module: hover highlight, and `on_click` with the module's
+/// screen rect (its span across the whole bar), which anchors its panel.
+fn module_button(
+    id: &'static str,
+    theme: &Theme,
+    content: AnyElement,
+    on_click: impl Fn(Rect, &mut App) + 'static,
+) -> AnyElement {
+    // Where the button was laid out this frame, for the click to anchor to.
+    let laid_out: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+    let record = laid_out.clone();
+    let hover = theme.surface;
+    div()
+        .flex_none()
+        .on_children_prepainted(move |bounds, _, _| record.set(bounds.first().copied()))
+        .child(
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(theme.pill_height)
+                .px(theme.space_md)
+                .rounded(theme.radius_md)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                // Not the bar's "click elsewhere closes the panel": the click
+                // toggles it.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    let anchor = laid_out
+                        .get()
+                        .and_then(|bounds| panel::anchor_for(window, bounds));
+                    match anchor {
+                        Some(anchor) => on_click(anchor, cx),
+                        None => tracing::warn!(id, "module clicked before it was laid out"),
+                    }
+                })
+                .child(content),
+        )
+        .into_any_element()
 }
 
 /// A module the config names but the bar cannot draw yet: say so once per

@@ -85,7 +85,8 @@ pub enum Module {
     Title,
     KeyboardLayout,
     Clock,
-    // Later milestones (M2/M3); accepted now so configs written today keep working.
+    // M2/M3 modules; accepted now so configs written today keep working.
+    // `Battery` is drawn (hidden on machines without one); the rest later.
     Volume,
     Network,
     Bluetooth,
@@ -102,7 +103,11 @@ impl Module {
     pub fn is_implemented(self) -> bool {
         matches!(
             self,
-            Module::Workspaces | Module::Title | Module::KeyboardLayout | Module::Clock
+            Module::Workspaces
+                | Module::Title
+                | Module::KeyboardLayout
+                | Module::Clock
+                | Module::Battery
         )
     }
 

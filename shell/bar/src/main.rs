@@ -1,14 +1,21 @@
-//! wiri-shell: one GPUI bar per monitor, registered as a Windows app bar.
+//! wiri-shell: one GPUI bar per monitor, registered as a Windows app bar,
+//! with panels and an OSD fed by the core's providers.
 
 mod appbar;
 mod bars;
 mod clock;
+mod icons;
 mod lifecycle;
 mod monitors;
+mod osd;
+mod panel;
+mod popup;
+mod services;
 mod state;
 mod taskbar;
 mod theme;
 mod ui;
+mod widgets;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -180,6 +187,8 @@ fn main() -> ExitCode {
 
     Application::new().run(move |cx: &mut App| {
         let store = state::Store::start(cx, updates, events_tx, taskbar, hide_taskbar);
+        icons::init(cx);
+        services::init(cx, &store);
 
         cx.on_app_quit(|_| {
             appbar::remove_all();
