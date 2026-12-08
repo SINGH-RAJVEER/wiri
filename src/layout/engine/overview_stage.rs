@@ -286,22 +286,46 @@ mod tests {
 
     #[test]
     fn a_shown_window_keeps_its_cloak_until_it_lands() {
-        assert_eq!(release_decision(true, false, false, false, false), Release::Wait);
-        assert_eq!(release_decision(true, true, false, false, false), Release::Uncloak);
+        assert_eq!(
+            release_decision(true, false, false, false, false),
+            Release::Wait
+        );
+        assert_eq!(
+            release_decision(true, true, false, false, false),
+            Release::Uncloak
+        );
         // One that never reports its final place is uncloaked anyway.
-        assert_eq!(release_decision(true, false, false, false, true), Release::Uncloak);
+        assert_eq!(
+            release_decision(true, false, false, false, true),
+            Release::Uncloak
+        );
     }
 
     #[test]
     fn a_hidden_window_keeps_its_cloak_until_the_hide_lands() {
-        assert_eq!(release_decision(false, false, false, false, false), Release::Wait);
-        assert_eq!(release_decision(false, false, true, false, false), Release::Uncloak);
-        assert_eq!(release_decision(false, false, false, false, true), Release::Uncloak);
+        assert_eq!(
+            release_decision(false, false, false, false, false),
+            Release::Wait
+        );
+        assert_eq!(
+            release_decision(false, false, true, false, false),
+            Release::Uncloak
+        );
+        assert_eq!(
+            release_decision(false, false, false, false, true),
+            Release::Uncloak
+        );
     }
 
     #[test]
     fn hide_method_cloak_takes_the_cloak_over_instead_of_dropping_it() {
-        assert_eq!(release_decision(false, false, false, true, false), Release::Handover);
-        assert_eq!(release_decision(false, false, true, true, true), Release::Handover);
+        assert_eq!(
+            release_decision(false, false, false, true, false),
+            Release::Handover
+        );
+        assert_eq!(
+            release_decision(false, false, true, true, true),
+            Release::Handover
+        );
     }
 }

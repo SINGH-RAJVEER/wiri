@@ -130,6 +130,11 @@ pub struct OverviewWindowState {
 pub trait ThumbnailOverviewSink: Send + Sync {
     fn enter(&self, frame: OverviewFrame);
     fn update(&self, frame: OverviewFrame);
+    /// The overview's opaque host is on screen and has painted. Until then a window
+    /// shown for its preview would appear over the desktop for a moment.
+    fn covering(&self) -> bool {
+        true
+    }
     fn selection_at(&self, _point: Point) -> Option<OverviewCommand> {
         None
     }
@@ -153,6 +158,8 @@ struct MockState {
     enter_calls: u32,
     exit_calls: u32,
     frame: Option<OverviewFrame>,
+    /// Whether the host is still coming up (`covering` is false).
+    uncovered: bool,
 }
 
 impl MockState {
@@ -208,9 +215,16 @@ impl MockThumbnailOverview {
             .as_ref()
             .map_or(0, |f| f.tiles.len())
     }
+    /// Simulate a host that has not painted yet (false) or is up (true).
+    pub fn set_covering(&self, covering: bool) {
+        self.inner.lock().uncovered = !covering;
+    }
 }
 
 impl ThumbnailOverviewSink for MockThumbnailOverview {
+    fn covering(&self) -> bool {
+        !self.inner.lock().uncovered
+    }
     fn enter(&self, frame: OverviewFrame) {
         let mut state = self.inner.lock();
         state.enter_calls += 1;
@@ -413,14 +427,14 @@ mod win {
         BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
-        DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+        DwmFlush, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
         DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
         DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetTextMetricsW,
-        InvalidateRect, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, HDC,
-        PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
+        InvalidateRect, SetBkMode, SetTextColor, UpdateWindow, DT_END_ELLIPSIS, DT_NOPREFIX,
+        DT_SINGLELINE, HDC, PAINTSTRUCT, TEXTMETRICW, TRANSPARENT,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -447,6 +461,8 @@ mod win {
         hwnd: AtomicIsize,
         queued: AtomicBool,
         closed: AtomicBool,
+        /// Set once the host is shown and its first frame composed.
+        covering: AtomicBool,
         handoff: Mutex<Option<(Instant, Vec<OverviewWindowState>)>>,
         handler: Arc<Mutex<Option<OverviewHandler>>>,
     }
@@ -514,6 +530,7 @@ mod win {
                 hwnd: AtomicIsize::new(0),
                 queued: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                covering: AtomicBool::new(false),
                 handoff: Mutex::new(None),
                 handler: self.handler.clone(),
             });
@@ -532,6 +549,12 @@ mod win {
                 *session.scene.lock() = Arc::new(frame);
                 session.wake();
             }
+        }
+        fn covering(&self) -> bool {
+            self.session
+                .lock()
+                .as_ref()
+                .is_some_and(|session| session.covering.load(Ordering::Acquire))
         }
         fn selection_at(&self, point: Point) -> Option<OverviewCommand> {
             self.session.lock().as_ref()?.selection_at(point)
@@ -1087,6 +1110,11 @@ mod win {
         refresh(&mut *host, hwnd);
         if !session.closed.load(Ordering::Acquire) && session.handoff.lock().is_none() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Paint now and wait for DWM to compose it: the engine shows the windows
+            // hidden on other workspaces only once they cannot appear over the desktop.
+            let _ = UpdateWindow(hwnd);
+            let _ = DwmFlush();
+            session.covering.store(true, Ordering::Release);
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

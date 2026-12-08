@@ -35,21 +35,20 @@ mod win {
         ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
-        DXGI_SAMPLE_DESC,
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_PRESENT, DXGI_PRESENT_TEST,
-        DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-        DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, LoadCursorW,
-        PeekMessageW, PostQuitMessage, RegisterClassExW, SetPropW, ShowWindow,
-        TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-        SW_SHOW, WINDOW_EX_STYLE, WM_DESTROY, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        PeekMessageW, PostQuitMessage, RegisterClassExW, SetPropW, ShowWindow, TranslateMessage,
+        CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+        WINDOW_EX_STYLE, WM_DESTROY, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_VISIBLE,
     };
 
     static RESIZED: AtomicBool = AtomicBool::new(false);
@@ -113,7 +112,13 @@ mod win {
                 let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
                 (WS_POPUP | WS_VISIBLE, 0, 0, w, h)
             } else {
-                (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600)
+                (
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    800,
+                    600,
+                )
             };
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -181,13 +186,7 @@ mod win {
                     // ResizeBuffers fails while a view still references a buffer.
                     drop(view.take());
                     context.ClearState();
-                    swap.ResizeBuffers(
-                        0,
-                        0,
-                        0,
-                        DXGI_FORMAT_UNKNOWN,
-                        DXGI_SWAP_CHAIN_FLAG(0),
-                    )?;
+                    swap.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
                     view = Some(target(&device, &swap)?);
                 }
                 if waiting {

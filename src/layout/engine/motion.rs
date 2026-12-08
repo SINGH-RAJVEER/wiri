@@ -145,6 +145,7 @@ impl TilingEngine {
         self.settle_overview_scroll_sources();
         self.release_overview_holds(false);
         self.tick_overview_camera(delta_ms, overview_moved, backend);
+        self.reveal_overview_sources(backend);
         self.has_active_animations()
     }
 

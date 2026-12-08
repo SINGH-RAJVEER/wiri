@@ -14,6 +14,9 @@ use crate::overlay::thumbnail_overview::{
 };
 use crate::utils::{OutputId, Point, Rect, WindowId};
 
+/// How long the previews' hidden windows wait for the overview host to paint.
+const REVEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[derive(Default)]
 pub(super) struct OverviewCamera {
     pub timeline: Option<Animation>,
@@ -372,6 +375,19 @@ impl TilingEngine {
         self.park_scroll_sources_for_overview(output, backend);
     }
 
+    /// Show the previews' hidden windows once the host has painted.
+    pub(super) fn reveal_overview_sources(&mut self, backend: &BackendHandle) {
+        if self.overview_reveal_pending.is_none() {
+            return;
+        }
+        match self.overview_camera.output {
+            Some(output) if self.is_overview() && !self.overview_camera.closing => {
+                self.publish_overview_frame(output, backend, false);
+            }
+            _ => self.overview_reveal_pending = None,
+        }
+    }
+
     pub(super) fn publish_overview_frame(
         &mut self,
         output: OutputId,
@@ -383,19 +399,37 @@ impl TilingEngine {
         else {
             return;
         };
+        // A window hidden on another workspace is shown for its preview only once the
+        // opaque host covers the monitor; shown before, it would appear over the
+        // desktop for a moment (a fullscreen one fills the screen). Entering starts
+        // the host, so the frame ticks show them as soon as it has painted.
+        let since = self
+            .overview_reveal_pending
+            .unwrap_or_else(std::time::Instant::now);
+        // A host that never comes up must not hold the previews blank (or keep the
+        // frame driver ticking) for the whole overview.
+        let covering = !entering && (sink.covering() || since.elapsed() >= REVEAL_TIMEOUT);
+        let mut withheld = false;
         let tiles: Vec<WindowId> = frame.tiles.keys().copied().collect();
         for wid in tiles {
             // Keep the source rendering (see overview_stage); a staged window is held
-            // cloaked, so the show below makes it live without drawing it.
+            // cloaked, so the show below makes it live without drawing it. A hidden
+            // one is staged on a later frame, once its show has landed.
             self.stage_overview_source(output, wid, backend);
             let state = self
                 .applied_state
                 .entry(wid)
                 .or_insert_with(AppliedState::unset);
-            if !state.visible && backend.show_window(wid.as_isize(), true).is_ok() {
+            if state.visible {
+                continue;
+            }
+            if !covering {
+                withheld = true;
+            } else if backend.show_window(wid.as_isize(), true).is_ok() {
                 state.visible = true;
             }
         }
+        self.overview_reveal_pending = withheld.then_some(since);
         if entering {
             if let Some(decor) = &self.decor {
                 decor.set_output(output.as_u64(), Vec::new());
@@ -897,6 +931,80 @@ mod tests {
         assert!(!e.has_active_animations());
         assert!(!e.is_overview());
         assert_eq!(sink.exit_calls(), 1);
+    }
+
+    #[test]
+    fn hidden_windows_are_shown_for_their_previews_only_under_the_painted_host() {
+        use crate::layout::{Column, Monitor, Tile, Workspace};
+        use crate::overlay::MockThumbnailOverview;
+        use std::sync::Arc;
+        let output = OutputId::from_name("reveal");
+        let mut e = TilingEngine::new(Default::default());
+        let mut m = Monitor::new(
+            output,
+            Rect::new(0, 0, 1366, 768),
+            Rect::new(0, 0, 1366, 728),
+        );
+        // A fullscreen game hidden on the workspace below the active one.
+        let game = WindowId::new(77);
+        let mut col = Column::new();
+        col.add_tile(Tile::new(game));
+        let mut below = Workspace::new();
+        below.columns.push(col);
+        m.insert_workspace(1, below);
+        e.monitors.insert(output, m);
+        e.monitors.set_focused(output);
+        let sink = MockThumbnailOverview::new();
+        sink.set_covering(false);
+        e.thumbnail_overview = Some(sink.clone());
+        e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
+        let backend = BackendHandle::default_for_test();
+        let shown = |e: &TilingEngine| e.applied_state.get(&game).is_some_and(|s| s.visible);
+
+        e.enter_overview(&backend);
+        assert!(sink.registered_count() > 0, "the game has a preview");
+        assert!(!shown(&e), "nothing is shown before the host exists");
+        e.tick_animations_with_backend(16, &backend);
+        assert!(!shown(&e), "nor while it has not painted");
+        assert!(e.has_active_animations());
+
+        sink.set_covering(true);
+        e.tick_animations_with_backend(16, &backend);
+        assert!(shown(&e));
+        e.tick_animations_with_backend(60_000, &backend);
+        assert!(!e.has_active_animations());
+    }
+
+    #[test]
+    fn a_host_that_never_paints_does_not_keep_previews_blank() {
+        use crate::layout::{Column, Monitor, Tile, Workspace};
+        use crate::overlay::MockThumbnailOverview;
+        use std::sync::Arc;
+        let output = OutputId::from_name("reveal-timeout");
+        let mut e = TilingEngine::new(Default::default());
+        let mut m = Monitor::new(
+            output,
+            Rect::new(0, 0, 1366, 768),
+            Rect::new(0, 0, 1366, 728),
+        );
+        let hidden = WindowId::new(78);
+        let mut col = Column::new();
+        col.add_tile(Tile::new(hidden));
+        let mut below = Workspace::new();
+        below.columns.push(col);
+        m.insert_workspace(1, below);
+        e.monitors.insert(output, m);
+        e.monitors.set_focused(output);
+        let sink = MockThumbnailOverview::new();
+        sink.set_covering(false);
+        e.thumbnail_overview = Some(sink);
+        e.set_animation_notifier(Arc::new(tokio::sync::Notify::new()));
+        let backend = BackendHandle::default_for_test();
+        e.enter_overview(&backend);
+        e.overview_reveal_pending = Some(std::time::Instant::now() - REVEAL_TIMEOUT);
+        e.tick_animations_with_backend(16, &backend);
+        assert!(e.applied_state.get(&hidden).is_some_and(|s| s.visible));
+        assert!(e.overview_reveal_pending.is_none());
     }
 
     fn two_workspace_engine(zoom: f64) -> (TilingEngine, OutputId) {

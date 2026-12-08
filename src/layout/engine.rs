@@ -849,6 +849,9 @@ pub struct TilingEngine {
     overview_camera: overview::OverviewCamera,
     /// Windows held cloaked so the overview's thumbnails of them stay live.
     overview_stage: overview_stage::OverviewStage,
+    /// Since when overview previews' hidden windows wait for the host to cover the
+    /// monitor (see `publish_overview_frame`).
+    overview_reveal_pending: Option<std::time::Instant>,
     /// Lets the keyboard hook gate Enter without taking the engine lock.
     overview_input_open: Arc<AtomicBool>,
     /// Counts of consecutive `set_window_position` failures per window.
@@ -1035,6 +1038,7 @@ impl TilingEngine {
             overview: None,
             overview_camera: overview::OverviewCamera::default(),
             overview_stage: overview_stage::OverviewStage::default(),
+            overview_reveal_pending: None,
             overview_input_open: Arc::new(AtomicBool::new(false)),
             failed_position: HashMap::new(),
             last_activated: None,
@@ -6507,6 +6511,7 @@ impl TilingEngine {
             || self.transitions.active()
             || self.overview_camera.animating()
             || self.overview_camera.closing
+            || self.overview_reveal_pending.is_some()
     }
 
     /// Convenience alias for `has_active_animations` — exposes whether any rect
@@ -6765,6 +6770,7 @@ impl TilingEngine {
         if self.overview.take().is_none() {
             return;
         }
+        self.overview_reveal_pending = None;
         self.overview_input_open.store(false, Ordering::Relaxed);
         let camera = std::mem::take(&mut self.overview_camera);
         let focused_output = self.monitors.focused_id();
