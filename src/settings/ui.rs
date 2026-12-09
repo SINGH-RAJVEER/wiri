@@ -45,20 +45,24 @@ pub struct Options {
     pub height: i32,
     pub appearance: Appearance,
 }
-const PAGES: [&str; 6] = [
+const PAGES: [&str; 7] = [
     "Home",
     "Layout",
     "Input & shortcuts",
     "Applications",
     "Displays & workspaces",
+    "Shell",
     "Diagnostics",
 ];
-const DESCRIPTIONS: [&str; 6] = [
+const PAGE_SHELL: usize = fields::PAGE_SHELL;
+const PAGE_DIAGNOSTICS: usize = 6;
+const DESCRIPTIONS: [&str; 7] = [
     "Your windows, arranged your way.",
     "Spacing, column sizes and the details around each window.",
     "How you move between windows, and every shortcut Wiri knows.",
     "Decide where applications open and how they are arranged.",
     "Workspace defaults and the displays Wiri can see.",
+    "The status bar, its panels, and the Windows pieces it replaces.",
     "Configuration health, installed build and useful locations.",
 ];
 const NAV: usize = 100;
@@ -133,8 +137,8 @@ const FOOTER_H: i32 = 64;
 /// Right inset of controls on a card, measured from the panel's right edge.
 const INSET: i32 = 26;
 /// Segoe Fluent Icons (or MDL2 Assets) glyphs for the navigation.
-const NAV_ICONS: [&str; 6] = [
-    "\u{E80F}", "\u{E8A9}", "\u{E765}", "\u{E71D}", "\u{E7F4}", "\u{E9D9}",
+const NAV_ICONS: [&str; 7] = [
+    "\u{E80F}", "\u{E8A9}", "\u{E765}", "\u{E71D}", "\u{E7F4}", "\u{E770}", "\u{E9D9}",
 ];
 const CHEVRON_DOWN: &str = "\u{E70D}";
 
@@ -171,6 +175,31 @@ const GROUPS: &[(usize, &str, &[&str])] = &[
             "unified_grid",
         ],
     ),
+    (
+        PAGE_SHELL,
+        "Status bar",
+        &[
+            "shell_on",
+            "shell_position",
+            "shell_height",
+            "shell_autohide",
+            "shell_clock_format",
+            "shell_left",
+            "shell_center",
+            "shell_right",
+        ],
+    ),
+    (
+        PAGE_SHELL,
+        "Windows pieces the bar replaces",
+        &[
+            "shell_replace_taskbar",
+            "shell_osd_volume",
+            "shell_osd_brightness",
+            "shell_notifications",
+            "shell_replace_banners",
+        ],
+    ),
 ];
 
 /// Settings that only matter while a switch is on: (setting, the switch).  They
@@ -179,6 +208,14 @@ const DEPENDS_ON: &[(&str, &str)] = &[
     ("focus_delay_ms", "focus_follows_mouse"),
     ("depth_lift", "depth_enabled"),
     ("animation_slowdown", "animations_enabled"),
+    ("shell_position", "shell_on"),
+    ("shell_height", "shell_on"),
+    ("shell_autohide", "shell_on"),
+    ("shell_clock_format", "shell_on"),
+    ("shell_left", "shell_on"),
+    ("shell_center", "shell_on"),
+    ("shell_right", "shell_on"),
+    ("shell_replace_banners", "shell_notifications"),
 ];
 
 /// How much taller a setting row gets when its name and hint wrap to
@@ -638,10 +675,20 @@ struct App {
     /// focused text box out of view and the page must stay where it was put.
     revealed_focus: HWND,
 }
+/// Whether `wiri-shell.exe` sits next to this Settings executable (where setup installs it).
+fn shell_installed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .map(|dir| dir.join(crate::window::SHELL_COMPANION_EXE))
+        })
+        .is_some_and(|path| path.is_file())
+}
 /// Pages that show the running manager (Home, Displays, Diagnostics): they have
 /// the Refresh button and are rebuilt when the IPC worker replies.
 fn shows_runtime(page: usize) -> bool {
-    matches!(page, 0 | 4 | 5)
+    matches!(page, 0 | 4 | PAGE_DIAGNOSTICS)
 }
 /// Right edge of the content column for a client `width` (all device pixels).
 fn content_right_px(width: i32, left: i32, margin: i32, max_width: i32) -> i32 {
@@ -1623,7 +1670,10 @@ impl App {
         DEPENDS_ON
             .iter()
             .find(|(setting, _)| *setting == key)
-            .is_none_or(|(_, switch)| self.draft.get(*switch).is_some_and(|v| v == "true"))
+            .is_none_or(|(_, switch)| {
+                // A switch hidden by its own switch hides what depends on it too.
+                self.shown(switch) && self.draft.get(*switch).is_some_and(|v| v == "true")
+            })
     }
     /// Whether toggling the field control `id` shows or hides other settings.
     fn has_dependents(&self, id: usize) -> bool {
@@ -1667,11 +1717,7 @@ impl App {
     }
     /// Left edge of the header, page and footer, in device pixels.
     fn content_x(&self) -> i32 {
-        self.scale(if self.compact() {
-            COMPACT_X
-        } else {
-            CONTENT_X
-        })
+        self.scale(if self.compact() { COMPACT_X } else { CONTENT_X })
     }
     /// Right edge of the header, page and footer, in device pixels: the window's
     /// right margin, but never more than `MAX_CONTENT` past the left edge.
@@ -1851,7 +1897,7 @@ impl App {
         }
     }
     unsafe fn page_contents(&mut self) -> Result<()> {
-        if self.document.is_none() && self.page != 5 && self.page != 0 {
+        if self.document.is_none() && self.page != PAGE_DIAGNOSTICS && self.page != 0 {
             self.setting_row(
                 "The configuration needs attention",
                 "Open Diagnostics for the validation error and the file location.",
@@ -1873,6 +1919,7 @@ impl App {
             }
             3 => self.build_applications(),
             4 => self.build_displays(),
+            PAGE_SHELL => self.build_shell(),
             _ => self.build_diagnostics(),
         }
     }
@@ -1899,6 +1946,20 @@ impl App {
         } else {
             ("Wiri needs attention".into(), s.message.clone(), c.warn)
         }
+    }
+    /// The Shell page: wiri-shell's options, and a note when it is not installed.
+    unsafe fn build_shell(&mut self) -> Result<()> {
+        let mut y = 0;
+        if !shell_installed() {
+            y = self.note(
+                "wiri-shell.exe is not installed next to Wiri, so these settings have no effect \
+                 yet. Run Wiri setup again and choose \"Wiri and wiri-shell\".",
+                y,
+                44,
+            )? + 16;
+        }
+        self.grouped_fields(PAGE_SHELL, y)?;
+        Ok(())
     }
     unsafe fn build_home(&mut self) -> Result<()> {
         let (headline, detail, _) = self.runtime_line();
@@ -3522,15 +3583,7 @@ impl App {
             }];
             MapWindowPoints(HWND::default(), self.panel, &mut at);
             if (at[0].x, at[0].y) != (x, y) {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
     }
@@ -3584,12 +3637,7 @@ impl App {
         } else {
             self.settle_children(inner);
         }
-        let _ = RedrawWindow(
-            self.panel,
-            None,
-            None,
-            RDW_UPDATENOW | RDW_ALLCHILDREN,
-        );
+        let _ = RedrawWindow(self.panel, None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
         Ok(())
     }
     unsafe fn queue(&mut self, work: Work) {
@@ -3757,7 +3805,7 @@ impl App {
         if id == NAV && n == LBN_SELCHANGE as u16 {
             self.capture();
             let page = SendMessageW(self.nav, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-            if (0..6).contains(&page) {
+            if (0..PAGES.len() as isize).contains(&page) {
                 self.page = page as usize;
                 self.build_page()?;
             }
@@ -4823,7 +4871,7 @@ pub fn self_test(out: &Path) -> Result<()> {
                     && window.state.borrow().dirty(),
                 "A live theme change lost an unsaved field"
             );
-            for page in 0..6 {
+            for page in 0..PAGES.len() {
                 window.page(page);
                 window.capture(&out.join(format!("{name}-page-{page}-96.bmp")))?;
             }
@@ -4982,7 +5030,7 @@ pub fn self_test(out: &Path) -> Result<()> {
                 == 3,
             "An app rule disappeared into an include after a mixed-page Save"
         );
-        for page in 0..6 {
+        for page in 0..PAGES.len() {
             window.page(page);
             window.capture(&out.join(format!("page-{page}-96.bmp")))?;
         }
@@ -5054,7 +5102,7 @@ pub fn self_test(out: &Path) -> Result<()> {
             bad.state.borrow().controls.contains_key(&STOP),
             "Invalid configuration hid the lifecycle controls"
         );
-        bad.page(5);
+        bad.page(PAGE_DIAGNOSTICS);
         bad.capture(&out.join("diagnostics-invalid-96.bmp"))?;
         let warning_config = out.join("warning.kdl");
         std::fs::write(&warning_config, "input { mouse { scroll-button 99; } }")?;
@@ -5062,7 +5110,7 @@ pub fn self_test(out: &Path) -> Result<()> {
             &Options {
                 config: warning_config,
                 render: None,
-                page: 5,
+                page: PAGE_DIAGNOSTICS,
                 dpi: 96,
                 width: 1000,
                 height: 760,

@@ -325,7 +325,7 @@ delivers hotkeys to a locked session, and wiri has no shortcut inhibition).  Act
 niri (`focus=false`, `show-pointer=false`, `skip-confirmation=true`) are accepted.
 
 `open-settings` (a wiri extension) opens Wiri Settings, or brings an open one forward, optionally on a
-page: `open-settings "shortcuts"` (home, layout, shortcuts, applications, displays, diagnostics). The
+page: `open-settings "shortcuts"` (home, layout, shortcuts, applications, displays, shell, diagnostics). The
 shortcut guide's S key does the same for the shortcuts page.
 
 The older line form still works: `Ctrl+Alt+Left focus-column-left`, `Ctrl+Alt+1 switch-workspace 1`,
@@ -457,6 +457,7 @@ Windows assignments. On other builds, set the corresponding Windows touchpad swi
 ### `shell {}`
 
 wiri-shell is a status bar on every monitor (`wiri-shell.exe`, shipped next to `wiri.exe`).
+Wiri Settings' **Shell** page edits the options below.
 With `on`, Wiri starts it, restarts it when it exits by itself, and stops it when a reload
 turns it off or Wiri quits.
 

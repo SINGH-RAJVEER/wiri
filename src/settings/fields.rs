@@ -21,6 +21,14 @@ pub struct FieldSpec {
     pub kind: FieldKind,
 }
 
+/// The Shell page (wiri-shell).
+pub const PAGE_SHELL: usize = 5;
+
+/// The module names a bar zone accepts, for the hint.
+pub const SHELL_MODULE_HINT: &str =
+    "Space-separated, in order: workspaces, title, media, network, \
+bluetooth, volume, battery, keyboard-layout, clock";
+
 pub const FIELDS: &[FieldSpec] = &[
     FieldSpec {
         key: "inner_gaps",
@@ -190,6 +198,98 @@ pub const FIELDS: &[FieldSpec] = &[
         page: 4,
         kind: FieldKind::Boolean,
     },
+    FieldSpec {
+        key: "shell_on",
+        label: "Status bar",
+        hint: "wiri-shell: a bar on every monitor, with panels and notifications",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
+    FieldSpec {
+        key: "shell_position",
+        label: "Bar position",
+        hint: "The edge of every monitor the bar sits on",
+        page: PAGE_SHELL,
+        kind: FieldKind::Choice(&["top", "bottom"]),
+    },
+    FieldSpec {
+        key: "shell_height",
+        label: "Bar height",
+        hint: "Logical pixels, 16–128",
+        page: PAGE_SHELL,
+        kind: FieldKind::Text,
+    },
+    FieldSpec {
+        key: "shell_autohide",
+        label: "Hide the bar automatically",
+        hint: "It shows when the pointer reaches its edge, and briefly on a workspace change",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
+    FieldSpec {
+        key: "shell_clock_format",
+        label: "Clock format",
+        hint: "%H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%",
+        page: PAGE_SHELL,
+        kind: FieldKind::Text,
+    },
+    FieldSpec {
+        key: "shell_left",
+        label: "Left modules",
+        hint: SHELL_MODULE_HINT,
+        page: PAGE_SHELL,
+        kind: FieldKind::Text,
+    },
+    FieldSpec {
+        key: "shell_center",
+        label: "Centre modules",
+        hint: SHELL_MODULE_HINT,
+        page: PAGE_SHELL,
+        kind: FieldKind::Text,
+    },
+    FieldSpec {
+        key: "shell_right",
+        label: "Right modules",
+        hint: SHELL_MODULE_HINT,
+        page: PAGE_SHELL,
+        kind: FieldKind::Text,
+    },
+    FieldSpec {
+        key: "shell_replace_taskbar",
+        label: "Hide the Windows taskbar",
+        hint: "While the bar runs; shown again when it stops",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
+    FieldSpec {
+        key: "shell_osd_volume",
+        label: "Volume keys and pop-up",
+        hint: "The bar handles the volume keys; Windows' volume pop-up no longer appears",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
+    FieldSpec {
+        key: "shell_osd_brightness",
+        label: "Brightness pop-up",
+        hint: "The bar shows its own pop-up when the brightness changes",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
+    FieldSpec {
+        key: "shell_notifications",
+        label: "Notification pop-ups",
+        hint:
+            "App notifications in the bar's own pop-ups; they stay in Windows' notification centre",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
+    FieldSpec {
+        key: "shell_replace_banners",
+        label: "Turn off Windows notification banners",
+        hint: "Per app, while the bar runs; every setting is restored when it stops",
+        page: PAGE_SHELL,
+        kind: FieldKind::Boolean,
+    },
 ];
 
 pub fn initial_values(c: &Config) -> Values {
@@ -244,10 +344,51 @@ pub fn initial_values(c: &Config) -> Values {
             c.layout.empty_workspace_above_first.to_string(),
         ),
         ("unified_grid", c.layout.unified_grid.to_string()),
+        ("shell_on", c.shell.on.to_string()),
+        (
+            "shell_position",
+            match c.shell.bar.position {
+                crate::config::shell_config::ShellBarPosition::Top => "top",
+                crate::config::shell_config::ShellBarPosition::Bottom => "bottom",
+            }
+            .to_owned(),
+        ),
+        ("shell_height", c.shell.bar.height.to_string()),
+        ("shell_autohide", c.shell.bar.autohide.to_string()),
+        ("shell_clock_format", c.shell.clock.format.clone()),
+        ("shell_left", module_list(&c.shell.bar.left)),
+        ("shell_center", module_list(&c.shell.bar.center)),
+        ("shell_right", module_list(&c.shell.bar.right)),
+        ("shell_replace_taskbar", c.shell.replace_taskbar.to_string()),
+        ("shell_osd_volume", c.shell.osd.volume.to_string()),
+        ("shell_osd_brightness", c.shell.osd.brightness.to_string()),
+        ("shell_notifications", c.shell.notifications.on.to_string()),
+        (
+            "shell_replace_banners",
+            c.shell.notifications.replace_windows.to_string(),
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect()
+}
+
+fn module_list(modules: &[crate::config::shell_config::ShellModule]) -> String {
+    modules
+        .iter()
+        .map(|m| m.name())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A bar zone typed as names separated by spaces or commas, as KDL arguments (none: an
+/// empty zone).  Unknown names are left to the config decoder, which says which it knows.
+fn module_args(value: &str) -> String {
+    value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|name| !name.is_empty())
+        .map(|name| format!(" {}", quoted(&name.to_ascii_lowercase())))
+        .collect()
 }
 
 fn number(value: &str, min: f64, max: f64, integer: bool) -> Result<String> {
@@ -309,6 +450,13 @@ pub fn changed_fragment(before: &Values, after: &Values) -> Result<String> {
         String::new(),
     );
     let (mut depth, mut touchpad, mut corners) = (String::new(), String::new(), String::new());
+    let (mut shell, mut bar, mut clock, mut osd, mut notifications) = (
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    );
     for (key, value) in after {
         if before.get(key) == Some(value) {
             continue;
@@ -405,6 +553,39 @@ pub fn changed_fragment(before: &Values, after: &Values) -> Result<String> {
                 // `touchpad { off }` only clears wiri's swipe opt-in; the device stays on.
                 "touchpad_gestures" => touchpad.push_str(&format!("off {};\n", !boolean(value)?)),
                 "hot_corner" => corners.push_str(&format!("off {};\n", !boolean(value)?)),
+                "shell_on" => shell.push_str(&format!("on {};\n", boolean(value)?)),
+                "shell_replace_taskbar" => {
+                    shell.push_str(&format!("replace-taskbar {};\n", boolean(value)?))
+                }
+                "shell_position" => {
+                    if let FieldKind::Choice(choices) = field.kind {
+                        ensure!(choices.contains(&value.as_str()), "Choose a listed value.");
+                    }
+                    bar.push_str(&format!("position {};\n", quoted(value)));
+                }
+                "shell_height" => {
+                    bar.push_str(&format!("height {};\n", number(value, 16.0, 128.0, true)?))
+                }
+                "shell_autohide" => bar.push_str(&format!("autohide {};\n", boolean(value)?)),
+                "shell_left" | "shell_center" | "shell_right" => bar.push_str(&format!(
+                    "{}{};\n",
+                    &key["shell_".len()..],
+                    module_args(value)
+                )),
+                "shell_clock_format" => {
+                    ensure!(!value.trim().is_empty(), "Enter a format such as %H:%M.");
+                    clock.push_str(&format!("format {};\n", quoted(value)));
+                }
+                "shell_osd_volume" => osd.push_str(&format!("volume {};\n", boolean(value)?)),
+                "shell_osd_brightness" => {
+                    osd.push_str(&format!("brightness {};\n", boolean(value)?))
+                }
+                "shell_notifications" => {
+                    notifications.push_str(&format!("on {};\n", boolean(value)?))
+                }
+                "shell_replace_banners" => {
+                    notifications.push_str(&format!("replace-windows {};\n", boolean(value)?))
+                }
                 _ => bail!("Unsupported setting"),
             }
             Ok(())
@@ -416,13 +597,18 @@ pub fn changed_fragment(before: &Values, after: &Values) -> Result<String> {
     layout.push_str(&block("focus-ring", &ring));
     layout.push_str(&block("depth", &depth));
     input.push_str(&block("touchpad", &touchpad));
+    shell.push_str(&block("bar", &bar));
+    shell.push_str(&block("clock", &clock));
+    shell.push_str(&block("osd", &osd));
+    shell.push_str(&block("notifications", &notifications));
     let result = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}",
         block("layout", &layout),
         block("input", &input),
         block("animations", &animations),
         block("hotkey-overlay", &overlay),
-        block("gestures", &block("hot-corners", &corners))
+        block("gestures", &block("hot-corners", &corners)),
+        block("shell", &shell)
     );
     validate_fragment(&result)?;
     Ok(result)
@@ -641,6 +827,77 @@ mod tests {
         std::fs::remove_file(dir.join("part.kdl")).unwrap();
         std::fs::remove_dir(&dir).unwrap();
         decoded
+    }
+
+    #[test]
+    fn shell_settings_round_trip_through_an_included_part() {
+        use crate::config::shell_config::{ShellBarPosition, ShellModule};
+        let source = "shell { on; bar { height 32; right \"clock\"; }; osd { brightness; }; }
+";
+        let config = decode_text(source, "config.kdl", None).config;
+        let before = initial_values(&config);
+        assert_eq!(before["shell_on"], "true");
+        assert_eq!(before["shell_right"], "clock");
+        assert_eq!(before["shell_autohide"], "true");
+        let mut after = before.clone();
+        for (key, value) in [
+            ("shell_position", "bottom"),
+            ("shell_height", "28"),
+            ("shell_autohide", "false"),
+            ("shell_right", "volume, Battery  clock"),
+            ("shell_center", ""),
+            ("shell_clock_format", "%a %H:%M"),
+            ("shell_replace_taskbar", "true"),
+            ("shell_osd_volume", "true"),
+            ("shell_replace_banners", "false"),
+        ] {
+            after.insert(key.into(), value.into());
+        }
+        let fragment = changed_fragment(&before, &after).unwrap();
+        let decoded = compose(source, &fragment);
+        assert!(!decoded.has_errors(), "{fragment}
+{:?}", decoded.issues);
+        let shell = decoded.config.shell;
+        assert!(shell.on && shell.replace_taskbar);
+        assert_eq!(shell.bar.position, ShellBarPosition::Bottom);
+        assert_eq!(shell.bar.height, 28);
+        assert!(!shell.bar.autohide);
+        assert_eq!(
+            shell.bar.right,
+            vec![ShellModule::Volume, ShellModule::Battery, ShellModule::Clock]
+        );
+        assert!(shell.bar.center.is_empty());
+        assert_eq!(shell.bar.left, vec![ShellModule::Workspaces], "untouched zone kept");
+        assert_eq!(shell.clock.format, "%a %H:%M");
+        assert!(shell.osd.volume && shell.osd.brightness, "brightness kept from the file");
+        assert!(shell.notifications.on && !shell.notifications.replace_windows);
+        // Turning the bar off writes only that.
+        let mut off = before.clone();
+        off.insert("shell_on".into(), "false".into());
+        assert_eq!(changed_fragment(&before, &off).unwrap(), "shell {
+on false;
+}
+");
+    }
+
+    #[test]
+    fn shell_settings_reject_bad_values() {
+        let config = decode_text("shell { on; }", "config.kdl", None).config;
+        let before = initial_values(&config);
+        for (key, value) in [
+            ("shell_height", "8"),
+            ("shell_height", "tall"),
+            ("shell_right", "clock volum"),
+            ("shell_clock_format", "  "),
+            ("shell_position", "left"),
+        ] {
+            let mut after = before.clone();
+            after.insert(key.into(), value.into());
+            assert!(
+                changed_fragment(&before, &after).is_err(),
+                "{key} = {value:?} was accepted"
+            );
+        }
     }
 
     #[test]

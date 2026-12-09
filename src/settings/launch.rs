@@ -21,15 +21,17 @@ pub const PAGE_LAYOUT: u8 = 1;
 pub const PAGE_SHORTCUTS: u8 = 2;
 pub const PAGE_APPLICATIONS: u8 = 3;
 pub const PAGE_DISPLAYS: u8 = 4;
-pub const PAGE_DIAGNOSTICS: u8 = 5;
+pub const PAGE_SHELL: u8 = 5;
+pub const PAGE_DIAGNOSTICS: u8 = 6;
 
 /// The canonical name of each page, as `open-settings "<name>"` takes it.
-const PAGE_NAMES: [&str; 6] = [
+const PAGE_NAMES: [&str; 7] = [
     "home",
     "layout",
     "shortcuts",
     "applications",
     "displays",
+    "shell",
     "diagnostics",
 ];
 
@@ -57,6 +59,7 @@ pub fn page_index(name: &str) -> Option<u8> {
         "displays" | "workspaces" | "monitors" | "outputs" | "displays-and-workspaces" => {
             PAGE_DISPLAYS
         }
+        "shell" | "bar" | "status-bar" | "wiri-shell" | "panels" | "notifications" => PAGE_SHELL,
         "diagnostics" | "logs" | "about" => PAGE_DIAGNOSTICS,
         _ => return None,
     })
@@ -125,7 +128,7 @@ mod tests {
 
     #[test]
     fn every_page_has_a_name_that_reads_back() {
-        for index in 0..6u8 {
+        for index in 0..7u8 {
             assert_eq!(page_index(page_name(index)), Some(index));
         }
         assert_eq!(
@@ -134,6 +137,7 @@ mod tests {
         );
         assert_eq!(page_index("Window_Rules"), Some(PAGE_APPLICATIONS));
         assert_eq!(page_index("gestures"), Some(PAGE_SHORTCUTS));
+        assert_eq!(page_index("Status bar"), Some(PAGE_SHELL));
         assert_eq!(page_index("nowhere"), None);
         assert_eq!(page_name(200), "diagnostics");
     }

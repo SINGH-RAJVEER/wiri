@@ -5,6 +5,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Wiri Settings has a Shell page: turn the status bar on or off, its position, height,
+  auto-hide, clock format and modules, and which Windows pieces it replaces (taskbar, volume
+  keys and pop-up, brightness pop-up, notification pop-ups and banners). `open-settings "shell"`
+  opens it.
 - A `shell { }` config section runs wiri-shell, the status bar. `on` starts it, and Wiri
   restarts it with backoff if it crashes and stops it on exit or on a reload that turns it off.
   `replace-taskbar`, `bar { position; height; left; center; right }`, `clock { format }` and
