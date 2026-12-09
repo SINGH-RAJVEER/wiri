@@ -14,11 +14,11 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
   <img alt="Platform: Windows x64 and ARM64" src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20ARM64-0078D4">
   <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-DEA584?logo=rust&logoColor=black">
-  <a href="https://github.com/jolionlands/wiri/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/jolionlands/wiri?color=8957e5"></a>
+  <a href="https://github.com/jolionlands/wiri/releases/latest"><img alt="Latest upstream release" src="https://img.shields.io/github/v/release/jolionlands/wiri?color=8957e5"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jolionlands/wiri/releases/latest"><img alt="Download wiri for Windows (x64 and ARM64)" src="https://img.shields.io/badge/Download-Windows%20x64%20%7C%20ARM64-2ea44f?style=for-the-badge&logo=windows11&logoColor=white"></a>
+  <a href="https://github.com/SINGH-RAJVEER/wiri/releases"><img alt="Download the Windows x64 installer" src="https://img.shields.io/badge/Download-Windows%20x64%20installer-2ea44f?style=for-the-badge&logo=windows11&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 
 ## Status
 
-Download prebuilt binaries for x86_64 and ARM64 Windows from the [latest release](https://github.com/jolionlands/wiri/releases/latest). The measurements below come from one x64 laptop, and multi-monitor, mixed-DPI and ARM64 testing on real hardware are still in progress.
+Portable builds for x64 and ARM64 Windows are available from the [upstream releases](https://github.com/jolionlands/wiri/releases/latest). The measurements below come from one x64 laptop. Multi-monitor, mixed-DPI and ARM64 testing on real hardware are still in progress.
 
 ## Why wiri
 
@@ -73,7 +73,7 @@ A native settings app (no web runtime) edits the same `config.kdl`, keeps your c
 
 ## Quick start
 
-**Download** the `WiriSetup` EXE for your machine (`x64` for most PCs, `arm64` for Windows on Arm). Setup adds **Wiri Settings** to Start and enables Wiri at your next sign-in. A portable ZIP and SHA-256 checksums are also available. Windows SmartScreen may prompt because the builds are unsigned. [Wiri releases](https://github.com/jolionlands/wiri/releases)
+**Download** the Windows x64 `WiriSetup` EXE and choose **Wiri and wiri-shell** to install the status bar and launcher. Setup adds **Wiri Settings** to Start and enables Wiri at your next sign-in. The installer is unsigned and comes with a SHA-256 checksum. [Windows installers](https://github.com/SINGH-RAJVEER/wiri/releases)
 
 **Build from source:** you need [Rust](https://rustup.rs) and Git. In PowerShell:
 
