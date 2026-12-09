@@ -61,13 +61,48 @@ impl ConfigPath {
             .open(&self.path)
         {
             Ok(mut file) => {
-                file.write_all(super::DEFAULT_CONFIG.as_bytes())?;
+                file.write_all(default_config_text(shell_installed()).as_bytes())?;
                 Ok(true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e),
         }
     }
+}
+
+/// Whether `wiri-shell.exe` sits next to the running `wiri.exe` (the installer puts it there
+/// unless "Wiri only" was chosen).
+fn shell_installed() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(crate::window::SHELL_COMPANION_EXE)))
+        .is_some_and(|path| path.is_file())
+}
+
+/// The bundled default config, with the shell turned off when it is not installed, so a
+/// "Wiri only" install never reports a missing status bar.
+fn default_config_text(shell_installed: bool) -> std::borrow::Cow<'static, str> {
+    let text = super::DEFAULT_CONFIG;
+    if shell_installed {
+        return text.into();
+    }
+    // The `on` flag on the line after `shell {`.
+    let Some(section) = text.find("\nshell {") else {
+        return text.into();
+    };
+    let after = section + "\nshell {".len();
+    let line_start = after + text[after..].find('\n').map_or(0, |i| i + 1);
+    let line_end = line_start + text[line_start..].find(['\r', '\n']).unwrap_or(0);
+    if text[line_start..line_end].trim() != "on" {
+        return text.into();
+    }
+    let indent = &text[line_start..line_start + text[line_start..].find("on").unwrap_or(0)];
+    format!(
+        "{}{indent}off                   // wiri-shell.exe is not installed; `on` once it is{}",
+        &text[..line_start],
+        &text[line_end..]
+    )
+    .into()
 }
 
 #[cfg(test)]
@@ -98,6 +133,22 @@ mod tests {
             PathBuf::from("profile").join("wiri/config.kdl")
         );
     }
+    #[test]
+    fn default_config_turns_the_shell_off_when_it_is_not_installed() {
+        assert_eq!(default_config_text(true), crate::config::DEFAULT_CONFIG);
+        let without = default_config_text(false);
+        assert_ne!(without, crate::config::DEFAULT_CONFIG);
+        let shell = crate::config::parse_kdl_config(&without).expect("still parses").shell;
+        assert!(!shell.on, "the shell stays off without wiri-shell.exe");
+        let with = crate::config::parse_kdl_config(crate::config::DEFAULT_CONFIG).unwrap();
+        assert!(with.shell.on);
+        // Only that one line changes.
+        assert_eq!(
+            without.lines().count(),
+            crate::config::DEFAULT_CONFIG.lines().count()
+        );
+    }
+
     #[test]
     fn explicit_missing_file_is_never_created() {
         let missing = ConfigPath {

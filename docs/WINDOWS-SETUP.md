@@ -5,6 +5,18 @@ Wiri installs for the current user at `%LOCALAPPDATA%\Programs\Wiri`. Open
 to start window management. Setup and repair do not start the daemon or enable
 Start with Windows. No administrator rights or additional UI runtime are required.
 
+Setup asks what to install:
+
+- **Wiri and wiri-shell** (the default): the window manager plus `wiri-shell.exe`, the
+  status bar with its volume, network, Bluetooth, battery and media panels and notification
+  pop-ups (`shell { }` in the configuration).
+- **Wiri only**: the window manager, CLI and Settings. A configuration Wiri creates for you
+  then has the shell turned off. An existing configuration that turns it on says once per
+  start that the bar was not found; set `shell { off }`.
+
+Unattended: `/TYPE=full` or `/TYPE=wm`. Running setup again with the other choice adds the
+shell, or removes the `wiri-shell.exe` setup installed (a different file there is left alone).
+
 Configuration stays at its existing location (normally `%APPDATA%\wiri`), and
 logs stay under `%LOCALAPPDATA%\wiri`. Setup never recursively removes either
 location. The bundled default configuration is an example under the application
@@ -41,12 +53,15 @@ changes instead of overwriting them.
 
 ## Build
 
-Build the three release binaries for a single target, then package them:
+Build the release binaries for a single target (wiri-shell is its own Cargo workspace under
+`shell/`), then package them:
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'C:\path\to\target'
 cargo build --release --target aarch64-pc-windows-msvc --bins -j2
+cargo build --release --target aarch64-pc-windows-msvc -j2 --manifest-path shell/Cargo.toml -p wiri-shell
 .\scripts\package-windows.ps1 -Bin "$env:CARGO_TARGET_DIR\aarch64-pc-windows-msvc\release" `
+  -ShellBin "$env:CARGO_TARGET_DIR\aarch64-pc-windows-msvc\release" `
   -Out .\.scratch\packages -Target aarch64-pc-windows-msvc -Version 0.2.0 `
   -BuildCommit (git rev-parse HEAD) -Compiler 'C:\path\to\Inno Setup\ISCC.exe'
 ```
@@ -73,7 +88,8 @@ The qualified compiler's download/signature evidence is recorded in
 .\scripts\ci\test-windows-setup.ps1 -Compiler 'C:\path\to\Inno Setup\ISCC.exe'
 ```
 
-This creates deliberately non-runnable PE fixtures. It builds and runs a distinct
+This creates deliberately non-runnable PE fixtures for this machine's architecture (and
+builds, without installing, a package for the other one). It builds and runs a distinct
 fixture installer with a unique Installed Apps ID, Start Menu group and HKCU
 `Software\Wiri\InstallerFixtures\<id>` registry subtree. The fixture compiler
 binds all migration, recovery and application paths to a newly owned marker

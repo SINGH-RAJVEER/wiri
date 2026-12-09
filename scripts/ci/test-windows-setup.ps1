@@ -8,6 +8,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $packager = Join-Path $repo 'scripts\package-windows.ps1'
+# Install a package for this machine's architecture; build the other one to check it packages.
+if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+    $machine = 0xAA64; $triple = 'aarch64-pc-windows-msvc'; $otherMachine = 0x8664; $otherTriple = 'x86_64-pc-windows-msvc'
+} else {
+    $machine = 0x8664; $triple = 'x86_64-pc-windows-msvc'; $otherMachine = 0xAA64; $otherTriple = 'aarch64-pc-windows-msvc'
+}
 
 function Assert([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -91,8 +97,8 @@ try {
     $app = Join-Path $root ('Programs\Wiri caf' + [char]0xe9 + ' ' + $unicode)
     $data = Join-Path $root 'Roaming\wiri'
     foreach ($dir in @($bin, $legacy, $data)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) 0xAA64 2 }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { New-PeFixture (Join-Path $legacy $name) 0xAA64 1 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) $machine 2 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { New-PeFixture (Join-Path $legacy $name) $machine 1 }
     $legacyDaemonHash = Hash (Join-Path $legacy 'wiri.exe')
     $legacyCtlHash = Hash (Join-Path $legacy 'wiri-ctl.exe')
     $config = Join-Path $data 'config.kdl'
@@ -108,14 +114,14 @@ try {
     $key.SetValue('OtherApp', '"C:\Keep\other.exe" --unchanged', [Microsoft.Win32.RegistryValueKind]::String)
     $key.Close(); $key = $null
 
-    $packageArgs = @{ Bin = $bin; Out = $out; Version = '0.2.0'; BuildCommit = '1234567890abcdef'; Target = 'aarch64-pc-windows-msvc'; Compiler = $Compiler; FixtureRoot = $root; FixtureId = $id; FixtureLegacyBin = $legacy }
+    $packageArgs = @{ Bin = $bin; Out = $out; Version = '0.2.0'; BuildCommit = '1234567890abcdef'; Target = $triple; Compiler = $Compiler; FixtureRoot = $root; FixtureId = $id; FixtureLegacyBin = $legacy }
     $package = & $packager @packageArgs
     Assert (Test-Path -LiteralPath $package.Setup -PathType Leaf) 'Package did not create a real setup executable.'
     Assert ((Get-Item -LiteralPath $package.Setup).Length -gt 100000) 'Setup is not a complete installer.'
     $manifest = Get-Content -LiteralPath $package.Manifest -Raw | ConvertFrom-Json
     Assert ($manifest.version -ceq '0.2.0') 'Wrong product version.'
     Assert ($manifest.build_commit -ceq '1234567890abcdef') 'Missing source identity.'
-    Assert ($manifest.target -ceq 'aarch64-pc-windows-msvc') 'Wrong target identity.'
+    Assert ($manifest.target -ceq $triple) 'Wrong target identity.'
     Assert (@($manifest.files | Where-Object { $_.name -like '*.exe' }).Count -eq 4) 'Setup must contain daemon, CLI, settings and shell.'
     Assert ((Get-Content -LiteralPath $package.Sha256 -Raw).StartsWith((Hash $package.Setup))) 'Setup checksum mismatch.'
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) {
@@ -123,12 +129,12 @@ try {
     }
     $upgradeBin = Join-Path $root 'upgrade binaries'
     New-Item -ItemType Directory -Path $upgradeBin | Out-Null
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $upgradeBin $name) 0xAA64 4 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $upgradeBin $name) $machine 4 }
     $upgradeArgs = $packageArgs.Clone(); $upgradeArgs.Bin = $upgradeBin; $upgradeArgs.Version = '0.2.1'; $upgradeArgs.BuildCommit = 'fedcba0987654321'
     $upgrade = & $packager @upgradeArgs
     $sameVersionBin = Join-Path $root 'same version new commit binaries'
     New-Item -ItemType Directory -Path $sameVersionBin | Out-Null
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $sameVersionBin $name) 0xAA64 3 }
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $sameVersionBin $name) $machine 3 }
     $sameVersionArgs = $packageArgs.Clone(); $sameVersionArgs.Bin = $sameVersionBin; $sameVersionArgs.BuildCommit = 'abcdef1234567890'
     $sameVersion = & $packager @sameVersionArgs
 
@@ -301,15 +307,31 @@ try {
     Assert ($key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::String) 'Uninstall changed REG_SZ PATH kind.'
     $key.Close(); $key = $null
 
-    # The same source builds an x64 package and rejects mixed component architectures.
+    # "Wiri only" leaves the shell out; deselecting it later removes only a copy setup owns.
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=wm') (Join-Path $root 'wm-only.log')
+    Assert ((Hash (Join-Path $app 'wiri.exe')) -ceq (Hash (Join-Path $bin 'wiri.exe'))) 'Wiri-only install lacks the daemon.'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $app 'wiri-shell.exe'))) 'Wiri-only install wrote the shell.'
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=full') (Join-Path $root 'add-shell.log')
+    Assert ((Hash (Join-Path $app 'wiri-shell.exe')) -ceq (Hash (Join-Path $bin 'wiri-shell.exe'))) 'Selecting the shell later did not install it.'
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=wm') (Join-Path $root 'remove-shell.log')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $app 'wiri-shell.exe'))) 'Deselecting the shell left the owned copy.'
+    Assert ((Hash (Join-Path $app 'wiri.exe')) -ceq (Hash (Join-Path $bin 'wiri.exe'))) 'Deselecting the shell touched the daemon.'
+    [IO.File]::WriteAllText((Join-Path $app 'wiri-shell.exe'), 'user-built shell')
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=wm') (Join-Path $root 'keep-foreign-shell.log')
+    Assert ([IO.File]::ReadAllText((Join-Path $app 'wiri-shell.exe')) -ceq 'user-built shell') 'Wiri-only setup touched an unknown wiri-shell.exe.'
+    Remove-Item -LiteralPath (Join-Path $app 'wiri-shell.exe')
+    Run-Setup $uninstaller @() (Join-Path $root 'wm-only-uninstall.log')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $app 'wiri.exe'))) 'Wiri-only uninstall left the daemon.'
+
+    # The same source builds a package for the other architecture and rejects mixed component architectures.
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { Copy-Item -LiteralPath (Join-Path $recovery ('legacy\' + $name)) -Destination (Join-Path $legacy $name) }
-    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) 0x8664 3 }
-    $x64Args = $packageArgs.Clone(); $x64Args.Target = 'x86_64-pc-windows-msvc'
+    foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) $otherMachine 3 }
+    $x64Args = $packageArgs.Clone(); $x64Args.Target = $otherTriple
     $x64 = & $packager @x64Args
-    Assert (Test-Path -LiteralPath $x64.Setup) 'x64 package build failed.'
-    New-PeFixture (Join-Path $bin 'wiri-settings.exe') 0xAA64 3
+    Assert (Test-Path -LiteralPath $x64.Setup) 'Other-architecture package build failed.'
+    New-PeFixture (Join-Path $bin 'wiri-settings.exe') $machine 3
     Assert-Throws { & $packager @x64Args } 'PE machine'
-    $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('ARM64 package', 'x64 package', 'mixed-PE rejection', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
+    $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('host-architecture package', 'other-architecture package', 'mixed-PE rejection', 'Wiri-only install, adding and removing the shell, unknown shell preserved', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
 } finally {
     if ($key) { $key.Close() }
     if (Get-Variable uninstaller -ErrorAction SilentlyContinue) {
