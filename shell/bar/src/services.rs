@@ -39,6 +39,7 @@ use wiri_shell_core::providers::power::Power;
 use wiri_shell_core::providers::{Commander, Provider, Service};
 
 use crate::banner_guard::BannerSlot;
+use crate::caffeine::Caffeine;
 use crate::osd;
 use crate::panel::{self, PanelKind};
 use crate::popups;
@@ -218,6 +219,7 @@ impl Needs {
 /// with `cx.global::<Services>()`.
 pub struct Services {
     pub power: Entity<Feed<Power>>,
+    pub caffeine: Entity<Caffeine>,
     pub audio: Entity<Feed<Audio>>,
     pub network: Entity<Feed<Network>>,
     pub bluetooth: Entity<Feed<Bluetooth>>,
@@ -265,6 +267,7 @@ impl Services {
 pub fn init(cx: &mut App, store: &Entity<Store>, banners: BannerSlot) {
     let services = Services {
         power: cx.new(|_| Feed::new()),
+        caffeine: cx.new(|_| Caffeine::default()),
         audio: cx.new(|_| Feed::new()),
         network: cx.new(|_| Feed::new()),
         bluetooth: cx.new(|_| Feed::new()),
@@ -330,6 +333,7 @@ fn sync(cx: &mut App) {
 fn clone_handles(s: &Services) -> Services {
     Services {
         power: s.power.clone(),
+        caffeine: s.caffeine.clone(),
         audio: s.audio.clone(),
         network: s.network.clone(),
         bluetooth: s.bluetooth.clone(),

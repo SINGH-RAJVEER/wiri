@@ -1,15 +1,16 @@
 //! The battery module (icon and percent on the bar) and its panel (display
-//! brightness, charge, a level bar, charging state, time left, energy saver).
+//! brightness, charge, a level bar, charging state, time left, energy saver and Caffeine).
 //! Data: the power provider's [`PowerState`], and the brightness provider's
 //! [`BrightnessState`] for the sliders (the panel keeps that provider running
 //! while it is open). Hidden when there is no battery.
 
-use gpui::{div, prelude::*, AnyElement, App, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, AnyElement, App, FontWeight, SharedString};
 use wiri_shell_core::providers::brightness::{BrightnessCommand, BrightnessState};
 use wiri_shell_core::providers::power::{Battery, PowerState};
 
 use super::{level_bar, row};
-use crate::components::{slider, Controls};
+use crate::caffeine::{Action, Caffeine, Status};
+use crate::components::{control, slider, ControlCounter, Controls};
 use crate::icons;
 use crate::services::Services;
 use crate::theme::Theme;
@@ -37,14 +38,13 @@ pub fn module(theme: &Theme, state: &PowerState) -> Option<AnyElement> {
 fn brightness_rows(
     theme: &Theme,
     brightness: &BrightnessState,
-    controls: &mut Controls,
+    controls: &mut ControlCounter<'_>,
     cx: &App,
 ) -> Option<AnyElement> {
     if brightness.displays.is_empty() {
         return None;
     }
     let named = brightness.displays.len() > 1;
-    let mut ids = controls.counter();
     let mut rows = div().flex().flex_col().gap(theme.space_sm);
     for (i, display) in brightness.displays.iter().enumerate() {
         let id = display.id.clone();
@@ -70,7 +70,7 @@ fn brightness_rows(
                     .child(slider(
                         theme,
                         ("brightness", i),
-                        &ids.next(cx),
+                        &controls.next(cx),
                         display.percent,
                         false,
                         move |percent, cx| {
@@ -98,7 +98,8 @@ pub fn panel_body(
     let Some(battery) = &state.battery else {
         return div().into_any_element();
     };
-    let sliders = brightness.and_then(|b| brightness_rows(theme, b, controls, cx));
+    let mut controls = controls.counter();
+    let sliders = brightness.and_then(|b| brightness_rows(theme, b, &mut controls, cx));
     let headline = div()
         .flex()
         .flex_row()
@@ -147,7 +148,104 @@ pub fn panel_body(
         })
         .child(if state.saver { "On" } else { "Off" });
     body.child(row(theme, "Energy saver", saver))
+        .child(div().h(px(1.)).bg(theme.panel_border))
+        .child(caffeine_controls(theme, &mut controls, cx))
         .into_any_element()
+}
+
+fn caffeine_controls(
+    theme: &Theme,
+    controls: &mut ControlCounter<'_>,
+    cx: &App,
+) -> impl IntoElement {
+    let caffeine = cx.global::<Services>().caffeine.read(cx);
+    let status = caffeine.status();
+    let minutes = caffeine.minutes();
+    let label: SharedString = match status {
+        Status::Off => "Off".into(),
+        Status::Indefinite => "Until turned off".into(),
+        Status::Countdown(seconds) => {
+            format!("{:02}:{:02} left", seconds / 60, seconds % 60).into()
+        }
+        Status::Unavailable => "Could not prevent sleep".into(),
+    };
+    let timer_label = if matches!(status, Status::Countdown(_)) {
+        "Restart timer"
+    } else {
+        "Start timer"
+    };
+    let mut button = |id, label, action, enabled| {
+        control(theme, id, &controls.next(cx))
+            .bg(theme.level_track)
+            .text_size(theme.text_size_small)
+            .child(label)
+            .when_else(
+                enabled,
+                |button| {
+                    button.on_click(move |_, _, cx| {
+                        let caffeine = cx.global::<Services>().caffeine.clone();
+                        caffeine.update(cx, |caffeine, cx| caffeine.apply(action, cx));
+                    })
+                },
+                |button| button.text_color(theme.fg_dim).cursor_default(),
+            )
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme.space_md)
+        .child(row(theme, "Caffeine", label))
+        .child(
+            div()
+                .text_size(theme.text_size_small)
+                .text_color(theme.fg_muted)
+                .child("Keeps the PC and display awake."),
+        )
+        .child(row(
+            theme,
+            "Timer duration",
+            div()
+                .flex()
+                .items_center()
+                .gap(theme.space_sm)
+                .child(button(
+                    "caffeine-shorter",
+                    "−5",
+                    Action::AdjustMinutes(-5),
+                    minutes > Caffeine::MIN_MINUTES,
+                ))
+                .child(SharedString::from(format!("{minutes} min")))
+                .child(button(
+                    "caffeine-longer",
+                    "+5",
+                    Action::AdjustMinutes(5),
+                    minutes < Caffeine::MAX_MINUTES,
+                )),
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(theme.space_sm)
+                .child(button(
+                    "caffeine-off",
+                    "Turn off",
+                    Action::Off,
+                    !matches!(status, Status::Off),
+                ))
+                .child(button(
+                    "caffeine-timer",
+                    timer_label,
+                    Action::StartTimer,
+                    true,
+                ))
+                .child(button(
+                    "caffeine-on",
+                    "Keep awake",
+                    Action::Indefinite,
+                    true,
+                )),
+        )
 }
 
 /// Charging, plugged in (on AC, not charging: full or held at a limit), or

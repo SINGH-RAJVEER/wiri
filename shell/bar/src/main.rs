@@ -4,6 +4,7 @@
 mod appbar;
 mod banner_guard;
 mod bars;
+mod caffeine;
 mod clock;
 mod components;
 mod icons;
