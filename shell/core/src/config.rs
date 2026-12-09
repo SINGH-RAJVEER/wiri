@@ -12,9 +12,9 @@
 //!   "on": true,
 //!   "replace_taskbar": false,
 //!   "bar": {"position": "top", "height": 32, "autohide": true,
-//!           "left": ["workspaces"], "center": ["title"],
-//!           "right": ["media", "network", "bluetooth", "volume", "battery", "clock"]},
-//!   "clock": {"format": "%H:%M"},
+//!           "left": ["workspaces"], "center": ["clock"],
+//!           "right": ["media", "network", "bluetooth", "volume", "battery", "power"]},
+//!   "clock": {"format": "%a %d %b %H:%M"},
 //!   "osd": {"volume": false, "brightness": false},
 //!   "notifications": {"on": true, "replace_windows": true}
 //! }}}
@@ -77,14 +77,14 @@ impl Default for BarConfig {
             height: 32,
             autohide: true,
             left: vec![Module::Workspaces],
-            center: vec![Module::Title],
+            center: vec![Module::Clock],
             right: vec![
                 Module::Media,
                 Module::Network,
                 Module::Bluetooth,
                 Module::Volume,
                 Module::Battery,
-                Module::Clock,
+                Module::Power,
             ],
         }
     }
@@ -108,6 +108,8 @@ pub enum Module {
     Media,
     // M3; accepted now so configs written today keep working.
     Tray,
+    /// A button whose menu locks, sleeps, signs out, restarts or shuts down.
+    Power,
     #[serde(other)]
     Unknown,
 }
@@ -131,6 +133,7 @@ impl Module {
         "battery",
         "media",
         "tray",
+        "power",
     ];
 }
 
@@ -143,7 +146,9 @@ pub struct ClockConfig {
 
 impl Default for ClockConfig {
     fn default() -> Self {
-        Self { format: "%H:%M".into() }
+        Self {
+            format: "%a %d %b %H:%M".into(),
+        }
     }
 }
 

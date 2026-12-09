@@ -164,6 +164,7 @@ impl ProviderKind {
             | Module::KeyboardLayout
             | Module::Clock
             | Module::Tray
+            | Module::Power
             | Module::Unknown => None,
         }
     }

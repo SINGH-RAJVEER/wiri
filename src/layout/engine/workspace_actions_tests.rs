@@ -1050,6 +1050,127 @@ fn assert_tile_at(engine: &TilingEngine, id: isize, output: OutputId, key: i32) 
     assert!(!engine.floating_windows.contains(&window));
 }
 
+fn unnamed(columns: &[&[isize]]) -> Workspace {
+    let mut workspace = Workspace::new();
+    workspace.columns = columns.iter().map(|windows| column(windows)).collect();
+    workspace
+}
+
+#[test]
+fn closing_the_last_window_of_the_workspace_in_view_shows_the_one_below() {
+    let mut engine = TilingEngine::new(LayoutConfig::default());
+    let output = install_monitor(
+        &mut engine,
+        "emptied",
+        0,
+        vec![
+            (1, unnamed(&[&[100]])),
+            (2, unnamed(&[&[200]])),
+            (3, unnamed(&[&[300]])),
+        ],
+        2,
+        200,
+    );
+    let backend = BackendHandle::default_for_test();
+    engine.remove_window(WindowId::new(200), &backend);
+    let monitor = engine.monitors.get(&output).unwrap();
+    assert_eq!(
+        monitor.active_workspace, 3,
+        "the workspace below took its place"
+    );
+    assert!(
+        !monitor.workspaces.contains_key(&2),
+        "the emptied workspace is gone"
+    );
+    assert_trailing_empty(&engine, output);
+
+    // The last occupied workspace becomes the trailing empty one (no slide to another).
+    engine.remove_window(WindowId::new(300), &backend);
+    let monitor = engine.monitors.get(&output).unwrap();
+    let trailing = assert_trailing_empty(&engine, output);
+    assert_eq!((monitor.active_workspace, trailing), (3, 3));
+}
+
+#[test]
+fn closing_the_last_float_compacts_another_monitor_without_stealing_focus() {
+    let mut engine = TilingEngine::new(LayoutConfig::default());
+    let focused = install_monitor(
+        &mut engine,
+        "left",
+        0,
+        vec![(1, unnamed(&[&[100]]))],
+        1,
+        100,
+    );
+    let other = install_monitor(
+        &mut engine,
+        "right",
+        1280,
+        vec![(1, unnamed(&[])), (2, unnamed(&[&[300]]))],
+        1,
+        0,
+    );
+    let floating = WindowId::new(200);
+    engine.register_float(floating, other, 1, Rect::new(1400, 50, 400, 450));
+    engine.monitors.set_focused(focused);
+
+    engine.handle_window_destroyed(floating, &BackendHandle::default_for_test());
+
+    assert_eq!(engine.monitors.focused_id(), Some(focused));
+    let monitor = engine.monitors.get(&other).unwrap();
+    assert_eq!(monitor.active_workspace, 2);
+    assert!(!monitor.workspaces.contains_key(&1));
+    assert_trailing_empty(&engine, other);
+}
+
+#[test]
+fn moving_the_last_window_out_compacts_the_workspace_in_view() {
+    let mut engine = TilingEngine::new(LayoutConfig::default());
+    let output = install_monitor(
+        &mut engine,
+        "transfer",
+        0,
+        vec![
+            (1, unnamed(&[&[100]])),
+            (2, unnamed(&[&[200]])),
+            (3, unnamed(&[&[300]])),
+        ],
+        2,
+        200,
+    );
+    engine.move_window_to_workspace(1, &BackendHandle::default_for_test());
+
+    let monitor = engine.monitors.get(&output).unwrap();
+    assert_eq!(monitor.active_workspace, 3);
+    assert!(!monitor.workspaces.contains_key(&2));
+    assert_tile_at(&engine, 200, output, 1);
+    assert_trailing_empty(&engine, output);
+}
+
+#[test]
+fn an_emptied_workspace_stays_when_something_still_keeps_it() {
+    let mut engine = TilingEngine::new(LayoutConfig::default());
+    let output = install_monitor(
+        &mut engine,
+        "kept",
+        0,
+        vec![
+            (1, unnamed(&[&[100]])),
+            (2, workspace("named", &[&[200]])),
+            (3, unnamed(&[&[300]])),
+        ],
+        2,
+        200,
+    );
+    // A named workspace is the user's: it stays in view, empty.
+    assert_eq!(engine.workspace_after_emptied(output, 2), None);
+    let backend = BackendHandle::default_for_test();
+    engine.remove_window(WindowId::new(200), &backend);
+    assert_eq!(engine.monitors.get(&output).unwrap().active_workspace, 2);
+    // A workspace that is not in view is never switched to from here.
+    assert_eq!(engine.workspace_after_emptied(output, 3), None);
+}
+
 fn assert_trailing_empty(engine: &TilingEngine, output: OutputId) -> i32 {
     let monitor = engine.monitors.get(&output).unwrap();
     let ids = monitor.workspace_ids();
@@ -2336,7 +2457,7 @@ fn minimized_only_unnamed_inactive_workspace_survives_maintenance_and_reorder() 
 }
 
 #[test]
-fn empty_middle_active_workspace_survives_until_left() {
+fn moving_a_column_out_removes_its_empty_middle_workspace() {
     let (mut engine, backend, output) = ordered_fixture();
     let trailing = assert_trailing_empty(&engine, output);
     let identity = engine.monitors.get(&output).unwrap().workspaces[&7].ipc_id;
@@ -2344,36 +2465,8 @@ fn empty_middle_active_workspace_survives_until_left() {
     engine.unset_workspace_name(None, &backend);
     engine.move_column_to_workspace_ref(WorkspaceRef::Name("last".to_string()), false, &backend);
 
-    for _ in 0..2 {
-        engine.maintain_empty_workspace(output);
-        let monitor = engine.monitors.get(&output).unwrap();
-        assert_eq!(monitor.workspace_ids(), vec![40, 7, 25, trailing]);
-        assert_eq!(monitor.workspaces[&7].ipc_id, identity);
-        assert!(monitor.workspaces[&7].columns.is_empty());
-        assert_eq!(monitor.workspaces[&7].name, None);
-        assert_eq!(cursor(&engine, output), (7, None, None));
-        let empty: Vec<_> = monitor
-            .workspace_ids()
-            .into_iter()
-            .filter(|key| {
-                let workspace = &monitor.workspaces[key];
-                workspace.columns.is_empty() && workspace.name.is_none()
-            })
-            .collect();
-        assert_eq!(empty, vec![7, trailing]);
-    }
-    let snapshot = engine.ipc_snapshot();
-    let active = snapshot
-        .workspaces
-        .iter()
-        .find(|workspace| workspace.id == identity)
-        .unwrap();
-    assert!(active.is_active && active.is_focused);
-    assert_eq!(active.active_window_id, None);
-
-    engine.switch_workspace(40, &backend);
-    engine.maintain_empty_workspace(output);
     let monitor = engine.monitors.get(&output).unwrap();
+    assert_eq!(monitor.active_workspace, 25);
     assert!(!monitor.workspaces.contains_key(&7));
     assert_eq!(monitor.workspace_ids(), vec![40, 25, trailing]);
     assert_eq!(assert_trailing_empty(&engine, output), trailing);

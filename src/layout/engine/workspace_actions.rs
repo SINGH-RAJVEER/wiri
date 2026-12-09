@@ -343,7 +343,7 @@ impl TilingEngine {
             self.reveal_focused_column(destination.0);
         }
         self.finish_workspace_transfer(
-            source.0,
+            source,
             destination,
             &[window],
             (activate && globally_active).then_some(window),
@@ -461,7 +461,7 @@ impl TilingEngine {
             None => self.insert_workspace_column(destination.0, destination.1, column),
         }
         self.finish_workspace_transfer(
-            source.0,
+            (source.0, source.1),
             destination,
             &windows,
             selected.filter(|_| focus),
@@ -657,20 +657,23 @@ impl TilingEngine {
 
     pub(super) fn finish_workspace_transfer(
         &mut self,
-        source: OutputId,
+        source: (OutputId, i32),
         destination: (OutputId, i32),
         windows: &[WindowId],
         focus: Option<WindowId>,
         backend: &BackendHandle,
     ) {
         self.refresh_float_presets();
-        self.maintain_empty_workspace(source);
-        if source != destination.0 {
-            self.maintain_empty_workspace(destination.0);
-        }
         for window in windows {
             self.applied_state.remove(window);
             self.animating_rects.remove(window);
+        }
+        if focus.is_none() {
+            self.switch_from_emptied_workspace(source.0, source.1, backend);
+        }
+        self.maintain_empty_workspace(source.0);
+        if source.0 != destination.0 {
+            self.maintain_empty_workspace(destination.0);
         }
         if let Some(window) = focus {
             self.focus_action_window(window, backend);
@@ -686,8 +689,8 @@ impl TilingEngine {
                 self.note_hidden(*window);
             }
         }
-        self.apply_layout_for_monitor(source, backend);
-        if source != destination.0 {
+        self.apply_layout_for_monitor(source.0, backend);
+        if source.0 != destination.0 {
             self.apply_layout_for_monitor(destination.0, backend);
         }
     }

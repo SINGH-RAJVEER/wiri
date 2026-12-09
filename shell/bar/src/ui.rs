@@ -195,6 +195,12 @@ impl Modules<'_> {
                 let content = widgets::media::module(theme, state)?;
                 Some(self.button("media", content, PanelKind::Media, |b| b))
             }
+            Module::Power => Some(self.button(
+                "power",
+                widgets::power_menu::module(theme),
+                PanelKind::Power,
+                |b| b,
+            )),
             Module::Tray | Module::Unknown => {
                 log_unimplemented_once(module);
                 None
@@ -375,7 +381,8 @@ fn workspace_pill(
             tracing::debug!(id, "workspace pill clicked");
             commands.send(Command::FocusWorkspace { id });
         })
-        .child(ws.label());
+        // Numbers only: a workspace's name (`dev`) is wiri's, not the bar's.
+        .child(ws.idx.to_string());
     if kind == PillKind::Active {
         pill = pill.font_weight(FontWeight::SEMIBOLD);
     }

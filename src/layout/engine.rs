@@ -2131,20 +2131,15 @@ impl TilingEngine {
         self.act_on_open_rules(window_id, &rules, focus_before, at_startup, backend);
     }
 
-    /// Finish the native lifecycle for this HWND. A tile removal already updates
-    /// its output, and a floating window only needs its own output refreshed.
+    /// Finish the native lifecycle for this HWND.
     pub fn handle_window_destroyed(
         &mut self,
         window_id: WindowId,
         backend: &BackendHandle,
     ) -> bool {
         let managed = self.tiled_windows.contains_key(&window_id);
-        let float_output = self.float_location(window_id).map(|(output, _)| output);
         self.window_destroyed_transition(window_id);
         self.remove_window(window_id, backend);
-        if let Some(output) = float_output {
-            self.apply_layout_for_monitor(output, backend);
-        }
         managed
     }
 
@@ -2153,8 +2148,18 @@ impl TilingEngine {
         self.shared_scroll.remove(&window_id);
         self.rejected_scroll_regions.remove(&window_id);
         self.native_clips.remove(window_id);
+        // A window can close while parked on an inactive workspace.
+        let tile_location = self.locate_window(window_id);
+        let location = tile_location
+            .map(|(output, workspace, _)| (output, workspace))
+            .or_else(|| self.float_location(window_id))
+            .or_else(|| {
+                self.minimized
+                    .get(&window_id)
+                    .map(|home| (home.output, home.workspace))
+            });
         // Preserve a tabbed column's sizing before deleting its former owner.
-        if let Some((output, _, _)) = self.locate_window(window_id) {
+        if let Some((output, _, _)) = tile_location {
             self.sync_tabbed_sizing(output);
         }
         self.native_moves.remove(&window_id);
@@ -2203,24 +2208,20 @@ impl TilingEngine {
             self.os_foreground = None;
         }
 
-        if self.tiled_windows.remove(&window_id).is_some() {
-            // Look on every workspace, not just the active one: a window can
-            // close while it is parked on an inactive workspace.
-            let found_output = self
-                .locate_window(window_id)
-                .map(|(output_id, _, _)| output_id);
-            if let Some(output_id) = found_output {
+        let tiled = self.tiled_windows.remove(&window_id).is_some();
+        if let Some((output_id, workspace_id)) = location {
+            if tiled {
                 if let Some(monitor) = self.monitors.get_mut(&output_id) {
                     monitor.remove_window(window_id);
                 }
-                // Item 7: maintain trailing empty workspace
-                self.maintain_empty_workspace(output_id);
-                // The strip got shorter: bring the survivors (and the newly
-                // focused column) back into view instead of leaving them
-                // scrolled off to the left.
-                self.reveal_focused_column(output_id);
-                self.apply_layout_for_monitor(output_id, backend);
             }
+            self.switch_from_emptied_workspace(output_id, workspace_id, backend);
+            self.maintain_empty_workspace(output_id);
+            if tiled {
+                // The strip got shorter. Bring the newly focused column into view.
+                self.reveal_focused_column(output_id);
+            }
+            self.apply_layout_for_monitor(output_id, backend);
         }
         self.recent_window_removed(window_id, backend);
     }
@@ -2711,6 +2712,50 @@ impl TilingEngine {
             .max()
             .unwrap_or(0)
             + 64
+    }
+
+    fn switch_from_emptied_workspace(
+        &mut self,
+        output: OutputId,
+        workspace: i32,
+        backend: &BackendHandle,
+    ) {
+        if let Some(below) = self.workspace_after_emptied(output, workspace) {
+            if self.monitors.focused_id() == Some(output) {
+                self.switch_workspace(below, backend);
+            } else if let Some(monitor) = self.monitors.get_mut(&output) {
+                monitor.switch_workspace(below);
+            }
+        }
+    }
+
+    /// Find the next occupied workspace when the workspace in view becomes empty.
+    /// With nothing occupied below it, the emptied workspace becomes the trailing one.
+    fn workspace_after_emptied(&self, output: OutputId, workspace: i32) -> Option<i32> {
+        let monitor = self.monitors.get(&output)?;
+        if monitor.active_workspace != workspace {
+            return None;
+        }
+        let holds_something = |id: i32| {
+            monitor.workspaces.get(&id).is_some_and(|ws| {
+                ws.name.is_some() || ws.columns.iter().any(|column| !column.tiles.is_empty())
+            }) || self
+                .float_homes
+                .values()
+                .any(|home| home.output == output && home.workspace == id)
+                || self
+                    .minimized
+                    .values()
+                    .any(|home| home.output == output && home.workspace == id)
+        };
+        if holds_something(workspace) {
+            return None;
+        }
+        let ids = monitor.workspace_ids();
+        let position = ids.iter().position(|id| *id == workspace)?;
+        ids.into_iter()
+            .skip(position + 1)
+            .find(|&below| holds_something(below))
     }
 
     /// Find `window_id` on any monitor and workspace.
@@ -12384,8 +12429,9 @@ mod tests {
         engine.add_window(make_window(100, 0, 0), &BackendHandle::default_for_test());
         engine.move_window_to_workspace(1, &BackendHandle::default_for_test());
         engine.add_window(make_window(101, 0, 0), &BackendHandle::default_for_test());
+        engine.move_window_to_workspace(0, &BackendHandle::default_for_test());
+        engine.switch_workspace(0, &BackendHandle::default_for_test());
 
-        // Active workspace is 0 (after move_window_to_workspace returns).
         engine.enter_overview(&BackendHandle::default_for_test());
         engine.exit_overview(&BackendHandle::default_for_test());
 
@@ -12891,10 +12937,8 @@ mod tests {
         engine.move_window_to_workspace(1, &BackendHandle::default_for_test());
 
         let monitor = engine.monitors().get(&oid).unwrap();
-        // Active workspace should still be 0
-        assert_eq!(monitor.active_workspace, 0);
-        // Workspace 0 should now be empty
-        assert_eq!(monitor.workspace().unwrap().columns.len(), 0);
+        assert_eq!(monitor.active_workspace, 1);
+        assert!(!monitor.workspaces.contains_key(&0));
         // Workspace 1 should have the window
         let ws1 = monitor.workspaces.get(&1).unwrap();
         assert_eq!(ws1.columns.len(), 1);

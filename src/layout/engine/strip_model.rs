@@ -546,6 +546,13 @@ mod tests {
     #[test]
     fn workspace_transfer_keeps_width_request_and_source_focus() {
         let (mut engine, out, id, be) = one_window();
+        engine
+            .monitors
+            .get_mut(&out)
+            .unwrap()
+            .workspace_mut()
+            .unwrap()
+            .name = Some("source".into());
         engine.set_column_width_by(SizeChange::SetProportion(50_000), &be);
         engine.move_window_to_workspace(1, &be);
         let m = engine.monitors.get(&out).unwrap();

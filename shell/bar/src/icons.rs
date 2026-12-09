@@ -112,6 +112,11 @@ pub const WATCH: char = '\u{E916}';
 pub const DEVICES: char = '\u{E772}';
 /// A padlock (Lock): a secured Wi-Fi network.
 pub const LOCK: char = '\u{E72E}';
+/// The power menu: power button, sleep (moon), sign out, restart.
+pub const POWER: char = '\u{E7E8}';
+pub const SLEEP: char = '\u{E708}';
+pub const SIGN_OUT: char = '\u{F3B1}';
+pub const RESTART: char = '\u{E777}';
 /// A tick (CheckMark): the selected item of a list.
 pub const CHECK: char = '\u{E73E}';
 

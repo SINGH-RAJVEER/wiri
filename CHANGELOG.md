@@ -5,8 +5,13 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- The default bar no longer shows the keyboard layout. Add `keyboard-layout` to a bar zone
-  to show it.
+- The default bar is workspaces on the left, the date and time in the middle, and media,
+  network, Bluetooth, volume, battery and a new power menu (lock, sleep, sign out, restart,
+  shut down) on the right. The window title and keyboard layout are no longer shown by
+  default; add `title` or `keyboard-layout` to a zone to show them. Workspace pills show
+  numbers only.
+- When the last window closes or moves out of the workspace in view, the next occupied workspace
+  below it takes its place. Named workspaces and the optional empty workspace above the first are kept.
 - Wiri Settings has a Shell page: turn the status bar on or off, its position, height,
   auto-hide, clock format and modules, and which Windows pieces it replaces (taskbar, volume
   keys and pop-up, brightness pop-up, notification pop-ups and banners). `open-settings "shell"`

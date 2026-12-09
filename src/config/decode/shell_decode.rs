@@ -331,7 +331,7 @@ mod tests {
         assert!(config.osd.volume && config.osd.brightness);
         let config = shell("shell { osd { volume; brightness false; }; }");
         assert!(config.osd.volume && !config.osd.brightness);
-        assert_eq!(shell("shell { on; }").clock.format, "%H:%M");
+        assert_eq!(shell("shell { on; }").clock.format, "%a %d %b %H:%M");
     }
 
     #[test]

@@ -4298,8 +4298,8 @@ mod tests {
                 "on": true,
                 "replace_taskbar": false,
                 "bar": {"position": "bottom", "height": 28, "autohide": true,
-                        "left": ["workspaces"], "center": ["title"], "right": ["clock"]},
-                "clock": {"format": "%H:%M"},
+                        "left": ["workspaces"], "center": ["clock"], "right": ["clock"]},
+                "clock": {"format": "%a %d %b %H:%M"},
                 "osd": {"volume": true, "brightness": false},
                 "notifications": {"on": true, "replace_windows": true}
             }}})

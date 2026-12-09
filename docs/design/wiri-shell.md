@@ -40,8 +40,9 @@ COM + message loop, latest-snapshot channel, commands, wakers, timers); provider
 network, Bluetooth, media, brightness, power and notifications, each behind a Cargo feature, with a
 read-only live example each; banner suppression (`banners.rs`, per-app `ShowBanner`, state file,
 restore on exit and after a crash); the bar's service plumbing, panel window, OSD window, icon
-font and the battery module and panel. Defaults now: right zone `media network bluetooth volume
-battery clock` (`keyboard-layout` left out by default since 2026-12-09), `bar { autohide }` on, `notifications { on; replace-windows }`.
+font and the battery module and panel. The default bar has numbered workspaces on the left,
+the date and time in the center, and `media network bluetooth volume battery power` on the
+right. `bar { autohide }` and `notifications { on; replace-windows }` are enabled by default.
 
 Also done (2026-12-09): the volume (wheel steps, middle-click mute, device and per-app sliders),
 network, Bluetooth and media modules and panels; a shared keyboard-accessible slider, switch and
@@ -159,11 +160,11 @@ shell {
         position "top"
         height 32
         left   "workspaces"
-        center "title"
-        right  "tray" "media" "network" "bluetooth" "volume" "battery" "clock"
+        center "clock"
+        right  "media" "network" "bluetooth" "volume" "battery" "power"
     }
     osd { volume; brightness }      // replace the Windows OSD
-    clock { format "%H:%M" }
+    clock { format "%a %d %b %H:%M" }
 }
 ```
 

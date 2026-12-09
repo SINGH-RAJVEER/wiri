@@ -60,6 +60,7 @@ pub enum PanelKind {
     Network,
     Bluetooth,
     Media,
+    Power,
 }
 
 impl PanelKind {
@@ -71,6 +72,7 @@ impl PanelKind {
             PanelKind::Network => "Network",
             PanelKind::Bluetooth => "Bluetooth",
             PanelKind::Media => "Now playing",
+            PanelKind::Power => "Power",
         }
     }
 
@@ -82,6 +84,7 @@ impl PanelKind {
             PanelKind::Network => ("ms-settings:network", "Network & internet settings"),
             PanelKind::Bluetooth => ("ms-settings:bluetooth", "Bluetooth & devices settings"),
             PanelKind::Media => ("ms-settings:apps-volume", "App volume settings"),
+            PanelKind::Power => ("ms-settings:powersleep", "Power & sleep settings"),
         }
     }
 
@@ -133,6 +136,7 @@ impl PanelKind {
                 .read(cx)
                 .state()
                 .is_some_and(|s| s.now_playing.is_some()),
+            PanelKind::Power => true,
         }
     }
 
@@ -167,6 +171,7 @@ impl PanelKind {
             PanelKind::Network => vec![cx.observe(&network, |p, _, cx| on_change(p, cx))],
             PanelKind::Bluetooth => vec![cx.observe(&bluetooth, |p, _, cx| on_change(p, cx))],
             PanelKind::Media => vec![cx.observe(&media, |p, _, cx| on_change(p, cx))],
+            PanelKind::Power => Vec::new(),
         }
     }
 
@@ -196,6 +201,7 @@ impl PanelKind {
             PanelKind::Media => s.media.read(cx).state().map_or_else(empty, |state| {
                 widgets::media::panel_body(theme, state, controls, cx)
             }),
+            PanelKind::Power => widgets::power_menu::panel_body(theme, controls, cx),
         }
     }
 }

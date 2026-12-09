@@ -7,6 +7,7 @@ pub mod battery;
 pub mod bluetooth;
 pub mod media;
 pub mod network;
+pub mod power_menu;
 pub mod volume;
 
 use gpui::{div, prelude::*, relative, Div, Hsla};

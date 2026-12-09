@@ -527,7 +527,7 @@ impl TilingEngine {
         }
         self.insert_workspace_column_at(output, target_workspace, moved, column);
         self.finish_workspace_transfer(
-            output,
+            (output, source_workspace),
             (output, target_workspace),
             &windows,
             Some(window),

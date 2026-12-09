@@ -470,10 +470,10 @@ shell {
         height 32               // 16 to 128 logical pixels
         autohide                // reserve no space; show at the edge (default; `autohide false`)
         left "workspaces"
-        center "title"
-        right "media" "network" "bluetooth" "volume" "battery" "clock"
+        center "clock"
+        right "media" "network" "bluetooth" "volume" "battery" "power"
     }
-    clock { format "%H:%M"; }   // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
+    clock { format "%a %d %b %H:%M"; }   // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
     osd { volume; brightness; } // replace the Windows volume / brightness display
     notifications {
         on                      // show app notifications in the bar's own pop-ups (default)
@@ -496,9 +496,11 @@ Without a `shell` block the bar is off. The bundled config for new installs turn
 `replace-taskbar` commented out. Each option left out keeps the default shown above (`osd`
 options default to off). A bar zone lists its modules in order, and a zone with none is empty.
 The modules are `workspaces`, `title`, `media`, `network`, `bluetooth`, `volume`, `battery`,
-`keyboard-layout` and `clock`; `tray` is also accepted and will be shown in a later release.
-Click `network`, `bluetooth`, `volume`, `battery` or `media` for its panel, with a link to the
-matching Windows Settings page. Media, Bluetooth and battery hide themselves when there is
+`keyboard-layout`, `clock` and `power`; `tray` is also accepted and will be shown in a later
+release. Workspace pills show each workspace's number, the active one highlighted. Click
+`network`, `bluetooth`, `volume`, `battery` or `media` for its panel, with a link to the
+matching Windows Settings page; `power` opens a menu to lock, sleep, sign out, restart or shut
+down. Media, Bluetooth and battery hide themselves when there is
 nothing playing, no adapter or no battery. Each module's system watcher runs only while the
 module is configured. The Wi-Fi network list needs Windows' location access for desktop apps
 (Settings > Privacy & security > Location); without it the panel shows the connected network

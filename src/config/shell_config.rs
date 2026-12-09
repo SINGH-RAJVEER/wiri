@@ -81,14 +81,14 @@ impl Default for ShellBarConfig {
             height: 32,
             autohide: true,
             left: vec![ShellModule::Workspaces],
-            center: vec![ShellModule::Title],
+            center: vec![ShellModule::Clock],
             right: vec![
                 ShellModule::Media,
                 ShellModule::Network,
                 ShellModule::Bluetooth,
                 ShellModule::Volume,
                 ShellModule::Battery,
-                ShellModule::Clock,
+                ShellModule::Power,
             ],
         }
     }
@@ -108,6 +108,7 @@ pub enum ShellModule {
     Battery,
     Media,
     Tray,
+    Power,
 }
 
 /// Every module name wiri accepts in `left`/`center`/`right`, with its module.
@@ -125,6 +126,7 @@ const MODULES: &[(&str, ShellModule)] = &[
     ("battery", ShellModule::Battery),
     ("media", ShellModule::Media),
     ("tray", ShellModule::Tray),
+    ("power", ShellModule::Power),
 ];
 
 impl ShellModule {
@@ -160,7 +162,7 @@ pub struct ShellClockConfig {
 impl Default for ShellClockConfig {
     fn default() -> Self {
         Self {
-            format: "%H:%M".into(),
+            format: "%a %d %b %H:%M".into(),
         }
     }
 }

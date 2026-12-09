@@ -21,6 +21,8 @@ pub mod model;
 #[cfg(all(windows, feature = "provider-notifications"))]
 pub mod banners;
 #[cfg(windows)]
+pub mod power_actions;
+#[cfg(windows)]
 pub mod providers;
 #[cfg(windows)]
 pub mod taskbar;

@@ -179,15 +179,16 @@ shell {
         height 32             // 16 to 128 logical pixels
         // autohide false     // keep the bar shown and reserve its space
         // Modules: workspaces, title, media, network, bluetooth, volume, battery,
-        // keyboard-layout, clock. Click one for its panel. Media, Bluetooth and
-        // battery hide themselves when there is nothing to show. ("tray" is
-        // accepted and shown in a later release.)
+        // keyboard-layout, clock, power. Click one for its panel (power: lock,
+        // sleep, sign out, restart, shut down). Media, Bluetooth and battery
+        // hide themselves when there is nothing to show. ("tray" is accepted and
+        // shown in a later release.)
         left "workspaces"
-        center "title"
-        right "media" "network" "bluetooth" "volume" "battery" "clock"
+        center "clock"
+        right "media" "network" "bluetooth" "volume" "battery" "power"
     }
     clock {
-        format "%H:%M"        // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
+        format "%a %d %b %H:%M"   // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
     }
     // osd { volume; brightness }   // the bar's own volume/brightness pop-ups
     // notifications { replace-windows false }   // keep Windows' banners too
