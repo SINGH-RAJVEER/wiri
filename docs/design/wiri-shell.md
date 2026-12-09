@@ -41,7 +41,7 @@ network, Bluetooth, media, brightness, power and notifications, each behind a Ca
 read-only live example each; banner suppression (`banners.rs`, per-app `ShowBanner`, state file,
 restore on exit and after a crash); the bar's service plumbing, panel window, OSD window, icon
 font and the battery module and panel. Defaults now: right zone `media network bluetooth volume
-battery keyboard-layout clock`, `bar { autohide }` on, `notifications { on; replace-windows }`.
+battery clock` (`keyboard-layout` left out by default since 2026-12-09), `bar { autohide }` on, `notifications { on; replace-windows }`.
 
 Also done (2026-12-09): the volume (wheel steps, middle-click mute, device and per-app sliders),
 network, Bluetooth and media modules and panels; a shared keyboard-accessible slider, switch and

@@ -5,6 +5,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- The default bar no longer shows the keyboard layout. Add `keyboard-layout` to a bar zone
+  to show it.
 - Wiri Settings has a Shell page: turn the status bar on or off, its position, height,
   auto-hide, clock format and modules, and which Windows pieces it replaces (taskbar, volume
   keys and pop-up, brightness pop-up, notification pop-ups and banners). `open-settings "shell"`

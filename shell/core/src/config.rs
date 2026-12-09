@@ -13,7 +13,7 @@
 //!   "replace_taskbar": false,
 //!   "bar": {"position": "top", "height": 32, "autohide": true,
 //!           "left": ["workspaces"], "center": ["title"],
-//!           "right": ["media", "network", "bluetooth", "volume", "battery", "keyboard-layout", "clock"]},
+//!           "right": ["media", "network", "bluetooth", "volume", "battery", "clock"]},
 //!   "clock": {"format": "%H:%M"},
 //!   "osd": {"volume": false, "brightness": false},
 //!   "notifications": {"on": true, "replace_windows": true}
@@ -84,7 +84,6 @@ impl Default for BarConfig {
                 Module::Bluetooth,
                 Module::Volume,
                 Module::Battery,
-                Module::KeyboardLayout,
                 Module::Clock,
             ],
         }

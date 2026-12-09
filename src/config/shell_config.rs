@@ -88,7 +88,6 @@ impl Default for ShellBarConfig {
                 ShellModule::Bluetooth,
                 ShellModule::Volume,
                 ShellModule::Battery,
-                ShellModule::KeyboardLayout,
                 ShellModule::Clock,
             ],
         }

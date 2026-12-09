@@ -184,7 +184,7 @@ shell {
         // accepted and shown in a later release.)
         left "workspaces"
         center "title"
-        right "media" "network" "bluetooth" "volume" "battery" "keyboard-layout" "clock"
+        right "media" "network" "bluetooth" "volume" "battery" "clock"
     }
     clock {
         format "%H:%M"        // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%

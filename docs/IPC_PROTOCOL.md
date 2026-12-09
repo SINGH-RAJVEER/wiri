@@ -1246,7 +1246,7 @@ section says `on`) shows and how.  wiri parses and validates the KDL; the shell 
 file.  The shape is the contract in `shell/core/src/config.rs` (`ShellConfig`).
 
 ```json
-{"type":"shell_config_changed","data":{"config":{"on":true,"replace_taskbar":false,"bar":{"position":"top","height":32,"autohide":true,"left":["workspaces"],"center":["title"],"right":["media","network","bluetooth","volume","battery","keyboard-layout","clock"]},"clock":{"format":"%H:%M"},"osd":{"volume":false,"brightness":false},"notifications":{"on":true,"replace_windows":true}}}}
+{"type":"shell_config_changed","data":{"config":{"on":true,"replace_taskbar":false,"bar":{"position":"top","height":32,"autohide":true,"left":["workspaces"],"center":["title"],"right":["media","network","bluetooth","volume","battery","clock"]},"clock":{"format":"%H:%M"},"osd":{"volume":false,"brightness":false},"notifications":{"on":true,"replace_windows":true}}}}
 ```
 
 | Field | Type | Description |

@@ -471,7 +471,7 @@ shell {
         autohide                // reserve no space; show at the edge (default; `autohide false`)
         left "workspaces"
         center "title"
-        right "media" "network" "bluetooth" "volume" "battery" "keyboard-layout" "clock"
+        right "media" "network" "bluetooth" "volume" "battery" "clock"
     }
     clock { format "%H:%M"; }   // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
     osd { volume; brightness; } // replace the Windows volume / brightness display
