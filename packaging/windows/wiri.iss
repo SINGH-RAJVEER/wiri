@@ -60,12 +60,20 @@ OutputBaseFilename={#OutputBase}
 Compression=lzma2
 SolidCompression=yes
 
+[Types]
+Name: "full"; Description: "Wiri and wiri-shell (window manager, status bar, panels and notifications)"
+Name: "wm"; Description: "Wiri only (window manager)"
+
+[Components]
+Name: "wiri"; Description: "Wiri window manager, CLI and Settings"; Types: full wm; Flags: fixed
+Name: "shell"; Description: "wiri-shell: a status bar with volume, network, Bluetooth, battery and media panels and notification pop-ups, replacing the Windows taskbar UI"; Types: full
+
 [Files]
 ; Payload removal is hash-checked by CurUninstallStepChanged. Modified files survive.
 Source: "{#Stage}\payload\wiri.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\wiri-ctl.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\wiri-settings.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
-Source: "{#Stage}\payload\wiri-shell.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+Source: "{#Stage}\payload\wiri-shell.exe"; DestDir: "{app}"; Components: shell; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\README.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\LICENSE"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "{#Stage}\payload\WINDOWS-SETUP.md"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
@@ -91,6 +99,8 @@ var
   PathBefore, PathAfter, RunBefore, RunAfter: TRegistration;
   FirstPathBefore, FirstPathInstalled: TRegistration;
   PathOwned, PathChanged, RunChanged, Prepared, Completed: Boolean;
+  { Set when the shell is deselected over an installed, verified-owned wiri-shell.exe. }
+  ShellRemoveHash: String;
   RemovedDaemon, RemovedCtl: Boolean;
 
 function RegOpenKeyExW(hKey: LongWord; SubKey: String; Options, Access: LongWord;
@@ -344,6 +354,19 @@ begin
   if not MatchesHash(Dest, GetSHA256OfFile(Source)) then RaiseException('Backup verification failed: ' + Source);
 end;
 
+procedure RemoveOwnedFile(const FileName, Expected: String);
+var Attempt: Integer; LastError: LongInt;
+begin
+  ; { Explorer and security scanners can briefly hold a newly created shortcut. }
+  for Attempt := 1 to 20 do begin
+    if not MatchesHash(FileName, Expected) then Exit;
+    if DeleteFile(FileName) then Exit;
+    LastError := DLLGetLastError;
+    Sleep(100);
+  end;
+  RaiseException('Cannot remove ' + FileName + ': ' + SysErrorMessage(LastError) + '. Stop Wiri using Settings, then retry.');
+end;
+
 function InitializeSetup: Boolean;
 begin
   Result := True;
@@ -367,7 +390,7 @@ begin
     'CLI: one canonical application directory on the current user PATH.' + NewLine +
     'Migration: only SHA-256-verified older Wiri images are backed up and removed.' + NewLine +
     'Existing configuration, logs and user files remain in place.' + NewLine +
-    'Start with Windows: enabled on new installs. Repair and upgrades keep your choice.';
+    'Start with Windows: enabled on new installs. Repair and upgrades keep your choice.' + NewLine + NewLine + MemoTypeInfo + NewLine + MemoComponentsInfo;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -405,8 +428,16 @@ begin
         end;
       end;
     end;
+    ShellRemoveHash := '';
     for I := 0 to PayloadCount - 1 do begin
       Name := PayloadName(I); FileName := ExpandConstant('{app}\') + Name;
+      if (Name = 'wiri-shell.exe') and not WizardIsComponentSelected('shell') then begin
+        ; { Not installed this time, so never written. A copy this setup owns is removed once the
+          new receipt is written; anything else there is left alone. }
+        if IsRepair and MatchesHash(FileName, GetIniString('files', Name, '', Receipt)) then
+          ShellRemoveHash := GetIniString('files', Name, '', Receipt);
+        Continue;
+      end;
       if DirExists(FileName) then RaiseException('A directory occupies a package file: ' + FileName);
       if FileExists(FileName) then begin
         Hash := GetIniString('files', Name, '', PackageIni);
@@ -528,6 +559,7 @@ begin
     if not RegWriteDWordValue(HKCU, UninstallKey, 'NoModify', 0) then RaiseException('Cannot register Repair availability.');
     if not RegWriteStringValue(HKCU, UninstallKey, 'InstallReceipt', Receipt) then RaiseException('Cannot register the installation receipt.');
     if not RegWriteStringValue(HKCU, UninstallKey, 'RecoveryDirectory', RecoveryDir) then RaiseException('Cannot register the recovery directory.');
+    if ShellRemoveHash <> '' then RemoveOwnedFile(ExpandConstant('{app}\wiri-shell.exe'), ShellRemoveHash);
     RemoveLegacy('wiri.exe', '{#LegacyDaemonHash}', RemovedDaemon);
     RemoveLegacy('wiri-ctl.exe', '{#LegacyCtlHash}', RemovedCtl);
     PathChanged := not SameRegistration(PathBefore, PathAfter);
@@ -579,19 +611,6 @@ begin
       Start := I + 1;
     end;
   end;
-end;
-
-procedure RemoveOwnedFile(const FileName, Expected: String);
-var Attempt: Integer; LastError: LongInt;
-begin
-  ; { Explorer and security scanners can briefly hold a newly created shortcut. }
-  for Attempt := 1 to 20 do begin
-    if not MatchesHash(FileName, Expected) then Exit;
-    if DeleteFile(FileName) then Exit;
-    LastError := DLLGetLastError;
-    Sleep(100);
-  end;
-  RaiseException('Cannot remove ' + FileName + ': ' + SysErrorMessage(LastError) + '. Stop Wiri using Settings, then retry.');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

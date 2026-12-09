@@ -315,6 +315,22 @@ try {
     Assert ($key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::String) 'Uninstall changed REG_SZ PATH kind.'
     $key.Close(); $key = $null
 
+    # "Wiri only" leaves the shell out; deselecting it later removes only a copy setup owns.
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=wm') (Join-Path $root 'wm-only.log')
+    Assert ((Hash (Join-Path $app 'wiri.exe')) -ceq (Hash (Join-Path $bin 'wiri.exe'))) 'Wiri-only install lacks the daemon.'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $app 'wiri-shell.exe'))) 'Wiri-only install wrote the shell.'
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=full') (Join-Path $root 'add-shell.log')
+    Assert ((Hash (Join-Path $app 'wiri-shell.exe')) -ceq (Hash (Join-Path $bin 'wiri-shell.exe'))) 'Selecting the shell later did not install it.'
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=wm') (Join-Path $root 'remove-shell.log')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $app 'wiri-shell.exe'))) 'Deselecting the shell left the owned copy.'
+    Assert ((Hash (Join-Path $app 'wiri.exe')) -ceq (Hash (Join-Path $bin 'wiri.exe'))) 'Deselecting the shell touched the daemon.'
+    [IO.File]::WriteAllText((Join-Path $app 'wiri-shell.exe'), 'user-built shell')
+    Run-Setup $package.Setup ($setupArgs + '/TYPE=wm') (Join-Path $root 'keep-foreign-shell.log')
+    Assert ([IO.File]::ReadAllText((Join-Path $app 'wiri-shell.exe')) -ceq 'user-built shell') 'Wiri-only setup touched an unknown wiri-shell.exe.'
+    Remove-Item -LiteralPath (Join-Path $app 'wiri-shell.exe')
+    Run-Setup $uninstaller @() (Join-Path $root 'wm-only-uninstall.log')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $app 'wiri.exe'))) 'Wiri-only uninstall left the daemon.'
+
     # The same source builds the other architecture and rejects mixed component architectures.
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe')) { Copy-Item -LiteralPath (Join-Path $recovery ('legacy\' + $name)) -Destination (Join-Path $legacy $name) }
     foreach ($name in @('wiri.exe', 'wiri-ctl.exe', 'wiri-settings.exe', 'wiri-shell.exe')) { New-PeFixture (Join-Path $bin $name) $otherMachine 3 }
@@ -323,7 +339,7 @@ try {
     Assert (Test-Path -LiteralPath $otherPackage.Setup) 'Other architecture package build failed.'
     New-PeFixture (Join-Path $bin 'wiri-settings.exe') $nativeMachine 3
     Assert-Throws { & $packager @otherArgs } 'PE machine'
-    $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('ARM64 package', 'x64 package', 'mixed-PE rejection', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'startup enabled on install', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
+    $summary = [ordered]@{ fixture_id = $id; root = $root; passed = $true; scenarios = @('ARM64 package', 'x64 package', 'mixed-PE rejection', 'Wiri-only install, adding and removing the shell, unknown shell preserved', 'spaces/Unicode install', 'exact manifest hashes', 'legacy migration/backups', 'PATH REG_SZ/REG_EXPAND_SZ preservation', 'later PATH edit preserved on removal', 'startup enabled on install', 'disabled startup preservation', 'enabled startup migration', 'repair from retained installer', 'same-version/new-commit upgrade', '0.2.0 to 0.2.1 upgrade', 'raw Installed Apps byte/type backups', 'unknown legacy/destination/startup/shortcut/metadata refusal', 'second installation directory refused', 'modified payload refusal/preservation', 'uninstall preserves configuration/user files/backups'); production_registration_mutations = $false }
 } finally {
     if ($key) { $key.Close() }
     if (Get-Variable uninstaller -ErrorAction SilentlyContinue) {
