@@ -1638,6 +1638,7 @@
                       "properties": {
                         "position": { "enum": ["top", "bottom"] },
                         "height": { "type": "integer", "minimum": 16, "maximum": 128 },
+                        "autohide": { "type": "boolean" },
                         "left": { "type": "array", "items": { "type": "string" } },
                         "center": { "type": "array", "items": { "type": "string" } },
                         "right": { "type": "array", "items": { "type": "string" } }
@@ -1652,6 +1653,13 @@
                       "properties": {
                         "volume": { "type": "boolean" },
                         "brightness": { "type": "boolean" }
+                      }
+                    },
+                    "notifications": {
+                      "type": "object",
+                      "properties": {
+                        "on": { "type": "boolean" },
+                        "replace_windows": { "type": "boolean" }
                       }
                     }
                   }

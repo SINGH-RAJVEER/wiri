@@ -888,7 +888,7 @@ what changes, so it never has to ask.**  Right after the ack the stream carries,
 3. `overview_opened_or_closed` - whether the overview is open,
 4. `keyboard_layouts_changed` - loaded names and foreground-thread current index,
 5. `config_loaded` - how the config loaded at startup or the last time it was reloaded,
-6. `shell_config_changed` - the `shell { }` section in use (wiri-shell's bar, clock and OSD options),
+6. `shell_config_changed` - the `shell { }` section in use (wiri-shell's bar, clock, OSD and notification options),
 
 and then the deltas.  A client keeps its model by replacing the workspaces on `workspaces_changed`
 and the windows on `windows_changed`, and applying the other events to them:
@@ -1209,7 +1209,7 @@ section says `on`) shows and how.  wiri parses and validates the KDL; the shell 
 file.  The shape is the contract in `shell/core/src/config.rs` (`ShellConfig`).
 
 ```json
-{"type":"shell_config_changed","data":{"config":{"on":true,"replace_taskbar":false,"bar":{"position":"top","height":32,"left":["workspaces"],"center":["title"],"right":["keyboard-layout","clock"]},"clock":{"format":"%H:%M"},"osd":{"volume":false,"brightness":false}}}}
+{"type":"shell_config_changed","data":{"config":{"on":true,"replace_taskbar":false,"bar":{"position":"top","height":32,"autohide":true,"left":["workspaces"],"center":["title"],"right":["media","network","bluetooth","volume","battery","keyboard-layout","clock"]},"clock":{"format":"%H:%M"},"osd":{"volume":false,"brightness":false},"notifications":{"on":true,"replace_windows":true}}}}
 ```
 
 | Field | Type | Description |
@@ -1218,9 +1218,12 @@ file.  The shape is the contract in `shell/core/src/config.rs` (`ShellConfig`).
 | `config.replace_taskbar` | `bool` | Hide the Windows taskbar while the shell runs (`replace-taskbar`) |
 | `config.bar.position` | `"top"` or `"bottom"` | The edge of every monitor the bar sits on |
 | `config.bar.height` | `number` | Logical pixels, 16 to 128 |
+| `config.bar.autohide` | `bool` | The bar reserves no space and shows when the pointer reaches its edge (default `true`) |
 | `config.bar.left`, `config.bar.center`, `config.bar.right` | `string[]` | The modules of each zone, in order: `workspaces`, `title`, `keyboard-layout`, `clock`, `volume`, `network`, `bluetooth`, `battery`, `media`, `tray` (a later wiri may add names; a client skips the ones it does not know) |
 | `config.clock.format` | `string` | strftime-style, never empty |
 | `config.osd.volume`, `config.osd.brightness` | `bool` | Replace the Windows volume / brightness on-screen display |
+| `config.notifications.on` | `bool` | The shell shows app notifications (default `true`) |
+| `config.notifications.replace_windows` | `bool` | Turn off Windows' own notification banners while the shell shows them (default `true`) |
 
 Names are snake_case in JSON and kebab-case in the KDL (`replace-taskbar`); module names and the
 position are kebab-case in both.

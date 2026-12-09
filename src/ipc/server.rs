@@ -4238,10 +4238,11 @@ mod tests {
             serde_json::json!({"type":"shell_config_changed","data":{"config":{
                 "on": true,
                 "replace_taskbar": false,
-                "bar": {"position": "bottom", "height": 28,
+                "bar": {"position": "bottom", "height": 28, "autohide": true,
                         "left": ["workspaces"], "center": ["title"], "right": ["clock"]},
                 "clock": {"format": "%H:%M"},
-                "osd": {"volume": true, "brightness": false}
+                "osd": {"volume": true, "brightness": false},
+                "notifications": {"on": true, "replace_windows": true}
             }}})
         );
         // It is a wiri event: a niri client never sees it.
