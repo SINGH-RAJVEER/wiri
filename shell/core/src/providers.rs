@@ -55,6 +55,8 @@ pub mod brightness;
 pub mod media;
 #[cfg(feature = "provider-network")]
 pub mod network;
+#[cfg(feature = "provider-notifications")]
+pub mod notifications;
 #[cfg(feature = "provider-power")]
 pub mod power;
 

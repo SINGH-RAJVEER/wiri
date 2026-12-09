@@ -2,14 +2,17 @@
 //! with panels and an OSD fed by the core's providers.
 
 mod appbar;
+mod banner_guard;
 mod bars;
 mod clock;
+mod components;
 mod icons;
 mod lifecycle;
 mod monitors;
 mod osd;
 mod panel;
 mod popup;
+mod popups;
 mod services;
 mod state;
 mod taskbar;
@@ -23,6 +26,7 @@ use std::time::Duration;
 use gpui::{App, Application};
 use wiri_shell_core::ipc;
 
+use crate::banner_guard::BannerSlot;
 use crate::taskbar::Taskbar;
 
 const USAGE: &str = "\
@@ -35,6 +39,9 @@ OPTIONS:
   --hide-taskbar       hide the Windows taskbar while running, whatever the
                        config says (restored on exit)
   --restore-taskbar    restore a taskbar left hidden by a crashed run, then exit
+  --restore-notifications
+                       restore Windows' notification banners left off by a
+                       crashed run, then exit
   --exit-after <SECS>  debug: quit cleanly after SECS seconds
   -h, --help           print this help
 
@@ -45,6 +52,7 @@ struct Args {
     pipe: Option<String>,
     hide_taskbar: bool,
     restore_taskbar: bool,
+    restore_notifications: bool,
     exit_after: Option<Duration>,
     help: bool,
 }
@@ -77,6 +85,7 @@ impl Args {
                 }
                 "--hide-taskbar" if inline.is_none() => out.hide_taskbar = true,
                 "--restore-taskbar" if inline.is_none() => out.restore_taskbar = true,
+                "--restore-notifications" if inline.is_none() => out.restore_notifications = true,
                 "-h" | "--help" => out.help = true,
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -159,14 +168,32 @@ fn main() -> ExitCode {
         };
     }
 
+    if args.restore_notifications {
+        return match wiri_shell_core::banners::restore_after_crash() {
+            Ok(()) => {
+                tracing::info!("notification banners restored");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                tracing::error!("restoring notification banners: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     lifecycle::make_dpi_aware();
     if let Err(e) = wiri_shell_core::taskbar::restore_after_crash() {
         tracing::warn!("restoring the taskbar after a previous run: {e:#}");
     }
+    if let Err(e) = wiri_shell_core::banners::restore_after_crash() {
+        tracing::warn!("restoring notification banners after a previous run: {e:#}");
+    }
 
     // Declaration order is drop order reversed: `_cleanup` (app bars) drops
     // first, then `_taskbar` (taskbar shown again, if the flag or the config
-    // hid it), then we signal the console handler.
+    // hid it), then `_banners` (Windows' notification banners back on), then
+    // we signal the console handler.
+    let (banners, _banners) = BannerSlot::new();
     let (taskbar, _taskbar) = Taskbar::new();
     if args.hide_taskbar {
         // The forced override: hidden before the first bar opens, and kept
@@ -186,9 +213,16 @@ fn main() -> ExitCode {
     let hide_taskbar = args.hide_taskbar;
 
     Application::new().run(move |cx: &mut App| {
-        let store = state::Store::start(cx, updates, events_tx, taskbar, hide_taskbar);
+        let store = state::Store::start(
+            cx,
+            updates,
+            events_tx,
+            taskbar,
+            hide_taskbar,
+            banners.clone(),
+        );
         icons::init(cx);
-        services::init(cx, &store);
+        services::init(cx, &store, banners);
 
         cx.on_app_quit(|_| {
             appbar::remove_all();
@@ -219,6 +253,7 @@ fn main() -> ExitCode {
     tracing::info!("event loop ended; cleaning up");
     drop(_cleanup);
     drop(_taskbar);
+    drop(_banners);
     lifecycle::signal_done();
     ExitCode::SUCCESS
 }
@@ -255,6 +290,12 @@ mod tests {
     #[test]
     fn inline_values_and_fractions() {
         let a = parse(&["--pipe=p", "--exit-after=0.5", "--restore-taskbar"]).unwrap();
+        assert!(
+            parse(&["--restore-notifications"])
+                .unwrap()
+                .restore_notifications
+        );
+        assert!(parse(&["--restore-notifications=1"]).is_err());
         assert_eq!(a.pipe.as_deref(), Some("p"));
         assert_eq!(a.exit_after, Some(Duration::from_millis(500)));
         assert!(a.restore_taskbar);

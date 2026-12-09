@@ -25,8 +25,9 @@
 //! Adding a panel: a variant in [`PanelKind`], its arms in the `impl`
 //! (title, settings link, availability, feed to watch, body), and a
 //! `module_button` in `ui` whose click calls [`toggle`]. Interactive rows are
-//! built from [`control`] with a handle from [`Controls::get`], so they get
-//! Tab order, Enter/Space and the focus ring for free.
+//! built from `components` (control, slider, switch, icon button) with a
+//! handle from `Controls`, so they get Tab order, Enter/Space and the focus
+//! ring for free.
 
 use std::time::Duration;
 
@@ -37,12 +38,17 @@ use gpui::{
 };
 use windows::Win32::Foundation::HWND;
 use wiri_shell_core::config::BarPosition;
+use wiri_shell_core::providers::bluetooth::RadioState;
+use wiri_shell_core::providers::brightness::BrightnessCommand;
+use wiri_shell_core::providers::network::NetworkCommand;
 
+use crate::appbar;
 use crate::bars;
+use crate::components::{control, Controls};
 use crate::icons;
 use crate::monitors::{self, Rect};
 use crate::popup::{self, Role};
-use crate::services::Services;
+use crate::services::{self, Needs, ProviderKind, Services};
 use crate::theme::Theme;
 use crate::widgets;
 
@@ -50,6 +56,10 @@ use crate::widgets;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelKind {
     Battery,
+    Volume,
+    Network,
+    Bluetooth,
+    Media,
 }
 
 impl PanelKind {
@@ -57,6 +67,10 @@ impl PanelKind {
     fn title(self) -> &'static str {
         match self {
             PanelKind::Battery => "Battery",
+            PanelKind::Volume => "Sound",
+            PanelKind::Network => "Network",
+            PanelKind::Bluetooth => "Bluetooth",
+            PanelKind::Media => "Now playing",
         }
     }
 
@@ -64,6 +78,33 @@ impl PanelKind {
     fn settings(self) -> (&'static str, &'static str) {
         match self {
             PanelKind::Battery => ("ms-settings:batterysaver", "Power & battery settings"),
+            PanelKind::Volume => ("ms-settings:sound", "Sound settings"),
+            PanelKind::Network => ("ms-settings:network", "Network & internet settings"),
+            PanelKind::Bluetooth => ("ms-settings:bluetooth", "Bluetooth & devices settings"),
+            PanelKind::Media => ("ms-settings:apps-volume", "App volume settings"),
+        }
+    }
+
+    /// Providers the panel needs on top of the config's while it is open: the
+    /// battery panel's brightness sliders.
+    fn needs(self) -> Needs {
+        match self {
+            PanelKind::Battery => Needs::default().with(ProviderKind::Brightness),
+            _ => Needs::default(),
+        }
+    }
+
+    /// Ask the providers for fresh data as the panel opens.
+    fn opening(self, cx: &App) {
+        let services = cx.global::<Services>();
+        match self {
+            // A provider started for this panel reads everything anyway.
+            PanelKind::Battery if services.brightness.read(cx).is_running() => services
+                .brightness
+                .read(cx)
+                .send(BrightnessCommand::Refresh),
+            PanelKind::Network => services.network.read(cx).send(NetworkCommand::Scan),
+            _ => {}
         }
     }
 
@@ -76,38 +117,91 @@ impl PanelKind {
                 .read(cx)
                 .state()
                 .is_some_and(|s| s.battery.is_some()),
+            PanelKind::Volume => services
+                .audio
+                .read(cx)
+                .state()
+                .is_some_and(|s| s.output.is_some()),
+            PanelKind::Network => services.network.read(cx).state().is_some(),
+            PanelKind::Bluetooth => services
+                .bluetooth
+                .read(cx)
+                .state()
+                .is_some_and(|s| s.radio != RadioState::Unavailable),
+            PanelKind::Media => services
+                .media
+                .read(cx)
+                .state()
+                .is_some_and(|s| s.now_playing.is_some()),
         }
     }
 
-    /// Re-render (or close) the panel when its provider's state changes.
-    fn watch(self, cx: &mut Context<Panel>) -> Subscription {
-        let on_change = |panel: &mut Panel, cx: &mut Context<Panel>| {
+    /// Re-render (or close) the panel when its providers' state changes.
+    fn watch(self, cx: &mut Context<Panel>) -> Vec<Subscription> {
+        fn on_change(panel: &mut Panel, cx: &mut Context<Panel>) {
             if !panel.kind.is_available(cx) {
                 tracing::debug!(kind = ?panel.kind, "provider unavailable: closing the panel");
                 close(cx);
             }
             cx.notify();
-        };
+        }
+        let s = cx.global::<Services>();
+        let (power, audio, network, bluetooth, media, brightness) = (
+            s.power.clone(),
+            s.audio.clone(),
+            s.network.clone(),
+            s.bluetooth.clone(),
+            s.media.clone(),
+            s.brightness.clone(),
+        );
         match self {
-            PanelKind::Battery => {
-                let feed = cx.global::<Services>().power.clone();
-                cx.observe(&feed, move |panel, _, cx| on_change(panel, cx))
-            }
+            PanelKind::Battery => vec![
+                cx.observe(&power, |p, _, cx| on_change(p, cx)),
+                cx.observe(&brightness, |p, _, cx| on_change(p, cx)),
+            ],
+            PanelKind::Volume => vec![cx.observe(&audio, |p, _, cx| on_change(p, cx))],
+            PanelKind::Network => vec![cx.observe(&network, |p, _, cx| on_change(p, cx))],
+            PanelKind::Bluetooth => vec![cx.observe(&bluetooth, |p, _, cx| on_change(p, cx))],
+            PanelKind::Media => vec![cx.observe(&media, |p, _, cx| on_change(p, cx))],
         }
     }
 
     /// The panel's content between the heading and the footer.
     /// `controls` hands out the focus handles of its buttons, sliders and
-    /// list items, in tab order (see [`control`]).
-    fn body(self, theme: &Theme, controls: &mut Controls, cx: &mut Context<Panel>) -> AnyElement {
-        let _ = controls; // The battery panel has no controls besides the footer.
+    /// list items, in tab order (see `components`).
+    fn body(self, theme: &Theme, controls: &mut Controls, cx: &App) -> AnyElement {
+        let s = cx.global::<Services>();
+        let empty = || div().into_any_element();
         match self {
-            PanelKind::Battery => match cx.global::<Services>().power.read(cx).state() {
-                Some(state) => widgets::battery::panel_body(theme, state),
-                None => div().into_any_element(),
+            PanelKind::Battery => match s.power.read(cx).state() {
+                Some(power) => {
+                    let brightness = s.brightness.read(cx).state();
+                    widgets::battery::panel_body(theme, power, brightness, controls, cx)
+                }
+                None => empty(),
             },
+            PanelKind::Volume => s.audio.read(cx).state().map_or_else(empty, |state| {
+                widgets::volume::panel_body(theme, state, controls, cx)
+            }),
+            PanelKind::Network => s.network.read(cx).state().map_or_else(empty, |state| {
+                widgets::network::panel_body(theme, state, controls, cx)
+            }),
+            PanelKind::Bluetooth => s.bluetooth.read(cx).state().map_or_else(empty, |state| {
+                widgets::bluetooth::panel_body(theme, state, controls, cx)
+            }),
+            PanelKind::Media => s.media.read(cx).state().map_or_else(empty, |state| {
+                widgets::media::panel_body(theme, state, controls, cx)
+            }),
         }
     }
+}
+
+/// Whether `kind`'s panel is open (or opening) on any monitor.
+pub fn is_open(kind: PanelKind, cx: &App) -> bool {
+    cx.try_global::<PanelHost>().is_some_and(|host| {
+        host.open.as_ref().is_some_and(|o| o.kind == kind)
+            || host.opening.as_ref().is_some_and(|(_, k, _)| *k == kind)
+    })
 }
 
 /// What a module asks for when clicked.
@@ -248,8 +342,18 @@ pub fn toggle(request: PanelRequest, cx: &mut App) {
 /// task, so it is safe from anywhere, including the panel's own handlers.
 pub fn close(cx: &mut App) {
     let host = cx.default_global::<PanelHost>();
-    host.opening = None;
-    let Some(open) = host.open.take() else {
+    let opening = host.opening.take();
+    let open = host.open.take();
+    // Its (autohidden) bar may hide again.
+    if let Some(device) = open
+        .as_ref()
+        .map(|o| &o.device)
+        .or(opening.as_ref().map(|(_, _, d)| d))
+    {
+        appbar::set_panel_open(device, false);
+    }
+    services::set_panel_needs(Needs::default(), cx);
+    let Some(open) = open else {
         return;
     };
     cx.spawn(async move |cx| {
@@ -275,13 +379,17 @@ fn open(request: PanelRequest, cx: &mut App) {
     host.next_id += 1;
     let id = host.next_id;
     host.opening = Some((id, request.kind, request.device.clone()));
+    request.kind.opening(cx);
+    services::set_panel_needs(request.kind.needs(), cx);
+    // An autohidden bar stays shown while its panel is open.
+    appbar::set_panel_open(&request.device, true);
     cx.spawn(async move |cx| {
         if let Err(e) = open_now(id, request, cx) {
             tracing::warn!("opening a panel failed: {e:#}");
             let _ = cx.update(|cx| {
                 let host = cx.default_global::<PanelHost>();
                 if host.opening.as_ref().is_some_and(|(i, ..)| *i == id) {
-                    host.opening = None;
+                    close(cx);
                 }
             });
         }
@@ -311,10 +419,11 @@ fn open_now(id: u64, request: PanelRequest, cx: &mut AsyncApp) -> anyhow::Result
         if host.opening.as_ref().is_none_or(|(i, ..)| *i != id) {
             return Ok(None); // Cancelled.
         }
-        host.opening = None;
         if !request.kind.is_available(cx) {
+            close(cx);
             return Ok(None);
         }
+        cx.default_global::<PanelHost>().opening = None;
         let bounds = Bounds {
             origin: point(px(rect.left as f32 / scale), px(rect.top as f32 / scale)),
             size: size(
@@ -420,8 +529,8 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let _subscriptions = vec![
-            kind.watch(cx),
+        let mut _subscriptions = kind.watch(cx);
+        _subscriptions.extend([
             cx.observe_window_activation(window, |panel, window, cx| {
                 if window.is_window_active() {
                     panel.was_active = true;
@@ -431,7 +540,7 @@ impl Panel {
                 }
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
-        ];
+        ]);
         Self {
             kind,
             placement,
@@ -548,44 +657,6 @@ impl Render for Panel {
         })
         .child(card)
     }
-}
-
-/// Focus handles for a panel's controls, by position, kept across renders
-/// (a control keeps its focus while the panel re-renders).
-#[derive(Default)]
-pub struct Controls(Vec<FocusHandle>);
-
-impl Controls {
-    /// The focus handle of the `index`th control (a tab stop).
-    #[allow(dead_code)] // The volume, network, Bluetooth and media panels use it.
-    pub fn get(&mut self, index: usize, cx: &App) -> FocusHandle {
-        while self.0.len() <= index {
-            self.0.push(cx.focus_handle().tab_stop(true));
-        }
-        self.0[index].clone()
-    }
-}
-
-/// A keyboard-reachable control: tracks `focus` (Tab reaches it, Enter and
-/// Space click it), hover highlight, and the focus ring. Add `on_click` and
-/// children.
-pub fn control(theme: &Theme, id: &'static str, focus: &FocusHandle) -> gpui::Stateful<gpui::Div> {
-    let (ring, hover) = (theme.focus_ring, theme.panel_surface_hover);
-    div()
-        .id(id)
-        .track_focus(focus)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(theme.space_md)
-        .px(theme.space_md)
-        .py(theme.space_sm)
-        .rounded(theme.radius_md)
-        .border(theme.focus_ring_width)
-        .border_color(gpui::transparent_black())
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .focus(move |s| s.border_color(ring))
 }
 
 /// The footer link to the Windows settings page. Opens it and closes the panel.

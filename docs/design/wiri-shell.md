@@ -10,7 +10,7 @@ Status: in progress. All shell work lives in the `shell` jj workspace (`wiri-ws-
 | wiri re-lays out on work-area change; ignores `wiri-shell.exe` windows | Done |
 | M0: GPUI idles at 0 CPU; shell perf script | Done: 0 ms CPU over 30 s idle (was ~1 s); see Performance |
 | M1: `shell { }` config, wiri supervises the shell, taskbar live test | Mostly done (see below) |
-| M2: panels and providers | Not started |
+| M2: panels and providers | Mostly done (see below) |
 | M3: tray host and launcher | Not started |
 | M4: offload Windows, measured | Not started |
 
@@ -24,21 +24,71 @@ Done: the `shell { }` section (parsed, validated, sent as `shell_config_changed`
 `%LOCALAPPDATA%\wiri\wiri-shell.log`; the taskbar hide/restore live test passed (2026-12-08).
 
 Open:
-- The Inno Setup installer does not ship `wiri-shell.exe` yet, so an installed wiri with the default
-  config reports "status bar not found" on every start. Fix before the default config turns the
-  shell on in a release.
 - Not yet exercised live: wiri supervising the shell end to end (start, crash restart, Ctrl+Break
   stop), Explorer restart and monitor plug with the taskbar hidden, a real fullscreen app.
 - Release CI builds the shell with warnings denied and outside the shared cache; ARM64 unverified.
 - The IPC schema version stays 1.3 although a new event was added (policy says 1.4).
 - Private memory is 39–40 MB, at the edge of the 40 MB budget.
 
+The Inno Setup installer ships `wiri-shell.exe` (2026-12-09; the fixture test only runs on ARM64,
+the compile was checked here).
+
+### M2 status
+
+Done (2026-12-09): the provider worker (`shell/core/src/providers.rs`: one thread per provider,
+COM + message loop, latest-snapshot channel, commands, wakers, timers); providers for audio,
+network, Bluetooth, media, brightness, power and notifications, each behind a Cargo feature, with a
+read-only live example each; banner suppression (`banners.rs`, per-app `ShowBanner`, state file,
+restore on exit and after a crash); the bar's service plumbing, panel window, OSD window, icon
+font and the battery module and panel. Defaults now: right zone `media network bluetooth volume
+battery keyboard-layout clock`, `bar { autohide }` on, `notifications { on; replace-windows }`.
+
+Also done (2026-12-09): the volume (wheel steps, middle-click mute, device and per-app sliders),
+network, Bluetooth and media modules and panels; a shared keyboard-accessible slider, switch and
+icon button (`bar/src/components.rs`); the volume and brightness OSD triggers; brightness sliders
+in the battery panel (an open panel can start a provider for its own life); autohide (`ABM_NEW`
+without `ABM_SETPOS`, so no space is reserved; a 1 px topmost strip; shown on pointer contact,
+hidden 400 ms after it leaves unless a panel is open; gone under a full-screen app; toggled
+live); the workspace flash (1.2 s on the monitor whose active workspace changed); notification
+pop-ups (top right, at most 3 plus "+N more", 6 s, hover pauses, × closes, Clear removes from
+Windows, a click opens `ms-actioncenter:`, nothing while Windows is in a quiet mode) and the banner
+guard (`--restore-notifications`).
+
+Open:
+- **Idle CPU with Bluetooth.** With the radio on and a device connected, the Bluetooth provider's
+  `DeviceWatcher`s cost 31–47 ms per 30 s on WinRT pool threads; 0 ms with the radio off. Find
+  which watcher (likely the device-node battery watcher or AEP updates for the connected device)
+  and filter or drop it. Every other provider idles at 0.
+- **Memory.** 39–41 MB with no providers; all modules about 44–45 MB (Bluetooth 2–3 MB, the others
+  0–1 MB each). Over the 40 MB budget: look at gpui's baseline first.
+- **A clean idle number for the hidden bar** with every module and notifications on (the runs so
+  far had user input during them).
+- Not exercised live: real volume/brightness key changes (OSD), pop-up hover-pause and body click,
+  real charging changes, external DDC/CI monitors, Bluetooth battery levels.
+- The slider follows a drag only while the pointer stays over it.
+- The network provider failed to start once in about 15 runs (radio access requested by two
+  providers at once is the guess).
+- A new app's first notification still shows Windows' banner (no Settings key until it notifies).
+
+Findings:
+- Wi-Fi network names need Windows' location access for desktop apps (24H2+). Without it the
+  network panel shows the connected network only and links to the privacy setting.
+- `UserNotificationListener` works unpackaged, but `NotificationChanged` does not
+  (`0x80070490`). The provider wakes on the per-app `LastNotificationAddedTime` registry writes
+  and on notification-database writes outside its own listings: 0 wakes over 60 s idle.
+- Clicking a pop-up cannot run the toast's own action (no launch arguments reach a listener); it
+  opens the notification centre.
+- Connecting/disconnecting Bluetooth devices has no public API; audio devices are possible later
+  through `KSPROPSETID_BtAudio`.
+
 ## Goals
 
 1. Turn off as much of the Windows shell UI as can be turned off, and measure what that saves.
 2. Ship a GPUI bar at the top of every monitor by default, with volume, Wi-Fi, Bluetooth, battery,
-   media and tray panels that replace the Windows flyouts.
-3. Make it one configurable system with wiri, at the lowest resource cost we can manage.
+   media and tray panels that replace the Windows flyouts. It auto-hides by default (like the
+   taskbar's setting) and flashes briefly on a workspace change.
+3. Show notifications in the shell's own GPUI pop-ups, replacing Windows' banners.
+4. Make it one configurable system with wiri, at the lowest resource cost we can manage.
 
 ## Resource rules
 
@@ -137,7 +187,8 @@ new installs turns it on.
 | Battery / power | `GetSystemPowerStatus`, `RegisterPowerSettingNotification` | Window messages |
 | Media: now playing, play/pause/next | `GlobalSystemMediaTransportControlsSessionManager` | WinRT events |
 | Brightness | WMI `WmiMonitorBrightness` (internal panel), DDC/CI (external) | WMI event, on demand |
-| Notifications (count, list) | `UserNotificationListener` | Needs package identity: a sparse MSIX package. Deferred. |
+| Notifications (pop-ups; banner suppression) | `UserNotificationListener` (works unpackaged; its event does not), per-app `ShowBanner` | Registry change notification on `Notifications\Settings`, notification-database directory writes |
+| Power | `GetSystemPowerStatus` | `RegisterPowerSettingNotification`, `WM_POWERBROADCAST` (hidden top-level window: broadcasts skip message-only windows) |
 
 ## Milestones
 

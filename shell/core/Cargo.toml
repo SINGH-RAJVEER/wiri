@@ -21,6 +21,8 @@ provider-bluetooth = []
 provider-brightness = []
 provider-media = []
 provider-network = []
+# Also gates `banners` (turning Windows' notification banners off and back on).
+provider-notifications = []
 provider-power = []
 all-providers = [
     "provider-audio",
@@ -28,6 +30,7 @@ all-providers = [
     "provider-brightness",
     "provider-media",
     "provider-network",
+    "provider-notifications",
     "provider-power",
 ]
 
@@ -48,6 +51,9 @@ windows = { version = "0.61", features = [
     "Foundation_Collections",
     "Media_Control",
     "Networking_Connectivity",
+    "Storage_Streams",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     # Win32.
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
@@ -61,6 +67,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Power",
+    "Win32_System_Registry",
     "Win32_System_Rpc",
     "Win32_System_SystemServices",
     "Win32_System_Variant",

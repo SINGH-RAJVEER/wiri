@@ -12,10 +12,6 @@
 //! connected), the selector returns the plain glyph with a [`Tone`] that the
 //! widget colours.
 
-// The full set the M2 widgets need; the volume, network, Bluetooth, media and
-// brightness widgets (next phase) use what the battery widget does not.
-#![allow(dead_code)]
-
 use std::sync::OnceLock;
 
 use gpui::{div, prelude::*, App, Div, Hsla, Pixels, SharedString};
@@ -59,6 +55,8 @@ pub enum Tone {
     Muted,
     /// Active or connected: the accent.
     Accent,
+    /// Degraded (connected without internet): the warning colour.
+    Warning,
 }
 
 impl Tone {
@@ -68,6 +66,7 @@ impl Tone {
             Tone::Normal => theme.fg,
             Tone::Muted => theme.fg_dim,
             Tone::Accent => theme.accent,
+            Tone::Warning => theme.warning,
         }
     }
 }
@@ -100,11 +99,21 @@ pub const WIFI_DISCONNECTED: char = '\u{EB5E}';
 pub const NETWORK_OFFLINE: char = '\u{F384}';
 /// Wired connection (Ethernet).
 pub const ETHERNET: char = '\u{E839}';
-/// Wired connection with a cross (EthernetError).
-pub const ETHERNET_ERROR: char = '\u{EB55}';
 
 /// Bluetooth. The font has no off/connected variants: see [`bluetooth`].
 pub const BLUETOOTH: char = '\u{E702}';
+/// Paired-device kinds: Headphone, KeyboardClassic, CellPhone,
+/// DeviceLaptopNoPic, Stopwatch (a watch), Devices.
+pub const HEADPHONE: char = '\u{E7F6}';
+pub const KEYBOARD: char = '\u{E765}';
+pub const PHONE: char = '\u{E8EA}';
+pub const LAPTOP: char = '\u{E7F8}';
+pub const WATCH: char = '\u{E916}';
+pub const DEVICES: char = '\u{E772}';
+/// A padlock (Lock): a secured Wi-Fi network.
+pub const LOCK: char = '\u{E72E}';
+/// A tick (CheckMark): the selected item of a list.
+pub const CHECK: char = '\u{E73E}';
 
 /// Battery0..Battery10 (Battery10 sits apart from the rest).
 pub const BATTERY: [char; 11] = [
@@ -121,8 +130,6 @@ pub const BATTERY_SAVER: [char; 11] = [
     '\u{E863}', '\u{E864}', '\u{E865}', '\u{E866}', '\u{E867}', '\u{E868}', '\u{E869}', '\u{E86A}',
     '\u{E86B}', '\u{EA94}', '\u{EA95}',
 ];
-/// A battery with a cross (BatteryUnknown).
-pub const BATTERY_UNKNOWN: char = '\u{E996}';
 /// A leaf (Leaf): energy saver.
 pub const LEAF: char = '\u{E8BE}';
 
@@ -135,11 +142,19 @@ pub const PAUSE: char = '\u{E769}';
 pub const NEXT: char = '\u{E893}';
 pub const PREVIOUS: char = '\u{E892}';
 
+/// A bell (Ringer): a notification without an app icon.
+pub const NOTIFICATION: char = '\u{EA8F}';
 /// Gear (Settings).
 pub const SETTINGS: char = '\u{E713}';
+/// Chevrons (ChevronUp/Down/Left/Right), for expandable rows; no panel
+/// expands rows yet.
+#[allow(dead_code)]
 pub const CHEVRON_UP: char = '\u{E70E}';
+#[allow(dead_code)]
 pub const CHEVRON_DOWN: char = '\u{E70D}';
+#[allow(dead_code)]
 pub const CHEVRON_LEFT: char = '\u{E76B}';
+#[allow(dead_code)]
 pub const CHEVRON_RIGHT: char = '\u{E76C}';
 
 // ---------------------------------------------------------------------------

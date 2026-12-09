@@ -116,6 +116,10 @@ pub struct WifiState {
     pub networks: Vec<WifiNetwork>,
     /// A scan this provider started is running.
     pub scanning: bool,
+    /// Windows denied the network names (the list or a scan): since 24H2 it
+    /// does unless "Let desktop apps access your location" is on. `networks`
+    /// is then empty; the panel says why and links to the location settings.
+    pub names_hidden: bool,
 }
 
 /// The network provider's snapshot.
@@ -281,6 +285,7 @@ impl Network {
                 read.connection.as_ref(),
                 &read.networks,
                 self.scanning,
+                self.location_denied,
             )
         });
         NetworkState {
@@ -343,7 +348,12 @@ impl Network {
 
     fn scan(&mut self, cx: &Context<NetworkState>) -> anyhow::Result<()> {
         let (wlan, iface) = self.interface()?;
-        wlan.scan(&iface)?;
+        if let Err(e) = wlan.scan(&iface) {
+            if is_access_denied(&e) {
+                self.location_denied = true;
+            }
+            return Err(e);
+        }
         self.scanning = true;
         cx.set_timer(tag::SCAN_TIMEOUT, SCAN_TIMEOUT, false);
         Ok(())
@@ -493,6 +503,7 @@ fn build_wifi(
     connection: Option<&RawConnection>,
     raw: &[RawNetwork],
     scanning: bool,
+    names_hidden: bool,
 ) -> WifiState {
     let mut networks = dedup_networks(raw);
     let connected = connection
@@ -520,6 +531,7 @@ fn build_wifi(
         connected,
         networks,
         scanning,
+        names_hidden,
     }
 }
 
@@ -1112,7 +1124,7 @@ mod tests {
             signal: 66,
             secured: true,
         };
-        let wifi = build_wifi(true, Some(&conn), &list, true);
+        let wifi = build_wifi(true, Some(&conn), &list, true, false);
         let expected = WifiNetwork {
             ssid: "home".into(),
             signal: 66,
@@ -1123,7 +1135,7 @@ mod tests {
         assert_eq!(wifi.connected.as_ref(), Some(&expected));
         assert_eq!(ssids(&wifi.networks), ["home", "office", "open"]);
         assert_eq!(wifi.networks[0], expected);
-        assert!(wifi.enabled && wifi.scanning);
+        assert!(wifi.enabled && wifi.scanning && !wifi.names_hidden);
         assert_eq!(wifi.networks.iter().filter(|n| n.connected).count(), 1);
 
         // Connected to a network the list does not have yet: added first.
@@ -1132,18 +1144,27 @@ mod tests {
             signal: 30,
             secured: false,
         };
-        let wifi = build_wifi(true, Some(&conn), &list, false);
+        let wifi = build_wifi(true, Some(&conn), &list, false, false);
         assert_eq!(ssids(&wifi.networks), ["new", "office", "home", "open"]);
 
         // A stale CONNECTED flag in the list loses to the connection query.
         let mut stale = list.clone();
         stale[2].connected = true;
-        let wifi = build_wifi(true, None, &stale, false);
+        let wifi = build_wifi(true, None, &stale, false, false);
         assert_eq!(wifi.connected, None);
         assert!(wifi.networks.iter().all(|n| !n.connected));
 
         // Radio off, nothing scanned.
-        assert_eq!(build_wifi(false, None, &[], false), WifiState::default());
+        assert_eq!(
+            build_wifi(false, None, &[], false, false),
+            WifiState::default()
+        );
+
+        // Names denied (no location consent): the connection, named through
+        // WinRT, is still there; the list is empty and says why.
+        let wifi = build_wifi(true, Some(&conn), &[], false, true);
+        assert!(wifi.names_hidden);
+        assert_eq!(ssids(&wifi.networks), ["new"]);
     }
 
     #[test]

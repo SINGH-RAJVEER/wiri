@@ -15,7 +15,15 @@ async-channel.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # The providers the bar's widgets draw from (one Cargo feature each).
-wiri-shell-core = { workspace = true, features = ["provider-power"] }
+wiri-shell-core = { workspace = true, features = [
+    "provider-audio",
+    "provider-bluetooth",
+    "provider-brightness",
+    "provider-media",
+    "provider-network",
+    "provider-notifications",
+    "provider-power",
+] }
 # Zed's UI framework.  Pinned exactly: gpui's API moves between releases.
 # Default features minus Wayland/X11 (irrelevant here); `windows-manifest`
 # embeds gpui's manifest (per-monitor-v2 DPI awareness, common controls v6).
@@ -31,7 +39,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

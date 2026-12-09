@@ -18,7 +18,8 @@ use gpui::{App, AppContext, Context, Entity, Task};
 use wiri_shell_core::clock::{self as fmt, Tick};
 use wiri_shell_core::ShellState;
 
-use crate::appbar::{Geometry, NativeEvent};
+use crate::appbar::{self, Geometry, NativeEvent};
+use crate::banner_guard::{self, BannerSlot};
 use crate::clock;
 use crate::taskbar::{self, Taskbar};
 
@@ -33,6 +34,37 @@ pub struct Store {
     clock_task: Option<Task<()>>,
 }
 
+/// The monitors whose active workspace changed between two states, for the
+/// autohide flash. Nothing on the first state after connecting (or while
+/// disconnected), and nothing for a monitor that just appeared.
+pub fn flash_outputs(before: &ShellState, after: &ShellState) -> Vec<String> {
+    if !before.connected || !after.connected {
+        return Vec::new();
+    }
+    let active = |state: &ShellState, output: &str| {
+        state
+            .workspaces
+            .iter()
+            .find(|w| w.is_active && w.output.as_deref() == Some(output))
+            .map(|w| w.id)
+    };
+    let mut outputs: Vec<String> = Vec::new();
+    for ws in &after.workspaces {
+        let Some(output) = ws.output.as_deref() else {
+            continue;
+        };
+        if outputs.iter().any(|o| o == output) {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (active(before, output), active(after, output)) {
+            if a != b {
+                outputs.push(output.to_string());
+            }
+        }
+    }
+    outputs
+}
+
 impl Store {
     /// Create the store and start feeding it.  `bars` receives
     /// `GeometryChanged`; `hide_taskbar` is the `--hide-taskbar` override.
@@ -42,6 +74,7 @@ impl Store {
         bars: async_channel::Sender<NativeEvent>,
         taskbar: Taskbar,
         hide_taskbar: bool,
+        banners: BannerSlot,
     ) -> Entity<Store> {
         let store = cx.new(|cx| {
             let mut store = Store {
@@ -58,17 +91,26 @@ impl Store {
         let weak = store.downgrade();
         cx.spawn(async move |cx| {
             while let Ok(shell) = updates.recv().await {
-                let Ok((geometry_changed, want_hidden)) = weak.update(cx, |store, cx| {
-                    let changed = store.apply(shell, cx);
-                    let want = taskbar::want_hidden(store.shell.config(), hide_taskbar);
-                    (changed, want)
-                }) else {
+                let Ok((geometry_changed, want_hidden, flashes, quiet)) =
+                    weak.update(cx, |store, cx| {
+                        let flashes = flash_outputs(&store.shell, &shell);
+                        let changed = store.apply(shell, cx);
+                        let want = taskbar::want_hidden(store.shell.config(), hide_taskbar);
+                        let quiet = banner_guard::want_suppressed(&store.shell);
+                        (changed, want, flashes, quiet)
+                    })
+                else {
                     break;
                 };
+                // An autohidden bar shows briefly where the workspace changed.
+                for device in &flashes {
+                    appbar::flash(device);
+                }
                 if geometry_changed {
                     let _ = bars.try_send(NativeEvent::GeometryChanged);
                 }
                 taskbar.set_wanted(want_hidden);
+                banners.set_wanted(quiet);
             }
             tracing::info!("IPC update channel closed");
         })
@@ -124,5 +166,62 @@ impl Store {
                 break;
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiri_shell_core::Workspace;
+
+    fn ws(id: u64, output: &str, active: bool) -> Workspace {
+        Workspace {
+            id,
+            idx: id as u32,
+            name: None,
+            output: Some(output.into()),
+            is_urgent: false,
+            is_active: active,
+            is_focused: false,
+            active_window_id: None,
+        }
+    }
+
+    fn state(connected: bool, workspaces: Vec<Workspace>) -> ShellState {
+        ShellState {
+            connected,
+            workspaces,
+            ..ShellState::default()
+        }
+    }
+
+    const A: &str = "DISPLAY1";
+    const B: &str = "DISPLAY2";
+
+    #[test]
+    fn only_monitors_whose_active_workspace_changed_flash() {
+        let before = state(true, vec![ws(1, A, true), ws(2, A, false), ws(3, B, true)]);
+        let after = state(true, vec![ws(1, A, false), ws(2, A, true), ws(3, B, true)]);
+        assert_eq!(flash_outputs(&before, &after), vec![A.to_string()]);
+        assert!(flash_outputs(&before, &before).is_empty());
+
+        // Both monitors switch.
+        let both = state(true, vec![ws(1, A, false), ws(2, A, true), ws(4, B, true)]);
+        assert_eq!(
+            flash_outputs(&before, &both),
+            vec![A.to_string(), B.to_string()]
+        );
+    }
+
+    #[test]
+    fn nothing_on_connect_disconnect_or_a_new_monitor() {
+        let first = state(true, vec![ws(1, A, true)]);
+        assert!(flash_outputs(&ShellState::default(), &first).is_empty());
+        let other = state(true, vec![ws(2, A, true)]);
+        assert!(flash_outputs(&state(false, vec![ws(1, A, true)]), &other).is_empty());
+        assert!(flash_outputs(&first, &state(false, vec![ws(2, A, true)])).is_empty());
+        // A monitor that appears has no "before".
+        let plugged = state(true, vec![ws(1, A, true), ws(5, B, true)]);
+        assert!(flash_outputs(&first, &plugged).is_empty());
     }
 }

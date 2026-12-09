@@ -24,6 +24,8 @@ pub struct Theme {
     pub accent_fg: Hsla,
     /// Urgent workspaces.
     pub urgent: Hsla,
+    /// Something degraded (no internet on a connected network).
+    pub warning: Hsla,
     /// Hairline under the bar.
     pub border: Hsla,
 
@@ -112,6 +114,7 @@ impl Theme {
             accent: rgb(0x7aa2f7).into(),
             accent_fg: rgb(0x111218).into(),
             urgent: rgb(0xf7768e).into(),
+            warning: rgb(0xe0af68).into(),
             border: rgba(0xffffff14).into(),
             panel_bg: rgb(0x1c1d24).into(),
             panel_border: rgba(0xffffff1f).into(),
@@ -136,6 +139,7 @@ impl Theme {
             accent: rgb(0x3d63d8).into(),
             accent_fg: rgb(0xffffff).into(),
             urgent: rgb(0xd6336c).into(),
+            warning: rgb(0xb7791f).into(),
             border: rgba(0x0000001a).into(),
             panel_bg: rgb(0xfafbfd).into(),
             panel_border: rgba(0x0000001f).into(),
@@ -171,6 +175,7 @@ impl Theme {
             accent: Hsla::default(),
             accent_fg: Hsla::default(),
             urgent: Hsla::default(),
+            warning: Hsla::default(),
             border: Hsla::default(),
             panel_bg: Hsla::default(),
             panel_border: Hsla::default(),

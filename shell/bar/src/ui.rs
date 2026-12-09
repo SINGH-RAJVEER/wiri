@@ -16,8 +16,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, App, Bounds, Context, Entity, FontWeight,
-    IntoElement, MouseButton, Pixels, SharedString, Subscription, Window,
+    div, prelude::*, px, relative, AnyElement, App, Bounds, Context, Div, Entity, FontWeight,
+    IntoElement, MouseButton, Pixels, SharedString, Stateful, Subscription, Window,
 };
 use wiri_shell_core::config::{BarPosition, Module};
 use wiri_shell_core::ipc::CommandSender;
@@ -166,21 +166,36 @@ impl Modules<'_> {
                 .map(|layout| chip(theme, layout).into_any_element()),
             Module::Clock => Some(clock(theme, self.store.time.clone()).into_any_element()),
             Module::Battery => {
-                let power = self.app.global::<Services>().power.read(self.app).state()?;
-                let content = widgets::battery::module(theme, power)?;
-                Some(module_button(
-                    "battery",
-                    theme,
+                let state = self.services().power.read(self.app).state()?;
+                let content = widgets::battery::module(theme, state)?;
+                Some(self.button("battery", content, PanelKind::Battery, |b| b))
+            }
+            Module::Volume => {
+                let state = self.services().audio.read(self.app).state()?;
+                let content = widgets::volume::module(theme, state)?;
+                Some(self.button(
+                    "volume",
                     content,
-                    self.opens(PanelKind::Battery),
+                    PanelKind::Volume,
+                    widgets::volume::module_input,
                 ))
             }
-            Module::Volume
-            | Module::Network
-            | Module::Bluetooth
-            | Module::Media
-            | Module::Tray
-            | Module::Unknown => {
+            Module::Network => {
+                let state = self.services().network.read(self.app).state()?;
+                let content = widgets::network::module(theme, state);
+                Some(self.button("network", content, PanelKind::Network, |b| b))
+            }
+            Module::Bluetooth => {
+                let state = self.services().bluetooth.read(self.app).state()?;
+                let content = widgets::bluetooth::module(theme, state)?;
+                Some(self.button("bluetooth", content, PanelKind::Bluetooth, |b| b))
+            }
+            Module::Media => {
+                let state = self.services().media.read(self.app).state()?;
+                let content = widgets::media::module(theme, state)?;
+                Some(self.button("media", content, PanelKind::Media, |b| b))
+            }
+            Module::Tray | Module::Unknown => {
                 log_unimplemented_once(module);
                 None
             }
@@ -189,10 +204,21 @@ impl Modules<'_> {
 }
 
 impl Modules<'_> {
-    /// A click handler that toggles `kind`'s panel, anchored to the module.
-    fn opens(&self, kind: PanelKind) -> impl Fn(Rect, &mut App) + 'static {
+    fn services(&self) -> &Services {
+        self.app.global::<Services>()
+    }
+
+    /// A module button that toggles `kind`'s panel, anchored to the module;
+    /// `input` adds the module's own input handlers (the volume wheel).
+    fn button(
+        &self,
+        id: &'static str,
+        content: AnyElement,
+        kind: PanelKind,
+        input: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+    ) -> AnyElement {
         let (device, edge) = (self.device.to_string(), self.edge);
-        move |anchor, cx| {
+        let on_click = move |anchor, cx: &mut App| {
             panel::toggle(
                 PanelRequest {
                     kind,
@@ -202,7 +228,8 @@ impl Modules<'_> {
                 },
                 cx,
             )
-        }
+        };
+        module_button(id, self.theme, content, on_click, input)
     }
 }
 
@@ -213,6 +240,7 @@ fn module_button(
     theme: &Theme,
     content: AnyElement,
     on_click: impl Fn(Rect, &mut App) + 'static,
+    input: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
 ) -> AnyElement {
     // Where the button was laid out this frame, for the click to anchor to.
     let laid_out: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
@@ -221,7 +249,7 @@ fn module_button(
     div()
         .flex_none()
         .on_children_prepainted(move |bounds, _, _| record.set(bounds.first().copied()))
-        .child(
+        .child(input(
             div()
                 .id(id)
                 .flex()
@@ -244,7 +272,7 @@ fn module_button(
                     }
                 })
                 .child(content),
-        )
+        ))
         .into_any_element()
 }
 

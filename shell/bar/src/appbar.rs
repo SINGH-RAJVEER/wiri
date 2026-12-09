@@ -25,6 +25,23 @@
 //! loop dispatches at top level.  Shell notifications are re-posted, never
 //! handled inline.
 //!
+//! ## Autohide (`bar.autohide`, like the taskbar's "automatically hide")
+//!
+//! The bar stays registered (`ABM_NEW`, so full-screen and position
+//! notifications still arrive) but never calls `ABM_QUERYPOS`/`ABM_SETPOS`,
+//! so it reserves no space and the work area stays the whole monitor.  It is
+//! also registered with `ABM_SETAUTOHIDEBAREX` when the edge has no autohide
+//! bar yet (a hint some apps honour by leaving the edge pixel free); one edge
+//! of a monitor takes only one, so a refusal is fine.  Hidden, the window is
+//! a one-pixel topmost sliver along the edge.  The pointer entering the
+//! sliver (`WM_MOUSEMOVE`) shows the whole bar; leaving it (`TrackMouseEvent`
+//! → `WM_MOUSELEAVE`) starts a 400 ms one-shot timer, after which the bar
+//! hides unless the pointer is back over it, a mouse button is held, or one
+//! of its panels is open (`set_panel_open`; closing the panel re-checks).
+//! [`flash`] shows it for 1.2 s when its monitor's workspace changes.  A
+//! full-screen app hides the window entirely, sliver included.  All of it is
+//! window messages and one-shot timers: nothing runs while idle.
+//!
 //! ## Lifecycle
 //!
 //! `attach` → patch styles, subclass, `ABM_NEW`, `ABM_QUERYPOS`/`ABM_SETPOS`,
@@ -38,19 +55,25 @@
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM, ABE_TOP,
-    ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,
-    ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
+    ABM_ACTIVATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETAUTOHIDEBAREX, ABM_SETPOS,
+    ABM_WINDOWPOSCHANGED, ABN_FULLSCREENAPP, ABN_POSCHANGED, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-    PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HTCLIENT,
-    HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_WINDOWPOSCHANGED, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW,
+    GetWindowRect, KillTimer, PostMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, GWL_STYLE, HTCLIENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -64,6 +87,20 @@ const MSG_APPBAR: u32 = WM_APP + 0x57;
 const MSG_REPOSITION: u32 = WM_APP + 0x58;
 /// A full-screen app opened (`wparam` 1) or closed (0) (posted to ourselves).
 const MSG_FULLSCREEN: u32 = WM_APP + 0x59;
+/// Autohide: a panel of this bar opened (`wparam` 1) or closed (0).
+const MSG_PANEL: u32 = WM_APP + 0x5A;
+/// Autohide: show the bar for [`FLASH_FOR`] (the workspace changed).
+const MSG_FLASH: u32 = WM_APP + 0x5B;
+/// Autohide: the pointer reached the sliver; show the bar.
+const MSG_REVEAL: u32 = WM_APP + 0x5C;
+
+/// Autohide timers (`SetTimer` ids on the bar window).
+const TIMER_HIDE: usize = 0x5749_0001;
+const TIMER_FLASH: usize = 0x5749_0002;
+/// How long after the pointer leaves an autohidden bar it hides.
+const HIDE_AFTER_MS: u32 = 400;
+/// How long a workspace change shows an autohidden bar.
+const FLASH_FOR_MS: u32 = 1200;
 
 const SUBCLASS_ID: usize = 0x5749_5249; // "WIRI"
 
@@ -103,6 +140,8 @@ pub struct Geometry {
     pub position: BarPosition,
     /// Logical pixels (DIPs), 16..=128.
     pub height_dip: u32,
+    /// Reserve no space; show on demand (see the module docs).
+    pub autohide: bool,
 }
 
 impl Geometry {
@@ -115,6 +154,7 @@ impl Geometry {
         Self {
             position: bar.position,
             height_dip: bar.height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT),
+            autohide: bar.autohide,
         }
     }
 
@@ -143,6 +183,12 @@ impl Geometry {
                 ..monitor
             },
         }
+    }
+
+    /// An autohidden bar's window: the full strip when shown, else a
+    /// one-pixel sliver along the edge, which takes the pointer.
+    pub fn autohide_rect(&self, monitor: Rect, height: i32, revealed: bool) -> Rect {
+        self.requested_rect(monitor, if revealed { height } else { 1 })
     }
 
     /// After `ABM_QUERYPOS` the shell may have moved our edge inwards
@@ -182,6 +228,16 @@ struct BarNative {
     dpi: Cell<u32>,
     geometry: Cell<Geometry>,
     hidden_for_fullscreen: Cell<bool>,
+    /// Autohide: the bar is shown (not just the sliver).
+    revealed: Cell<bool>,
+    /// Autohide: one of its panels is open, so it stays shown.
+    panel_open: Cell<bool>,
+    /// Autohide: shown by [`flash`] until its timer; the pointer leaving
+    /// meanwhile does not hide it early.
+    flashing: Cell<bool>,
+    /// Autohide: registered with `ABM_SETAUTOHIDEBAREX` (a hint to other
+    /// apps; one per edge and monitor, so it may be refused).
+    autohide_registered: Cell<bool>,
 }
 
 fn native<'a>(refdata: usize) -> Option<&'a BarNative> {
@@ -215,6 +271,10 @@ pub fn attach(
         dpi: Cell::new(dpi),
         geometry: Cell::new(geometry),
         hidden_for_fullscreen: Cell::new(false),
+        revealed: Cell::new(false),
+        panel_open: Cell::new(false),
+        flashing: Cell::new(false),
+        autohide_registered: Cell::new(false),
     });
     let refdata = Box::into_raw(state) as usize;
     if !unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, refdata) }.as_bool() {
@@ -236,6 +296,19 @@ pub fn attach(
         );
     }
 
+    register(hwnd);
+    set_autohide_registration(hwnd, state);
+    reposition(hwnd, state);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    tracing::info!(device = %state.device, ?monitor, dpi, "bar attached");
+    Ok(())
+}
+
+/// `ABM_NEW`: Explorer then sends us app bar notifications (full-screen apps,
+/// position changes). Reserves nothing until `ABM_SETPOS`.
+fn register(hwnd: HWND) {
     let mut abd = appbar_data(hwnd);
     abd.uCallbackMessage = MSG_APPBAR;
     if unsafe { SHAppBarMessage(ABM_NEW, &mut abd) } == 0 {
@@ -246,13 +319,27 @@ pub fn attach(
             .unwrap_or_else(|e| e.into_inner())
             .push(hwnd.0 as isize);
     }
+}
 
-    reposition(hwnd, state);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+/// Register or unregister the bar as its edge's autohide bar, to match its
+/// geometry. Only a hint for other apps (some leave the edge pixel free for
+/// an autohide bar); the sliver works without it, so a refusal (the edge
+/// already has one, e.g. an autohide taskbar there) is only logged.
+fn set_autohide_registration(hwnd: HWND, state: &BarNative) {
+    let geometry = state.geometry.get();
+    let want = geometry.autohide;
+    if want == state.autohide_registered.get() {
+        return;
     }
-    tracing::info!(device = %state.device, ?monitor, dpi, "bar attached");
-    Ok(())
+    let mut abd = appbar_data(hwnd);
+    abd.uEdge = geometry.edge();
+    abd.rc = state.monitor.get().into();
+    abd.lParam = LPARAM(want as isize);
+    let ok = unsafe { SHAppBarMessage(ABM_SETAUTOHIDEBAREX, &mut abd) } != 0;
+    if want && !ok {
+        tracing::info!(device = %state.device, "the edge already has an autohide bar; autohiding without registering");
+    }
+    state.autohide_registered.set(want && ok);
 }
 
 /// A bar's monitor changed geometry or DPI (and the bar takes `geometry`,
@@ -267,23 +354,66 @@ pub fn update_monitor(hwnd: HWND, monitor: Rect, dpi: u32, geometry: Geometry) {
     }
 }
 
-/// The config moved the bar to another edge or changed its height.  The
-/// registration stays (an app bar may change edges with `ABM_QUERYPOS` +
-/// `ABM_SETPOS`, which also hands the old edge's space back), so this is a
-/// reposition, not a re-registration.  A bar hidden for a full-screen app
-/// takes the new geometry when it is shown again.  UI thread, outside gpui
-/// updates.  Does nothing when the geometry is unchanged.
+/// The config moved the bar to another edge, changed its height or switched
+/// autohide.  The registration stays (an app bar may change edges with
+/// `ABM_QUERYPOS` + `ABM_SETPOS`, which also hands the old edge's space
+/// back), so this is a reposition, except that turning autohide on
+/// re-registers, which releases the reserved space.  A bar hidden for a
+/// full-screen app takes the new geometry when it is shown again.  UI thread,
+/// outside gpui updates.  Does nothing when the geometry is unchanged.
 pub fn set_geometry(hwnd: HWND, geometry: Geometry) {
     let refdata = refdata_of(hwnd);
     let Some(state) = native(refdata) else {
         return;
     };
-    if state.geometry.replace(geometry) == geometry {
+    let before = state.geometry.get();
+    if before == geometry {
         return;
     }
     tracing::info!(device = %state.device, ?geometry, "bar geometry changed");
+    // Give up the old edge's autohide registration before anything else.
+    if state.autohide_registered.get()
+        && (before.position != geometry.position || !geometry.autohide)
+    {
+        state.geometry.set(Geometry {
+            autohide: false,
+            ..before
+        });
+        set_autohide_registration(hwnd, state);
+    }
+    state.geometry.set(geometry);
+    if geometry.autohide && !before.autohide && is_registered(hwnd) {
+        // Give the reserved space back: a fresh registration reserves none.
+        remove_registration(hwnd.0 as isize);
+        register(hwnd);
+    }
+    set_autohide_registration(hwnd, state);
+    state.revealed.set(false);
     if !state.hidden_for_fullscreen.get() {
         reposition(hwnd, state);
+    }
+}
+
+/// Tell a monitor's bar that one of its panels opened or closed: an
+/// autohidden bar stays shown while it is open, and hides when it closes
+/// unless the pointer is over the bar. Any thread.
+pub fn set_panel_open(device: &str, open: bool) {
+    post_to_device(device, MSG_PANEL, open as usize);
+}
+
+/// Show an autohidden bar briefly (the workspace changed on its monitor).
+/// Not while a full-screen app covers the monitor. UI thread.
+pub fn flash(device: &str) {
+    post_to_device(device, MSG_FLASH, 0);
+}
+
+fn post_to_device(device: &str, msg: u32, wparam: usize) {
+    let bars: Vec<isize> = REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for raw in bars {
+        let hwnd = HWND(raw as *mut _);
+        if native(refdata_of(hwnd)).is_some_and(|s| s.device == device) {
+            post(hwnd, msg, wparam);
+        }
     }
 }
 
@@ -307,6 +437,7 @@ fn is_registered(hwnd: HWND) -> bool {
 pub fn remove_all() {
     let list = std::mem::take(&mut *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()));
     for raw in list {
+        unregister_autohide(raw);
         let mut abd = appbar_data(HWND(raw as *mut _));
         unsafe { SHAppBarMessage(ABM_REMOVE, &mut abd) };
         tracing::info!(hwnd = raw, "app bar removed");
@@ -318,9 +449,22 @@ fn remove_registration(raw: isize) {
     if let Some(pos) = list.iter().position(|&h| h == raw) {
         list.remove(pos);
         drop(list);
+        unregister_autohide(raw);
         let mut abd = appbar_data(HWND(raw as *mut _));
         unsafe { SHAppBarMessage(ABM_REMOVE, &mut abd) };
         tracing::info!(hwnd = raw, "app bar removed");
+    }
+}
+
+/// Drop an autohide registration, if the bar has one, on both edges (it may
+/// be torn down from the console handler's thread, so no bar state is read).
+fn unregister_autohide(raw: isize) {
+    for edge in [ABE_TOP, ABE_BOTTOM] {
+        let mut abd = appbar_data(HWND(raw as *mut _));
+        abd.uEdge = edge;
+        abd.lParam = LPARAM(0);
+        // Fails harmlessly when this bar is not that edge's autohide bar.
+        unsafe { SHAppBarMessage(ABM_SETAUTOHIDEBAREX, &mut abd) };
     }
 }
 
@@ -356,6 +500,12 @@ fn apply_styles(hwnd: HWND) {
 fn reposition(hwnd: HWND, state: &BarNative) {
     let geometry = state.geometry.get();
     let height = geometry.height_px(state.dpi.get());
+    if geometry.autohide {
+        // No ABM_QUERYPOS/ABM_SETPOS: the bar reserves nothing.
+        let rect = geometry.autohide_rect(state.monitor.get(), height, state.revealed.get());
+        move_bar(hwnd, rect);
+        return;
+    }
     let wanted = geometry.requested_rect(state.monitor.get(), height);
     let mut granted = wanted;
     if is_registered(hwnd) {
@@ -368,19 +518,110 @@ fn reposition(hwnd: HWND, state: &BarNative) {
         granted = abd.rc.into();
     }
     tracing::debug!(device = %state.device, ?wanted, ?granted, "bar position");
+    move_bar(hwnd, granted);
+}
+
+fn move_bar(hwnd: HWND, rect: Rect) {
     unsafe {
         if let Err(e) = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            granted.left,
-            granted.top,
-            granted.width(),
-            granted.height(),
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
             SWP_NOACTIVATE,
         ) {
             tracing::warn!(%e, "SetWindowPos for bar failed");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Autohide
+// ---------------------------------------------------------------------------
+
+/// What can keep an autohidden bar shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HideBlockers {
+    /// The pointer is over the bar.
+    pub pointer_over: bool,
+    /// A mouse button is held (a click or drag in progress).
+    pub button_down: bool,
+    /// One of the bar's panels is open.
+    pub panel_open: bool,
+}
+
+impl HideBlockers {
+    /// Whether the bar may hide now.
+    pub fn may_hide(self) -> bool {
+        !(self.pointer_over || self.button_down || self.panel_open)
+    }
+}
+
+fn blockers(hwnd: HWND, state: &BarNative) -> HideBlockers {
+    let mut pt = POINT::default();
+    let pointer_over = unsafe { GetCursorPos(&mut pt) }.is_ok()
+        && popup_rect(hwnd)
+            .is_some_and(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom);
+    let held = |vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+        GetKeyState(vk.0 as i32) < 0
+    };
+    HideBlockers {
+        pointer_over,
+        button_down: held(VK_LBUTTON) || held(VK_RBUTTON) || held(VK_MBUTTON),
+        panel_open: state.panel_open.get(),
+    }
+}
+
+fn popup_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    Some(rc.into())
+}
+
+/// Show the whole bar (autohide only), and watch for the pointer leaving.
+fn reveal(hwnd: HWND, state: &BarNative) {
+    if !state.geometry.get().autohide || state.hidden_for_fullscreen.get() {
+        return;
+    }
+    track_leave(hwnd);
+    if !state.revealed.replace(true) {
+        reposition(hwnd, state);
+    }
+}
+
+/// Hide to the sliver if nothing keeps the bar shown; else try again later
+/// (a held button) or wait for the next leave / panel close.
+fn try_hide(hwnd: HWND, state: &BarNative) {
+    if !state.geometry.get().autohide || !state.revealed.get() {
+        return;
+    }
+    let b = blockers(hwnd, state);
+    if b.may_hide() {
+        state.revealed.set(false);
+        reposition(hwnd, state);
+    } else if b.button_down && !b.pointer_over {
+        schedule(hwnd, TIMER_HIDE, HIDE_AFTER_MS);
+    }
+}
+
+fn track_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = unsafe { TrackMouseEvent(&mut tme) };
+}
+
+fn schedule(hwnd: HWND, timer: usize, ms: u32) {
+    unsafe { SetTimer(Some(hwnd), timer, ms, None) };
+}
+
+fn cancel(hwnd: HWND, timer: usize) {
+    let _ = unsafe { KillTimer(Some(hwnd), timer) };
 }
 
 /// Whether the foreground window is a full-screen app on this bar's monitor.
@@ -409,6 +650,8 @@ fn on_fullscreen(hwnd: HWND, state: &BarNative, opening: bool) {
     let covered = fullscreen_app_on(state);
     if opening && covered && !state.hidden_for_fullscreen.get() {
         state.hidden_for_fullscreen.set(true);
+        state.revealed.set(false);
+        state.flashing.set(false);
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -464,6 +707,52 @@ unsafe extern "system" fn subclass_proc(
             on_fullscreen(hwnd, state, wparam.0 != 0);
             return LRESULT(0);
         }
+        // Autohide. Moves happen here, from posted messages, so never inside
+        // a gpui update (see the re-entrancy rule above).
+        WM_MOUSEMOVE if state.geometry.get().autohide => {
+            cancel(hwnd, TIMER_HIDE);
+            if !state.revealed.get() {
+                post(hwnd, MSG_REVEAL, 0);
+            } else {
+                track_leave(hwnd);
+            }
+        }
+        WM_MOUSELEAVE
+            if state.geometry.get().autohide && state.revealed.get() && !state.flashing.get() =>
+        {
+            schedule(hwnd, TIMER_HIDE, HIDE_AFTER_MS);
+        }
+        MSG_REVEAL => {
+            reveal(hwnd, state);
+            return LRESULT(0);
+        }
+        MSG_PANEL => {
+            let open = wparam.0 != 0;
+            state.panel_open.set(open);
+            if !open {
+                try_hide(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+        MSG_FLASH => {
+            if state.geometry.get().autohide && !state.hidden_for_fullscreen.get() {
+                state.flashing.set(true);
+                cancel(hwnd, TIMER_HIDE);
+                reveal(hwnd, state);
+                schedule(hwnd, TIMER_FLASH, FLASH_FOR_MS);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == TIMER_HIDE || wparam.0 == TIMER_FLASH => {
+            cancel(hwnd, wparam.0);
+            if wparam.0 == TIMER_FLASH {
+                state.flashing.set(false);
+            }
+            if !state.flashing.get() {
+                try_hide(hwnd, state);
+            }
+            return LRESULT(0);
+        }
         WM_ACTIVATE if is_registered(hwnd) => {
             let mut abd = appbar_data(hwnd);
             unsafe { SHAppBarMessage(ABM_ACTIVATE, &mut abd) };
@@ -509,6 +798,7 @@ mod tests {
         Geometry {
             position,
             height_dip,
+            autohide: false,
         }
     }
 
@@ -538,6 +828,7 @@ mod tests {
         let mut bar = BarConfig {
             position: BarPosition::Bottom,
             height: 28,
+            autohide: false,
             ..BarConfig::default()
         };
         assert_eq!(Geometry::of(&bar), geometry(BarPosition::Bottom, 28));
@@ -545,7 +836,15 @@ mod tests {
         assert_eq!(Geometry::of(&bar).height_dip, 16);
         bar.height = 5000;
         assert_eq!(Geometry::of(&bar).height_dip, 128);
-        assert_eq!(Geometry::default(), geometry(BarPosition::Top, 32));
+        assert_eq!(
+            Geometry::default(),
+            Geometry {
+                autohide: true,
+                ..geometry(BarPosition::Top, 32)
+            }
+        );
+        bar.autohide = true;
+        assert!(Geometry::of(&bar).autohide);
     }
 
     #[test]
@@ -671,5 +970,89 @@ mod tests {
             bottom: 1600,
         };
         assert_eq!(bottom.granted_rect(queried, 48), queried);
+    }
+
+    #[test]
+    fn autohide_rects_per_edge_dpi_and_monitor() {
+        let top = Geometry {
+            autohide: true,
+            ..geometry(BarPosition::Top, 32)
+        };
+        let h = top.height_px(144);
+        assert_eq!(h, 48);
+        assert_eq!(
+            top.autohide_rect(PRIMARY, h, true),
+            Rect {
+                bottom: 48,
+                ..PRIMARY
+            }
+        );
+        assert_eq!(
+            top.autohide_rect(PRIMARY, h, false),
+            Rect {
+                bottom: 1,
+                ..PRIMARY
+            }
+        );
+        let bottom = Geometry {
+            autohide: true,
+            ..geometry(BarPosition::Bottom, 32)
+        };
+        assert_eq!(
+            bottom.autohide_rect(PRIMARY, 40, true),
+            Rect {
+                top: 1560,
+                ..PRIMARY
+            }
+        );
+        assert_eq!(
+            bottom.autohide_rect(PRIMARY, 40, false),
+            Rect {
+                top: 1599,
+                ..PRIMARY
+            }
+        );
+        // A monitor above-left of the primary, at 100 %.
+        let secondary = Rect {
+            left: -1920,
+            top: -300,
+            right: 0,
+            bottom: 780,
+        };
+        assert_eq!(
+            top.autohide_rect(secondary, top.height_px(96), false),
+            Rect {
+                bottom: -299,
+                ..secondary
+            }
+        );
+        assert_eq!(
+            bottom.autohide_rect(secondary, bottom.height_px(96), true),
+            Rect {
+                top: 748,
+                ..secondary
+            }
+        );
+    }
+
+    #[test]
+    fn hide_decision() {
+        assert!(HideBlockers::default().may_hide());
+        for b in [
+            HideBlockers {
+                pointer_over: true,
+                ..Default::default()
+            },
+            HideBlockers {
+                button_down: true,
+                ..Default::default()
+            },
+            HideBlockers {
+                panel_open: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!b.may_hide(), "{b:?}");
+        }
     }
 }

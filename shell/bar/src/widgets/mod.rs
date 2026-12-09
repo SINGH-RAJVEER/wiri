@@ -4,8 +4,14 @@
 //! like the bar's own (`ui`), so every colour and size comes from the theme.
 
 pub mod battery;
+pub mod bluetooth;
+pub mod media;
+pub mod network;
+pub mod volume;
 
-use gpui::{div, prelude::*, relative, Hsla};
+use gpui::{div, prelude::*, relative, Div, Hsla};
+
+use crate::icons;
 
 use crate::theme::Theme;
 
@@ -39,4 +45,19 @@ pub fn row(theme: &Theme, label: &'static str, value: impl IntoElement) -> impl 
         .gap(theme.space_md)
         .child(div().text_color(theme.fg_muted).child(label))
         .child(value)
+}
+
+/// A small muted heading over a group of panel rows.
+pub fn caption(theme: &Theme, text: &'static str) -> impl IntoElement {
+    div()
+        .px(theme.space_md)
+        .pt(theme.space_sm)
+        .text_size(theme.text_size_small)
+        .text_color(theme.fg_muted)
+        .child(text)
+}
+
+/// A blank the size of a glyph, to keep list rows aligned.
+pub fn empty_glyph(theme: &Theme) -> Div {
+    icons::icon(' ', theme.icon_size).w(theme.icon_size)
 }

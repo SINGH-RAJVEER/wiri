@@ -9,8 +9,10 @@
 //! ```
 //!
 //! `OUTPUT` is the monitor device the workspaces are on (`\\.\DISPLAY1`);
-//! each `CONFIG` is the JSON of a `ShellConfig` (or `@file` holding it), and each `SECS` the delay
-//! before the next one is sent.  It serves until killed.
+//! each `CONFIG` is the JSON of a `ShellConfig` (or `@file` holding it), or
+//! `switch:<ID>` to make workspace 1, 2 or 3 the active one instead (as a
+//! workspace switch in wiri would), and each `SECS` the delay before the next
+//! one is sent.  It serves until killed.
 #![cfg(windows)]
 
 use std::fs::File;
@@ -51,13 +53,17 @@ fn send(conn: &mut File, value: &Value) -> std::io::Result<()> {
     conn.write_all(line.as_bytes())
 }
 
+fn workspaces(output: &str, active: u64) -> Value {
+    json!({"type":"workspaces_changed","data":{"workspaces":[
+        {"id":1,"idx":1,"name":null,"output":output,"is_active":active == 1,"is_focused":active == 1,"active_window_id":42},
+        {"id":2,"idx":2,"name":"dev","output":output,"is_active":active == 2,"is_focused":active == 2,"active_window_id":43},
+        {"id":3,"idx":3,"name":null,"output":output,"is_urgent":true,"is_active":active == 3,"is_focused":active == 3}
+    ]}})
+}
+
 fn replay(output: &str) -> Vec<Value> {
     vec![
-        json!({"type":"workspaces_changed","data":{"workspaces":[
-            {"id":1,"idx":1,"name":null,"output":output,"is_active":true,"is_focused":true,"active_window_id":42},
-            {"id":2,"idx":2,"name":"dev","output":output,"is_active":false,"is_focused":false,"active_window_id":43},
-            {"id":3,"idx":3,"name":null,"output":output,"is_urgent":true}
-        ]}}),
+        workspaces(output, 1),
         json!({"type":"windows_changed","data":{"windows":[
             {"id":42,"title":"fake_daemon: a long window title that shows how the centre zone truncates when it has to","app_id":"x.exe","workspace_id":1,"is_focused":true,"output":output},
             {"id":43,"title":"Notes","app_id":"notepad.exe","workspace_id":2,"output":output}
@@ -101,8 +107,12 @@ fn serve(mut conn: File, output: String, schedule: Vec<(Duration, Value)>) {
     }
     for (delay, config) in schedule {
         std::thread::sleep(delay);
-        eprintln!("fake_daemon: sending config {config}");
-        if send(&mut conn, &config_event(&config)).is_err() {
+        let event = match config.as_str().and_then(|s| s.strip_prefix("switch:")) {
+            Some(id) => workspaces(&output, id.parse().expect("switch:<ID>")),
+            None => config_event(&config),
+        };
+        eprintln!("fake_daemon: sending {event}");
+        if send(&mut conn, &event).is_err() {
             return;
         }
     }
@@ -141,6 +151,9 @@ fn main() {
 
 /// JSON, or `@path` to a file holding it (easier to pass from a script).
 fn parse(config: &str) -> Value {
+    if config.starts_with("switch:") {
+        return Value::String(config.to_string());
+    }
     let text = match config.strip_prefix('@') {
         Some(path) => std::fs::read_to_string(path).expect("read the CONFIG file"),
         None => config.to_string(),
