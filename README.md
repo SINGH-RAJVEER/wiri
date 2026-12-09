@@ -48,6 +48,29 @@ Download prebuilt binaries for x86_64 and ARM64 Windows from the [latest release
 
 Screenshots come from the live desktop test harness on a 1366×768 display.
 
+## wiri-shell
+
+The optional [GPUI](https://www.gpui.rs/) companion puts a status bar on each monitor. It appears when the pointer reaches the screen edge and briefly when you switch workspaces. The default layout shows numbered workspaces with the active one highlighted, the date and time centered, and a power menu at the far right.
+
+<p align="center">
+  <img src="docs/assets/shot-shell-bar.png" alt="Shortened view of the wiri-shell bar with numbered workspaces, centered date and time, and system controls ending with the power button" width="812">
+</p>
+
+| | |
+| :---: | :---: |
+| ![Battery panel with a brightness slider, battery charge, energy saver and Caffeine](docs/assets/shot-shell-battery-panel.png)<br>**System panels.** Open controls for Wi-Fi, Bluetooth, audio, battery or media from the bar. | ![Power menu with Lock, Sleep, Sign out, Restart and Shut down](docs/assets/shot-shell-power.png)<br>**Power menu.** Lock, sleep, sign out, restart or shut down from the bar. |
+| ![App launcher with a search for Calculator](docs/assets/shot-shell-launcher.png)<br>**App launcher.** `Win+Space` searches the Start menu’s app list and ranks matches by how often you use them. | ![Build finished notification from an example app](docs/assets/shot-shell-notification.png)<br>**Notification pop-ups.** The shell can display notifications and suppress Windows banners while keeping them in Notification Center. |
+
+Wiri starts the shell, restarts it after a crash, and stops it on exit. The shell can also hide the Windows taskbar and show its own volume and brightness pop-ups. [Shell configuration](docs/DOCUMENTATION.md#shell-) · [Design notes](docs/design/wiri-shell.md)
+
+## Wiri Settings
+
+A native settings app (no web runtime) edits the same `config.kdl`, keeps your comments and validates every change before saving. It starts and stops Wiri, sets it to start with Windows, and has pages for layout, shortcuts, app rules, displays, the shell and diagnostics.
+
+| | |
+| :---: | :---: |
+| ![Wiri Settings: the Home page with status and everyday shortcuts](docs/assets/shot-settings-home.png)<br>**Home.** Status, start with Windows and the everyday shortcuts. | ![Wiri Settings: the Shell page with the bar's options](docs/assets/shot-settings-shell.png)<br>**Shell.** The bar's position, height, auto-hide, clock and modules, and which Windows pieces it replaces. |
+
 ## Quick start
 
 **Download** the `WiriSetup` EXE for your machine (`x64` for most PCs, `arm64` for Windows on Arm). Setup adds **Wiri Settings** to Start and enables Wiri at your next sign-in. A portable ZIP and SHA-256 checksums are also available. Windows SmartScreen may prompt because the builds are unsigned. [Wiri releases](https://github.com/jolionlands/wiri/releases)
@@ -78,7 +101,7 @@ The default Mod key is **Win**, and you can remap shortcuts in your config. Pres
 | `Win+Shift+H/L` | Move the focused column left / right |
 | `Win+1..9` | Switch to workspace N |
 | `Win+O` | Toggle overview (zoom out) |
-| `Win+Space` | Open or close the Start menu |
+| `Win+Space` | Open or close the Start menu (the app launcher while wiri-shell runs) |
 | `Win+Tab` | Return to the previous workspace |
 | `Win+F` / `Win+Shift+F` | Maximize the column / toggle fullscreen |
 | `Win+V` | Toggle floating |
