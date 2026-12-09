@@ -10,6 +10,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
@@ -129,18 +130,28 @@ pub fn at_rect(rect: Rect) -> Option<(Monitor, Rect)> {
 /// Where an OSD goes: the monitor of the foreground window, else the one
 /// under the cursor; with its work area.
 pub fn for_osd() -> Option<(Monitor, Rect)> {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if !fg.is_invalid() {
-            let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
-            if !monitor.is_invalid() {
-                return describe_with_work_area(monitor);
-            }
-        }
+    of_foreground().or_else(|| unsafe {
         let mut pt = POINT::default();
         GetCursorPos(&mut pt).ok()?;
         describe_with_work_area(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+    })
+}
+
+/// The monitor of the foreground window, with its work area.
+pub fn of_foreground() -> Option<(Monitor, Rect)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return None;
+        }
+        describe_with_work_area(MonitorFromWindow(fg, MONITOR_DEFAULTTONULL))
     }
+}
+
+/// The primary monitor, with its work area.
+pub fn primary() -> Option<(Monitor, Rect)> {
+    // The primary monitor is the one at the origin.
+    describe_with_work_area(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
 }
 
 fn describe(monitor: HMONITOR) -> Option<Monitor> {

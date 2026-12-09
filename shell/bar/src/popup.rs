@@ -1,14 +1,15 @@
-//! Native plumbing for the windows that are not bars: panels (flyouts) and the
-//! OSD. gpui creates them as `WindowKind::PopUp` (a tool window); this patches
+//! Native plumbing for the windows that are not bars: panels (flyouts), the
+//! OSD and the notification pop-ups. gpui creates them as `WindowKind::PopUp` (a tool window); this patches
 //! what gpui has no option for, like `appbar` does for bars.
 //!
-//! - Both: `WS_POPUP` with no frame (the subclass answers `WM_NCCALCSIZE`),
+//! - All: `WS_POPUP` with no frame (the subclass answers `WM_NCCALCSIZE`),
 //!   `WS_EX_TOOLWINDOW` (no taskbar button, not in Alt+Tab) and topmost.
 //! - A panel is activated when shown, so it gets the keyboard and learns when
 //!   the user clicks elsewhere (it deactivates).
 //! - The OSD never activates (`WS_EX_NOACTIVATE`, `MA_NOACTIVATE`) and is
 //!   click-through: `WS_EX_LAYERED | WS_EX_TRANSPARENT` (fully opaque layer)
 //!   for other processes' windows, `HTTRANSPARENT` for our own.
+//! - Notification pop-ups never activate either, but take clicks.
 //!
 //! These styles also keep window managers away. wiri skips tool windows,
 //! topmost windows and no-activate windows whatever process they belong to
@@ -50,6 +51,8 @@ pub enum Role {
     Panel,
     /// Never activated; clicks go through it.
     Osd,
+    /// Never activated, but clickable (notification pop-ups).
+    Toast,
 }
 
 impl Role {
@@ -57,6 +60,7 @@ impl Role {
         match self {
             Role::Panel => 1,
             Role::Osd => 2,
+            Role::Toast => 3,
         }
     }
 
@@ -64,6 +68,7 @@ impl Role {
         match refdata {
             1 => Some(Role::Panel),
             2 => Some(Role::Osd),
+            3 => Some(Role::Toast),
             _ => None,
         }
     }
@@ -90,8 +95,10 @@ pub fn attach(hwnd: HWND, role: Role) -> anyhow::Result<()> {
     unsafe {
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
         let mut ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if role == Role::Osd {
-            ex |= WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        match role {
+            Role::Panel => {}
+            Role::Osd => ex |= WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            Role::Toast => ex |= WS_EX_NOACTIVATE,
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex.0 as isize);
         if role == Role::Osd {
@@ -138,7 +145,7 @@ pub fn show_at(hwnd: HWND, rect: Rect, role: Role) -> bool {
         ) {
             tracing::warn!(%e, ?role, "showing a popup failed");
         }
-        if role == Role::Osd {
+        if role != Role::Panel {
             return false;
         }
         let _ = SetForegroundWindow(hwnd);
@@ -218,12 +225,12 @@ unsafe extern "system" fn subclass_proc(
         WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
         WM_NCHITTEST => {
             let hit = match role {
-                Role::Panel => HTCLIENT as isize,
+                Role::Panel | Role::Toast => HTCLIENT as isize,
                 Role::Osd => HTTRANSPARENT as isize,
             };
             return LRESULT(hit);
         }
-        WM_MOUSEACTIVATE if role == Role::Osd => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE if role != Role::Panel => return LRESULT(MA_NOACTIVATE as isize),
         WM_NCDESTROY => {
             let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             unsafe {

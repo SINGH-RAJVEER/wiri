@@ -11,10 +11,12 @@
 //! {"type":"shell_config_changed","data":{"config":{
 //!   "on": true,
 //!   "replace_taskbar": false,
-//!   "bar": {"position": "top", "height": 32,
-//!           "left": ["workspaces"], "center": ["title"], "right": ["keyboard-layout", "clock"]},
+//!   "bar": {"position": "top", "height": 32, "autohide": true,
+//!           "left": ["workspaces"], "center": ["title"],
+//!           "right": ["media", "network", "bluetooth", "volume", "battery", "keyboard-layout", "clock"]},
 //!   "clock": {"format": "%H:%M"},
-//!   "osd": {"volume": false, "brightness": false}
+//!   "osd": {"volume": false, "brightness": false},
+//!   "notifications": {"on": true, "replace_windows": true}
 //! }}}
 //! ```
 
@@ -32,6 +34,7 @@ pub struct ShellConfig {
     pub bar: BarConfig,
     pub clock: ClockConfig,
     pub osd: OsdConfig,
+    pub notifications: NotificationsConfig,
 }
 
 impl ShellConfig {
@@ -58,6 +61,10 @@ pub struct BarConfig {
     pub position: BarPosition,
     /// Logical pixels (scaled by the monitor's DPI).  wiri accepts 16..=128.
     pub height: u32,
+    /// Like the Windows taskbar's "automatically hide": the bar reserves no
+    /// screen space, slides out when the pointer reaches its edge (and briefly
+    /// when the workspace changes), and hides again when the pointer leaves.
+    pub autohide: bool,
     pub left: Vec<Module>,
     pub center: Vec<Module>,
     pub right: Vec<Module>,
@@ -68,9 +75,18 @@ impl Default for BarConfig {
         Self {
             position: BarPosition::Top,
             height: 32,
+            autohide: true,
             left: vec![Module::Workspaces],
             center: vec![Module::Title],
-            right: vec![Module::KeyboardLayout, Module::Clock],
+            right: vec![
+                Module::Media,
+                Module::Network,
+                Module::Bluetooth,
+                Module::Volume,
+                Module::Battery,
+                Module::KeyboardLayout,
+                Module::Clock,
+            ],
         }
     }
 }
@@ -85,13 +101,13 @@ pub enum Module {
     Title,
     KeyboardLayout,
     Clock,
-    // M2/M3 modules; accepted now so configs written today keep working.
-    // `Battery` is drawn (hidden on machines without one); the rest later.
+    // M2 modules (each hidden while its provider has nothing to show).
     Volume,
     Network,
     Bluetooth,
     Battery,
     Media,
+    // M3; accepted now so configs written today keep working.
     Tray,
     #[serde(other)]
     Unknown,
@@ -101,14 +117,7 @@ impl Module {
     /// Whether the bar draws this module yet.  The others (later milestones,
     /// and `Unknown`) are accepted in the config but draw nothing.
     pub fn is_implemented(self) -> bool {
-        matches!(
-            self,
-            Module::Workspaces
-                | Module::Title
-                | Module::KeyboardLayout
-                | Module::Clock
-                | Module::Battery
-        )
+        !matches!(self, Module::Tray | Module::Unknown)
     }
 
     /// Every name wiri accepts in `left`/`center`/`right`.
@@ -145,6 +154,27 @@ impl Default for ClockConfig {
 pub struct OsdConfig {
     pub volume: bool,
     pub brightness: bool,
+}
+
+/// `notifications { }`: the shell shows app notifications itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Show notification pop-ups (read through `UserNotificationListener`).
+    pub on: bool,
+    /// Turn off Windows' own notification banners while the shell shows
+    /// them (restored when the shell stops or this is turned off).
+    /// Notifications still reach the Windows notification centre.
+    pub replace_windows: bool,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            replace_windows: true,
+        }
+    }
 }
 
 #[cfg(test)]
