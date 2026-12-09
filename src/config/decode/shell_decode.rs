@@ -5,8 +5,17 @@ use crate::config::shell_config::{
     ShellBarConfig, ShellBarPosition, ShellConfig, ShellModule, BAR_HEIGHT_MAX, BAR_HEIGHT_MIN,
 };
 
-const SHELL_KEYS: &[&str] = &["on", "off", "replace-taskbar", "bar", "clock", "osd"];
-const BAR_KEYS: &[&str] = &["position", "height", "left", "center", "right"];
+const SHELL_KEYS: &[&str] = &[
+    "on",
+    "off",
+    "replace-taskbar",
+    "bar",
+    "clock",
+    "osd",
+    "notifications",
+];
+const BAR_KEYS: &[&str] = &["position", "height", "autohide", "left", "center", "right"];
+const NOTIFICATION_KEYS: &[&str] = &["on", "off", "replace-windows"];
 
 impl Decoder {
     /// A second `shell { }` (in an included file) changes the options it names and keeps the
@@ -69,6 +78,29 @@ impl Decoder {
                         }
                     }
                 }
+                "notifications" => {
+                    self.section(child);
+                    for option in child.kids() {
+                        match norm(&option.name).as_str() {
+                            "on" => {
+                                if let Some(on) = self.flag(option) {
+                                    cfg.notifications.on = on;
+                                }
+                            }
+                            "off" => {
+                                if let Some(off) = self.flag(option) {
+                                    cfg.notifications.on = !off;
+                                }
+                            }
+                            "replace-windows" => {
+                                if let Some(value) = self.flag(option) {
+                                    cfg.notifications.replace_windows = value;
+                                }
+                            }
+                            _ => self.unknown(option, "'notifications'", NOTIFICATION_KEYS),
+                        }
+                    }
+                }
                 _ => self.unknown(child, "'shell'", SHELL_KEYS),
             }
         }
@@ -98,6 +130,11 @@ impl Decoder {
                         self.arg_integer(option, BAR_HEIGHT_MIN as f64, BAR_HEIGHT_MAX as f64)
                     {
                         bar.height = height as u32;
+                    }
+                }
+                "autohide" => {
+                    if let Some(value) = self.flag(option) {
+                        bar.autohide = value;
                     }
                 }
                 zone @ ("left" | "center" | "right") => {
@@ -261,6 +298,29 @@ mod tests {
     fn height_bounds_are_inclusive() {
         assert_eq!(shell("shell { bar { height 16; }; }").bar.height, 16);
         assert_eq!(shell("shell { bar { height 128; }; }").bar.height, 128);
+    }
+
+    #[test]
+    fn autohide_and_notifications_are_decoded() {
+        let config = shell("shell { on; }");
+        assert!(config.bar.autohide);
+        assert!(config.notifications.on && config.notifications.replace_windows);
+        let config = shell(
+            "shell { bar { autohide false; }; notifications { replace-windows false; }; }",
+        );
+        assert!(!config.bar.autohide);
+        assert!(config.notifications.on && !config.notifications.replace_windows);
+        let config = shell("shell { notifications { off; }; }");
+        assert!(!config.notifications.on);
+        let decoded = load("shell { notifications { replace-window; }; }");
+        assert!(
+            decoded
+                .issues
+                .iter()
+                .any(|i| i.message.contains("did you mean 'replace-windows'")),
+            "{:?}",
+            decoded.issues
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The `shell { }` section: wiri-shell's bar, clock and OSD options, and whether wiri runs the
-//! shell at all.
+//! The `shell { }` section: wiri-shell's bar, clock, OSD and notification options, and whether
+//! wiri runs the shell at all.
 //!
 //! wiri parses and validates the section (one file, one reload path, errors in one place) and
 //! sends it to the shell as `{"type":"shell_config_changed","data":{"config":ShellConfig}}`.
@@ -20,6 +20,7 @@ pub struct ShellConfig {
     pub bar: ShellBarConfig,
     pub clock: ShellClockConfig,
     pub osd: ShellOsdConfig,
+    pub notifications: ShellNotificationsConfig,
 }
 
 impl Default for ShellConfig {
@@ -30,6 +31,7 @@ impl Default for ShellConfig {
             bar: ShellBarConfig::default(),
             clock: ShellClockConfig::default(),
             osd: ShellOsdConfig::default(),
+            notifications: ShellNotificationsConfig::default(),
         }
     }
 }
@@ -62,6 +64,8 @@ pub struct ShellBarConfig {
     pub position: ShellBarPosition,
     /// Logical pixels, [`BAR_HEIGHT_MIN`]..=[`BAR_HEIGHT_MAX`].
     pub height: u32,
+    /// Hide the bar until the pointer reaches its edge (reserves no screen space).
+    pub autohide: bool,
     pub left: Vec<ShellModule>,
     pub center: Vec<ShellModule>,
     pub right: Vec<ShellModule>,
@@ -75,9 +79,18 @@ impl Default for ShellBarConfig {
         Self {
             position: ShellBarPosition::Top,
             height: 32,
+            autohide: true,
             left: vec![ShellModule::Workspaces],
             center: vec![ShellModule::Title],
-            right: vec![ShellModule::KeyboardLayout, ShellModule::Clock],
+            right: vec![
+                ShellModule::Media,
+                ShellModule::Network,
+                ShellModule::Bluetooth,
+                ShellModule::Volume,
+                ShellModule::Battery,
+                ShellModule::KeyboardLayout,
+                ShellModule::Clock,
+            ],
         }
     }
 }
@@ -159,6 +172,24 @@ impl Default for ShellClockConfig {
 pub struct ShellOsdConfig {
     pub volume: bool,
     pub brightness: bool,
+}
+
+/// `notifications { on; replace-windows }`: the shell shows app notifications itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellNotificationsConfig {
+    pub on: bool,
+    /// Turn off Windows' own banners while the shell shows notifications.
+    pub replace_windows: bool,
+}
+
+impl Default for ShellNotificationsConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            replace_windows: true,
+        }
+    }
 }
 
 #[cfg(test)]

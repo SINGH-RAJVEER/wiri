@@ -177,15 +177,20 @@ shell {
     bar {
         position "top"        // "top" or "bottom"
         height 32             // 16 to 128 logical pixels
-        // Modules: workspaces, title, keyboard-layout, clock. Also accepted, and shown
-        // in a later release: volume, network, bluetooth, battery, media, tray.
+        // autohide false     // keep the bar shown and reserve its space
+        // Modules: workspaces, title, media, network, bluetooth, volume, battery,
+        // keyboard-layout, clock. Click one for its panel. Media, Bluetooth and
+        // battery hide themselves when there is nothing to show. ("tray" is
+        // accepted and shown in a later release.)
         left "workspaces"
         center "title"
-        right "keyboard-layout" "clock"
+        right "media" "network" "bluetooth" "volume" "battery" "keyboard-layout" "clock"
     }
     clock {
         format "%H:%M"        // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
     }
+    // osd { volume; brightness }   // the bar's own volume/brightness pop-ups
+    // notifications { replace-windows false }   // keep Windows' banners too
 }
 
 screenshot-path "~/Pictures/Screenshots/%Y-%m-%d %H-%M-%S.png"

@@ -460,21 +460,41 @@ shell {
     bar {
         position "top"          // "top" or "bottom"
         height 32               // 16 to 128 logical pixels
+        autohide                // reserve no space; show at the edge (default; `autohide false`)
         left "workspaces"
         center "title"
-        right "keyboard-layout" "clock"
+        right "media" "network" "bluetooth" "volume" "battery" "keyboard-layout" "clock"
     }
     clock { format "%H:%M"; }   // %H %M %S %I %p %a %A %d %b %B %m %Y %y %e %%
     osd { volume; brightness; } // replace the Windows volume / brightness display
+    notifications {
+        on                      // show app notifications in the bar's own pop-ups (default)
+        replace-windows         // turn Windows' banners off meanwhile (default)
+    }
 }
 ```
+
+By default the bar hides itself, like the taskbar's "automatically hide" setting: it reserves no
+screen space, slides out when the pointer touches its edge of the monitor, and hides again when
+the pointer leaves (not while one of its panels is open). It also shows for a moment on the
+monitor whose workspace changed. `autohide false` keeps it shown and reserves its space.
+
+Notifications are read from Windows' notification list, so they also stay in the Windows
+notification centre. With `replace-windows`, the shell turns off each app's Windows banner while it
+runs and restores every setting it changed when it stops, when the option is turned off, or on its
+next start after a crash (`wiri-shell --restore-notifications`).
 
 Without a `shell` block the bar is off. The bundled config for new installs turns it on, with
 `replace-taskbar` commented out. Each option left out keeps the default shown above (`osd`
 options default to off). A bar zone lists its modules in order, and a zone with none is empty.
-The modules are `workspaces`, `title`, `keyboard-layout` and `clock`. `volume`, `network`,
-`bluetooth`, `battery`, `media` and `tray` are also accepted and will be shown in a later
-release. A misspelled module, a height outside 16 to 128 or an empty clock format is an error,
+The modules are `workspaces`, `title`, `media`, `network`, `bluetooth`, `volume`, `battery`,
+`keyboard-layout` and `clock`; `tray` is also accepted and will be shown in a later release.
+Click `network`, `bluetooth`, `volume`, `battery` or `media` for its panel, with a link to the
+matching Windows Settings page. Media, Bluetooth and battery hide themselves when there is
+nothing playing, no adapter or no battery. Each module's system watcher runs only while the
+module is configured. The Wi-Fi network list needs Windows' location access for desktop apps
+(Settings > Privacy & security > Location); without it the panel shows the connected network
+only. The `osd` pop-ups do not yet hide Windows' own volume and brightness display. A misspelled module, a height outside 16 to 128 or an empty clock format is an error,
 like every other config error.
 
 Wiri looks for `wiri-shell.exe` next to `wiri.exe`, then on PATH. If it finds neither, it says
