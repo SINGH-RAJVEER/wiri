@@ -155,10 +155,14 @@ impl PanelKind {
             s.brightness.clone(),
         );
         match self {
-            PanelKind::Battery => vec![
-                cx.observe(&power, |p, _, cx| on_change(p, cx)),
-                cx.observe(&brightness, |p, _, cx| on_change(p, cx)),
-            ],
+            PanelKind::Battery => {
+                let caffeine = s.caffeine.clone();
+                vec![
+                    cx.observe(&power, |p, _, cx| on_change(p, cx)),
+                    cx.observe(&brightness, |p, _, cx| on_change(p, cx)),
+                    cx.observe(&caffeine, |_, _, cx| cx.notify()),
+                ]
+            }
             PanelKind::Volume => vec![cx.observe(&audio, |p, _, cx| on_change(p, cx))],
             PanelKind::Network => vec![cx.observe(&network, |p, _, cx| on_change(p, cx))],
             PanelKind::Bluetooth => vec![cx.observe(&bluetooth, |p, _, cx| on_change(p, cx))],
@@ -353,6 +357,7 @@ pub fn close(cx: &mut App) {
         appbar::set_panel_open(device, false);
     }
     services::set_panel_needs(Needs::default(), cx);
+    set_caffeine_panel_visible(false, cx);
     let Some(open) = open else {
         return;
     };
@@ -381,6 +386,7 @@ fn open(request: PanelRequest, cx: &mut App) {
     host.opening = Some((id, request.kind, request.device.clone()));
     request.kind.opening(cx);
     services::set_panel_needs(request.kind.needs(), cx);
+    set_caffeine_panel_visible(request.kind == PanelKind::Battery, cx);
     // An autohidden bar stays shown while its panel is open.
     appbar::set_panel_open(&request.device, true);
     cx.spawn(async move |cx| {
@@ -395,6 +401,11 @@ fn open(request: PanelRequest, cx: &mut App) {
         }
     })
     .detach();
+}
+
+fn set_caffeine_panel_visible(visible: bool, cx: &mut App) {
+    let caffeine = cx.global::<Services>().caffeine.clone();
+    caffeine.update(cx, |caffeine, cx| caffeine.set_panel_visible(visible, cx));
 }
 
 /// Runs in a foreground task: no gpui update is active between the steps.

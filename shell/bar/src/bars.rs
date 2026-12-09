@@ -1,7 +1,7 @@
 //! One bar window per monitor: opening them, and keeping the set in step with
 //! the connected monitors.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     point, px, size, App, AppContext, AsyncApp, Bounds, DisplayId, Entity,
@@ -13,6 +13,7 @@ use wiri_shell_core::ipc::CommandSender;
 use crate::appbar::{self, Geometry, NativeEvent};
 use crate::monitors::{self, Monitor};
 use crate::popup;
+use crate::services::Services;
 use crate::state::Store;
 use crate::ui::Bar;
 
@@ -48,7 +49,11 @@ pub async fn run(
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                while events.try_recv().is_ok() {}
+                while let Ok(event) = events.try_recv() {
+                    if let NativeEvent::Suspending(at) = event {
+                        stop_caffeine_on_suspend(cx, at);
+                    }
+                }
                 tracing::info!("displays changed");
                 reconcile(cx, &mut bars, &store, &commands);
             }
@@ -61,8 +66,16 @@ pub async fn run(
                     appbar::set_geometry(bar.hwnd(), geometry);
                 }
             }
+            NativeEvent::Suspending(at) => stop_caffeine_on_suspend(cx, at),
         }
     }
+}
+
+fn stop_caffeine_on_suspend(cx: &mut AsyncApp, at: Instant) {
+    let _ = cx.update(|cx| {
+        let caffeine = cx.global::<Services>().caffeine.clone();
+        caffeine.update(cx, |caffeine, cx| caffeine.suspending(at, cx));
+    });
 }
 
 /// Make the set of bars match the connected monitors.  New bars are opened
