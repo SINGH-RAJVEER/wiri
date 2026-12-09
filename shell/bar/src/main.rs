@@ -8,6 +8,8 @@ mod caffeine;
 mod clock;
 mod components;
 mod icons;
+mod keys;
+mod launcher;
 mod lifecycle;
 mod monitors;
 mod osd;
@@ -43,6 +45,8 @@ OPTIONS:
   --restore-notifications
                        restore Windows' notification banners left off by a
                        crashed run, then exit
+  --toggle-launcher    open (or close) the app launcher of the wiri-shell
+                       running in this session, then exit
   --exit-after <SECS>  debug: quit cleanly after SECS seconds
   -h, --help           print this help
 
@@ -54,6 +58,7 @@ struct Args {
     hide_taskbar: bool,
     restore_taskbar: bool,
     restore_notifications: bool,
+    toggle_launcher: bool,
     exit_after: Option<Duration>,
     help: bool,
 }
@@ -87,6 +92,7 @@ impl Args {
                 "--hide-taskbar" if inline.is_none() => out.hide_taskbar = true,
                 "--restore-taskbar" if inline.is_none() => out.restore_taskbar = true,
                 "--restore-notifications" if inline.is_none() => out.restore_notifications = true,
+                "--toggle-launcher" if inline.is_none() => out.toggle_launcher = true,
                 "-h" | "--help" => out.help = true,
                 _ => return Err(format!("unknown argument: {arg}")),
             }
@@ -143,6 +149,18 @@ fn main() -> ExitCode {
     if args.help {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    // Before the single-instance check (it talks to the running instance)
+    // and without the log file (the running instance's).
+    if args.toggle_launcher {
+        init_tracing(false);
+        return match launcher::signal_running_instance() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                tracing::error!("{e:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     // Before logging to the file, so a second instance can't truncate the
     // running one's log.
@@ -209,7 +227,11 @@ fn main() -> ExitCode {
     let (events_tx, events_rx) = async_channel::unbounded();
     appbar::set_event_sink(events_tx.clone());
 
-    let ipc::Subscription { updates, commands } = ipc::spawn(args.pipe.clone());
+    let ipc::Subscription {
+        updates,
+        keys,
+        commands,
+    } = ipc::spawn(args.pipe.clone());
     let exit_after = args.exit_after;
     let hide_taskbar = args.hide_taskbar;
 
@@ -221,9 +243,12 @@ fn main() -> ExitCode {
             taskbar,
             hide_taskbar,
             banners.clone(),
+            commands.clone(),
         );
         icons::init(cx);
         services::init(cx, &store, banners);
+        launcher::listen(cx);
+        cx.spawn(async move |cx| keys::run(keys, cx).await).detach();
 
         cx.on_app_quit(|_| {
             appbar::remove_all();
@@ -297,6 +322,8 @@ mod tests {
                 .restore_notifications
         );
         assert!(parse(&["--restore-notifications=1"]).is_err());
+        assert!(parse(&["--toggle-launcher"]).unwrap().toggle_launcher);
+        assert!(parse(&["--toggle-launcher=1"]).is_err());
         assert_eq!(a.pipe.as_deref(), Some("p"));
         assert_eq!(a.exit_after, Some(Duration::from_millis(500)));
         assert!(a.restore_taskbar);

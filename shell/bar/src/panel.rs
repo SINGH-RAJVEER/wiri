@@ -342,6 +342,21 @@ pub fn toggle(request: PanelRequest, cx: &mut App) {
     open(request, cx);
 }
 
+/// Open `request`'s panel unless it is already the one open (or opening) on
+/// that monitor; any other open panel closes first.
+pub fn show(request: PanelRequest, cx: &mut App) {
+    let host = cx.default_global::<PanelHost>();
+    let same = |kind: PanelKind, device: &str| kind == request.kind && device == request.device;
+    let already = host.open.as_ref().is_some_and(|o| same(o.kind, &o.device))
+        || host
+            .opening
+            .as_ref()
+            .is_some_and(|(_, kind, device)| same(*kind, device));
+    if !already {
+        toggle(request, cx);
+    }
+}
+
 /// Close the open panel, if any (and cancel one being opened). Runs in a
 /// task, so it is safe from anywhere, including the panel's own handlers.
 pub fn close(cx: &mut App) {
@@ -495,6 +510,7 @@ fn open_now(id: u64, request: PanelRequest, cx: &mut AsyncApp) -> anyhow::Result
     let _ = handle.update(cx, |panel, window, cx| {
         panel.hwnd = hwnd.0 as isize;
         panel.window_height = rect.height();
+        panel.foreground = foreground;
         window.focus(&panel.focus);
         cx.notify();
     });
@@ -530,6 +546,11 @@ pub struct Panel {
     window_height: i32,
     /// The panel has been the active window: losing that closes it.
     was_active: bool,
+    /// It took the foreground when shown. A panel that could not (opened by
+    /// a key wiri reported, without foreground rights) may still be made
+    /// the active window of our own thread and lose that to the panel it
+    /// replaced being destroyed; only a real foreground loss closes it.
+    foreground: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -545,7 +566,8 @@ impl Panel {
             cx.observe_window_activation(window, |panel, window, cx| {
                 if window.is_window_active() {
                     panel.was_active = true;
-                } else if panel.was_active {
+                    panel.foreground |= popup::is_foreground(panel.hwnd);
+                } else if panel.was_active && panel.foreground {
                     tracing::debug!("panel deactivated: closing");
                     close(cx);
                 }
@@ -561,6 +583,7 @@ impl Panel {
             hwnd: 0,
             window_height: 0,
             was_active: false,
+            foreground: false,
             _subscriptions,
         }
     }

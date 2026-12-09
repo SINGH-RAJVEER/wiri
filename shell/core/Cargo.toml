@@ -24,6 +24,8 @@ provider-network = []
 # Also gates `banners` (turning Windows' notification banners off and back on).
 provider-notifications = []
 provider-power = []
+# The app launcher's data (`apps`): AppsFolder index, launch, icons, matching.
+apps = []
 all-providers = [
     "provider-audio",
     "provider-bluetooth",

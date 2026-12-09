@@ -137,6 +137,16 @@ pub fn for_osd() -> Option<(Monitor, Rect)> {
     })
 }
 
+/// The monitor under the mouse cursor (else the nearest), with its work
+/// area: where a keyboard shortcut opens its window.
+pub fn under_cursor() -> Option<(Monitor, Rect)> {
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        describe_with_work_area(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
 /// The monitor of the foreground window, with its work area.
 pub fn of_foreground() -> Option<(Monitor, Rect)> {
     unsafe {

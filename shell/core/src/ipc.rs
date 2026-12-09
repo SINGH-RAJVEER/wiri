@@ -7,8 +7,10 @@
 //! let sub = wiri_shell_core::ipc::spawn(None);   // None: WIRI_PIPE or the default pipe name
 //! // sub.updates: async_channel::Receiver<ShellState>; a full state after every change,
 //! //              and `connected: false` while the daemon is unreachable (it reconnects).
+//! // sub.keys: async_channel::Receiver<ShellKey>; each claimed key wiri reports.
 //! // sub.commands: CommandSender (Clone + Send); `send` never blocks the caller.
 //! sub.commands.send(Command::FocusWorkspace { id });
+//! sub.commands.send(Command::ShellClaims(vec![Claim::Launcher]));
 //! ```
 //!
 //! Two std threads do the work:
@@ -31,10 +33,23 @@
 //!   changed meanwhile arrives in the new daemon's replay.  It retries after
 //!   250 ms, doubling to 5 s.  It exits
 //!   when `updates` is closed (checked on every publish and between retries).
+//!   `shell_key` events are not state: each goes to `keys` (capacity
+//!   [`KEY_BACKLOG`]; a key that finds it full is dropped) as soon as it is
+//!   read.  After every acked subscription it tells the command thread the
+//!   daemon is (back) up.
 //! - **commands**: takes [`Command`]s off an unbounded channel and sends each in
 //!   niri's typed `Action` form on one persistent request connection (the event
 //!   connection is dedicated to events), reconnecting when that connection is
 //!   gone.  It exits when every [`CommandSender`] is dropped.
+//!
+//! **Claims.** wiri keeps a connection's `ShellClaims` only while that
+//! connection is open, so a daemon restart loses them.  The command thread
+//! remembers the last set sent and, when the event thread reports a new
+//! subscription (the only sign of a restart that costs nothing while idle:
+//! the command connection is never read between requests), sends it again;
+//! a write to the old daemon's connection fails and is retried on a new one.
+//! Re-sending to a daemon that never went away is harmless (the set replaces
+//! itself).
 
 mod events;
 mod pipe_name;
@@ -46,7 +61,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tracing::{debug, info, trace, warn};
 
-use crate::model::{Command, ShellState};
+use crate::model::{Claim, Command, ShellKey, ShellState};
 use events::{Applied, Tracker};
 
 pub use pipe_name::PIPE_ENV_VAR;
@@ -55,18 +70,32 @@ pub use pipe_name::PIPE_ENV_VAR;
 /// exit when both channels are closed.
 pub struct Subscription {
     pub updates: async_channel::Receiver<ShellState>,
+    /// Claimed keys wiri reported, in order.
+    pub keys: async_channel::Receiver<ShellKey>,
     pub commands: CommandSender,
+}
+
+/// How many reported keys may wait for the bar before new ones are dropped.
+pub const KEY_BACKLOG: usize = 32;
+
+/// What the command thread takes off its channel.
+#[derive(Debug)]
+enum Request {
+    Command(Command),
+    /// The event thread's subscription was acked: the daemon is up, maybe a
+    /// new one; re-send the claims.
+    Subscribed,
 }
 
 #[derive(Clone)]
 pub struct CommandSender {
-    tx: async_channel::Sender<Command>,
+    tx: async_channel::Sender<Request>,
 }
 
 impl CommandSender {
     /// Queue a command for the daemon.  Never blocks; drops it if the client is gone.
     pub fn send(&self, command: Command) {
-        let _ = self.tx.try_send(command);
+        let _ = self.tx.try_send(Request::Command(command));
     }
 }
 
@@ -76,12 +105,21 @@ pub fn spawn(pipe: Option<String>) -> Subscription {
     info!(%pipe, "wiri IPC client starting");
 
     let (updates_tx, updates_rx) = async_channel::bounded(1);
+    let (keys_tx, keys_rx) = async_channel::bounded(KEY_BACKLOG);
     let (commands_tx, commands_rx) = async_channel::unbounded();
+    // Weak, so the command thread still exits when every `CommandSender` is gone.
+    let subscribed = commands_tx.downgrade();
 
     let event_pipe = pipe.clone();
     std::thread::Builder::new()
         .name("wiri-shell-ipc-events".into())
-        .spawn(move || run_events(&event_pipe, &updates_tx))
+        .spawn(move || {
+            let sinks = Sinks {
+                keys: &keys_tx,
+                subscribed: &subscribed,
+            };
+            run_events(&event_pipe, &updates_tx, &sinks)
+        })
         .expect("spawn the IPC event thread");
     std::thread::Builder::new()
         .name("wiri-shell-ipc-commands".into())
@@ -90,6 +128,7 @@ pub fn spawn(pipe: Option<String>) -> Subscription {
 
     Subscription {
         updates: updates_rx,
+        keys: keys_rx,
         commands: CommandSender { tx: commands_tx },
     }
 }
@@ -129,6 +168,32 @@ impl Publisher<'_> {
     }
 }
 
+/// Where the event thread sends what is not state.
+struct Sinks<'a> {
+    keys: &'a async_channel::Sender<ShellKey>,
+    /// The command thread, told after every acked subscription.
+    subscribed: &'a async_channel::WeakSender<Request>,
+}
+
+impl Sinks<'_> {
+    fn key(&self, key: ShellKey) {
+        match self.keys.try_send(key) {
+            Ok(()) => {}
+            Err(async_channel::TrySendError::Full(_)) => {
+                warn!(?key, "the bar is not taking keys; dropped one")
+            }
+            // Nobody listens for keys (a client without a bar).
+            Err(async_channel::TrySendError::Closed(_)) => {}
+        }
+    }
+
+    fn subscribed(&self) {
+        if let Some(tx) = self.subscribed.upgrade() {
+            let _ = tx.try_send(Request::Subscribed);
+        }
+    }
+}
+
 /// How one connection ended.
 enum SessionEnd {
     /// The `updates` receiver is gone.
@@ -137,7 +202,7 @@ enum SessionEnd {
     Lost { subscribed: bool, reason: String },
 }
 
-fn run_events(pipe: &str, tx: &async_channel::Sender<ShellState>) {
+fn run_events(pipe: &str, tx: &async_channel::Sender<ShellState>, sinks: &Sinks<'_>) {
     let mut publisher = Publisher { tx, last: None };
     let mut backoff = BACKOFF_FIRST;
     let mut logged_failure = false;
@@ -146,7 +211,7 @@ fn run_events(pipe: &str, tx: &async_channel::Sender<ShellState>) {
     loop {
         let mut tracker = Tracker::default();
         tracker.state.config = config.take();
-        let end = event_session(pipe, &mut publisher, &mut tracker);
+        let end = event_session(pipe, &mut publisher, &mut tracker, sinks);
         config = tracker.state.config.take();
         match end {
             SessionEnd::ReceiverClosed => break,
@@ -216,7 +281,12 @@ fn read_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<Op
 
 /// One connection: subscribe, then apply events to `tracker` (which starts
 /// disconnected, holding only the config kept from before) and publish.
-fn event_session(pipe: &str, publisher: &mut Publisher<'_>, tracker: &mut Tracker) -> SessionEnd {
+fn event_session(
+    pipe: &str,
+    publisher: &mut Publisher<'_>,
+    tracker: &mut Tracker,
+    sinks: &Sinks<'_>,
+) -> SessionEnd {
     let lost = |subscribed: bool, reason: String| SessionEnd::Lost { subscribed, reason };
 
     let mut file = match open_pipe(pipe) {
@@ -243,6 +313,7 @@ fn event_session(pipe: &str, publisher: &mut Publisher<'_>, tracker: &mut Tracke
         );
     }
     debug!(%ack, "subscribed to wiri's event stream");
+    sinks.subscribed();
 
     tracker.state.connected = true;
     loop {
@@ -265,6 +336,10 @@ fn event_session(pipe: &str, publisher: &mut Publisher<'_>, tracker: &mut Tracke
         };
         match tracker.apply_line(text) {
             Ok(Applied::Known) => trace!(event = %text, "applied"),
+            Ok(Applied::Key(key)) => {
+                debug!(?key, "shell key");
+                sinks.key(key);
+            }
             Ok(Applied::Ignored) => {}
             Err(error) => debug!(%error, line = %text, "ignoring a malformed event line"),
         }
@@ -286,12 +361,42 @@ pub(crate) fn command_json(command: &Command) -> Value {
         Command::FocusWindow { id } => json!({"Action":{"FocusWindow":{"id":id}}}),
         // niri's `ToggleOverview {}`; wiri runs `toggle-overview`.
         Command::ToggleOverview => json!({"Action":{"ToggleOverview":{}}}),
+        // wiri's own request (wiri dialect only), not an `Action`.
+        Command::ShellClaims(claims) => {
+            let names: Vec<&str> = claims.iter().map(|c| c.name()).collect();
+            json!({"ShellClaims":{"claims":names}})
+        }
     }
 }
 
-fn run_commands(pipe: &str, rx: &async_channel::Receiver<Command>) {
+/// What the command thread sends for one request: the command, or the
+/// remembered claims after a (re)subscription (`None`: nothing to re-send).
+/// Updates `claims` when the command is a new set.
+fn next_command(request: Request, claims: &mut Vec<Claim>) -> Option<Command> {
+    match request {
+        Request::Command(command) => {
+            if let Command::ShellClaims(set) = &command {
+                claims.clone_from(set);
+            }
+            Some(command)
+        }
+        // A new daemon starts with no claims, so an empty set needs no message.
+        Request::Subscribed if claims.is_empty() => None,
+        Request::Subscribed => {
+            debug!(?claims, "re-sending the shell's claims");
+            Some(Command::ShellClaims(claims.clone()))
+        }
+    }
+}
+
+fn run_commands(pipe: &str, rx: &async_channel::Receiver<Request>) {
     let mut connection: Option<BufReader<File>> = None;
-    while let Ok(command) = rx.recv_blocking() {
+    // The last claims sent (or meant to be), kept for the next daemon.
+    let mut claims = Vec::new();
+    while let Ok(request) = rx.recv_blocking() {
+        let Some(command) = next_command(request, &mut claims) else {
+            continue;
+        };
         let mut line = command_json(&command).to_string();
         line.push('\n');
         match send_request(pipe, &mut connection, &line) {
@@ -362,6 +467,48 @@ mod tests {
             command_json(&Command::ToggleOverview).to_string(),
             r#"{"Action":{"ToggleOverview":{}}}"#
         );
+    }
+
+    #[test]
+    fn claims_use_wiris_own_request() {
+        assert_eq!(
+            command_json(&Command::ShellClaims(vec![
+                Claim::VolumeKeys,
+                Claim::QuickSettings,
+                Claim::TaskbarKeys,
+                Claim::Launcher,
+            ]))
+            .to_string(),
+            r#"{"ShellClaims":{"claims":["volume-keys","quick-settings","taskbar-keys","launcher"]}}"#
+        );
+        assert_eq!(
+            command_json(&Command::ShellClaims(vec![])).to_string(),
+            r#"{"ShellClaims":{"claims":[]}}"#
+        );
+    }
+
+    #[test]
+    fn claims_are_remembered_and_resent_after_a_subscription() {
+        let mut claims = Vec::new();
+        // Nothing claimed yet: a (re)subscription sends nothing.
+        assert_eq!(next_command(Request::Subscribed, &mut claims), None);
+        let set = vec![Claim::Launcher, Claim::VolumeKeys];
+        assert_eq!(
+            next_command(Request::Command(Command::ShellClaims(set.clone())), &mut claims),
+            Some(Command::ShellClaims(set.clone()))
+        );
+        // Other commands pass through and keep the claims.
+        assert_eq!(
+            next_command(Request::Command(Command::ToggleOverview), &mut claims),
+            Some(Command::ToggleOverview)
+        );
+        assert_eq!(
+            next_command(Request::Subscribed, &mut claims),
+            Some(Command::ShellClaims(set))
+        );
+        // Releasing them: nothing to re-send afterwards.
+        next_command(Request::Command(Command::ShellClaims(vec![])), &mut claims);
+        assert_eq!(next_command(Request::Subscribed, &mut claims), None);
     }
 
     #[test]

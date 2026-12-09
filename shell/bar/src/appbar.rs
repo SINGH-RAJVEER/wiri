@@ -403,6 +403,24 @@ pub fn set_panel_open(device: &str, open: bool) {
     post_to_device(device, MSG_PANEL, open as usize);
 }
 
+/// The screen rect of a monitor's bar as it is when shown (an autohidden
+/// bar's full strip, not its sliver), to anchor a panel opened from the
+/// keyboard. `None` when that monitor has no bar. UI thread.
+pub fn shown_rect(device: &str) -> Option<Rect> {
+    let bars: Vec<isize> = REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    bars.into_iter().find_map(|raw| {
+        let hwnd = HWND(raw as *mut _);
+        let state = native(refdata_of(hwnd)).filter(|s| s.device == device)?;
+        let geometry = state.geometry.get();
+        if geometry.autohide {
+            let height = geometry.height_px(state.dpi.get());
+            Some(geometry.autohide_rect(state.monitor.get(), height, true))
+        } else {
+            popup_rect(hwnd)
+        }
+    })
+}
+
 /// Show an autohidden bar briefly (the workspace changed on its monitor).
 /// Not while a full-screen app covers the monitor. UI thread.
 pub fn flash(device: &str) {

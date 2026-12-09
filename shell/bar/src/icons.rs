@@ -144,6 +144,10 @@ pub const PREVIOUS: char = '\u{E892}';
 
 /// A bell (Ringer): a notification without an app icon.
 pub const NOTIFICATION: char = '\u{EA8F}';
+/// Magnifier (Search): the launcher's text field.
+pub const SEARCH: char = '\u{E721}';
+/// A generic app (AppIconDefault), while an app's own icon loads.
+pub const APP: char = '\u{ECAA}';
 /// Gear (Settings).
 pub const SETTINGS: char = '\u{E713}';
 /// Chevrons (ChevronUp/Down/Left/Right), for expandable rows; no panel

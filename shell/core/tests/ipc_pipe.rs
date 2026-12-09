@@ -16,7 +16,7 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use wiri_shell_core::{Command, ShellState};
+use wiri_shell_core::{Claim, Command, ShellKey, ShellState};
 
 fn unique_pipe() -> String {
     static N: AtomicU32 = AtomicU32::new(0);
@@ -335,4 +335,123 @@ fn commands_are_sent_as_typed_actions_and_survive_a_closed_connection() {
     assert_eq!(recv(), json!({"Action":{"FocusWindow":{"id":328756}}}));
     sender.send(Command::ToggleOverview);
     assert_eq!(recv(), json!({"Action":{"ToggleOverview":{}}}));
+}
+
+/// A daemon "generation": acks subscriptions (then sends `events`) and
+/// forwards every request line, until [`Generation::stop`] drops every
+/// connection as a daemon that exits would.
+struct Generation {
+    name: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The next JSON line, or `None` once `stop` is set or the client went away.
+/// Polls (test code): a blocking read cannot be interrupted from another
+/// thread, since synchronous I/O on one pipe handle is serialised.
+fn read_json_until(conn: &mut Conn, stop: &std::sync::atomic::AtomicBool) -> Option<Value> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        if conn.0.buffer().contains(&b'\n') {
+            return conn.read_json();
+        }
+        let mut available = 0u32;
+        let handle = HANDLE(conn.0.get_ref().as_raw_handle());
+        if unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }.is_err() {
+            return None;
+        }
+        if available > 0 {
+            return conn.read_json();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+impl Generation {
+    fn start(name: &str, events: Vec<Value>, requests: mpsc::Sender<Value>) -> Generation {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (pipe, stopped) = (name.to_string(), stop.clone());
+        let mut current = Instance::create(name);
+        std::thread::spawn(move || loop {
+            let spare = Instance::create(&pipe);
+            let mut conn = current.accept();
+            current = spare;
+            if stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let (events, requests, stop) = (events.clone(), requests.clone(), stopped.clone());
+            // Each connection ends (is closed) when `stop` is set.
+            std::thread::spawn(move || {
+                let Some(first) = read_json_until(&mut conn, &stop) else { return };
+                if first["type"] == "subscribe_events" {
+                    conn.send(&[ack()]);
+                    conn.send(&events);
+                    let _ = read_json_until(&mut conn, &stop);
+                    return;
+                }
+                let mut next = Some(first);
+                while let Some(request) = next {
+                    let _ = requests.send(request);
+                    conn.send(&[json!({"Ok":"Handled"})]);
+                    next = read_json_until(&mut conn, &stop);
+                }
+            });
+        });
+        Generation {
+            name: name.to_string(),
+            stop,
+        }
+    }
+
+    fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the listener so it sees `stop` and drops its spare instance.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.name);
+    }
+}
+
+#[test]
+fn claims_are_resent_to_a_restarted_daemon_and_keys_arrive() {
+    let name = unique_pipe();
+    let (requests_tx, requests_rx) = mpsc::channel::<Value>();
+    let recv = || {
+        requests_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a request")
+    };
+    let first = Generation::start(
+        &name,
+        vec![
+            json!({"type":"shell_key","data":{"key":"launcher"}}),
+            json!({"type":"shell_key","data":{"key":"from_the_future"}}),
+            json!({"type":"shell_key","data":{"key":"volume_up"}}),
+        ],
+        requests_tx.clone(),
+    );
+    let sub = wiri_shell_core::ipc::spawn(Some(name.clone()));
+    wait_for(&sub.updates, "the subscription", |s| s.connected);
+    let key = || sub.keys.recv_blocking().expect("a key");
+    assert_eq!(key(), ShellKey::Launcher);
+    assert_eq!(key(), ShellKey::VolumeUp, "unknown keys are skipped");
+
+    sub.commands
+        .send(Command::ShellClaims(vec![Claim::Launcher, Claim::VolumeKeys]));
+    let expected = json!({"ShellClaims":{"claims":["launcher","volume-keys"]}});
+    assert_eq!(recv(), expected);
+
+    // The daemon restarts: every connection drops, then a new one listens.
+    first.stop();
+    wait_for(&sub.updates, "the disconnect", |s| !s.connected);
+    let _second = Generation::start(&name, vec![], requests_tx);
+    wait_for(&sub.updates, "the reconnect", |s| s.connected);
+    // Unasked, the claims reach the new daemon.
+    assert_eq!(recv(), expected);
 }

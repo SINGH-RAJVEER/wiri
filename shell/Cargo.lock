@@ -5785,6 +5785,7 @@ dependencies = [
  "anyhow",
  "async-channel 2.5.0",
  "gpui",
+ "image",
  "raw-window-handle",
  "tracing",
  "tracing-subscriber",

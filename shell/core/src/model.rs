@@ -133,4 +133,66 @@ pub enum Command {
     FocusWindow { id: u64 },
     /// `toggle-overview`.
     ToggleOverview,
+    /// wiri's `ShellClaims`: the keys wiri should swallow and report as
+    /// [`ShellKey`] events while this connection is open. Replaces the
+    /// previous set; an empty list releases them. The IPC client re-sends the
+    /// last set after every reconnect.
+    ShellClaims(Vec<Claim>),
+}
+
+/// A group of keys the shell asks wiri to take from Windows
+/// (`{"ShellClaims":{"claims":[...]}}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Claim {
+    /// The volume keys (`volume_up`, `volume_down`, `volume_mute`).
+    VolumeKeys,
+    /// Win+A (`quick_settings`), Win+Ctrl+V and wiri's volume-flyout action
+    /// (`volume_panel`).
+    QuickSettings,
+    /// Win+T and Win+B (`show_bar`).
+    TaskbarKeys,
+    /// wiri's `toggle-start-menu` action and a lone Win tap (`launcher`).
+    Launcher,
+}
+
+impl Claim {
+    /// The name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Claim::VolumeKeys => "volume-keys",
+            Claim::QuickSettings => "quick-settings",
+            Claim::TaskbarKeys => "taskbar-keys",
+            Claim::Launcher => "launcher",
+        }
+    }
+}
+
+/// A claimed key wiri swallowed and reported (`{"type":"shell_key",
+/// "data":{"key":"volume_up"}}`). Not state: each one is an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellKey {
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    QuickSettings,
+    VolumePanel,
+    ShowBar,
+    Launcher,
+}
+
+impl ShellKey {
+    /// The event's `key`; `None` for a name this shell does not know (a newer
+    /// wiri), which is ignored.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "volume_up" => ShellKey::VolumeUp,
+            "volume_down" => ShellKey::VolumeDown,
+            "volume_mute" => ShellKey::VolumeMute,
+            "quick_settings" => ShellKey::QuickSettings,
+            "volume_panel" => ShellKey::VolumePanel,
+            "show_bar" => ShellKey::ShowBar,
+            "launcher" => ShellKey::Launcher,
+            _ => return None,
+        })
+    }
 }

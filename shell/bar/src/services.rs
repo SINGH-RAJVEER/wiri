@@ -242,6 +242,11 @@ const CONFIG_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 impl Global for Services {}
 
 impl Services {
+    /// The store whose config decides what runs.
+    pub fn store(&self) -> &Entity<Store> {
+        &self.store
+    }
+
     /// Re-render `V` whenever any feed the bar draws changes (a widget's
     /// render then reads the feed it needs). Brightness has no bar module.
     pub fn observe_all<V: 'static>(cx: &mut Context<V>) -> Vec<Subscription> {

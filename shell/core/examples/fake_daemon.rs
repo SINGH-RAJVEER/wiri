@@ -1,7 +1,9 @@
 //! A stand-in for wiri's IPC pipe, for trying the bar without the daemon:
 //! it serves an event subscription with a small replay (two workspaces, a
 //! window, keyboard layouts) followed by `shell_config_changed`, then sends
-//! further configs on a schedule.  Requests are answered `{"Ok":"Handled"}`.
+//! further configs on a schedule.  Requests are answered `{"Ok":"Handled"}`;
+//! a `ShellClaims` request is logged as `fake_daemon: claims [...]`, and the
+//! connection's claims are forgotten when it closes, as wiri does.
 //!
 //! ```text
 //! cargo run -p wiri-shell-core --example fake_daemon -- <PIPE> <OUTPUT> <CONFIG> [<SECS> <CONFIG>]...
@@ -11,8 +13,10 @@
 //! `OUTPUT` is the monitor device the workspaces are on (`\\.\DISPLAY1`);
 //! each `CONFIG` is the JSON of a `ShellConfig` (or `@file` holding it), or
 //! `switch:<ID>` to make workspace 1, 2 or 3 the active one instead (as a
-//! workspace switch in wiri would), and each `SECS` the delay before the next
-//! one is sent.  It serves until killed.
+//! workspace switch in wiri would), or `key:<NAME>` to send
+//! `{"type":"shell_key","data":{"key":"<NAME>"}}` (`launcher`,
+//! `quick_settings`, `volume_up`, ...), as wiri does for a claimed key; each
+//! `SECS` is the delay before the next one is sent.  It serves until killed.
 #![cfg(windows)]
 
 use std::fs::File;
@@ -86,13 +90,24 @@ fn serve(mut conn: File, output: String, schedule: Vec<(Duration, Value)>) {
     let first: Value = serde_json::from_str(line.trim_end()).unwrap_or(Value::Null);
     if first["type"] != "subscribe_events" {
         // A request connection: answer every line.
+        let mut claimed = false;
         loop {
-            eprintln!("fake_daemon: request {}", line.trim_end());
+            let request: Value = serde_json::from_str(line.trim_end()).unwrap_or(Value::Null);
+            match request.get("ShellClaims") {
+                Some(claims) => {
+                    claimed = true;
+                    eprintln!("fake_daemon: claims {}", claims["claims"]);
+                }
+                None => eprintln!("fake_daemon: request {}", line.trim_end()),
+            }
             if send(&mut conn, &json!({"Ok":"Handled"})).is_err() {
                 return;
             }
             line.clear();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                if claimed {
+                    eprintln!("fake_daemon: claims released (connection closed)");
+                }
                 return;
             }
         }
@@ -107,9 +122,14 @@ fn serve(mut conn: File, output: String, schedule: Vec<(Duration, Value)>) {
     }
     for (delay, config) in schedule {
         std::thread::sleep(delay);
-        let event = match config.as_str().and_then(|s| s.strip_prefix("switch:")) {
-            Some(id) => workspaces(&output, id.parse().expect("switch:<ID>")),
-            None => config_event(&config),
+        let event = match config.as_str() {
+            Some(s) if s.starts_with("switch:") => {
+                workspaces(&output, s["switch:".len()..].parse().expect("switch:<ID>"))
+            }
+            Some(s) if s.starts_with("key:") => {
+                json!({"type":"shell_key","data":{"key":&s["key:".len()..]}})
+            }
+            _ => config_event(&config),
         };
         eprintln!("fake_daemon: sending {event}");
         if send(&mut conn, &event).is_err() {
@@ -151,7 +171,7 @@ fn main() {
 
 /// JSON, or `@path` to a file holding it (easier to pass from a script).
 fn parse(config: &str) -> Value {
-    if config.starts_with("switch:") {
+    if config.starts_with("switch:") || config.starts_with("key:") {
         return Value::String(config.to_string());
     }
     let text = match config.strip_prefix('@') {

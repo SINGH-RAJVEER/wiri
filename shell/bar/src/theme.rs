@@ -93,6 +93,16 @@ pub struct Theme {
     pub osd_height: Pixels,
     /// Between the bottom of the work area and the OSD.
     pub osd_bottom_offset: Pixels,
+
+    // Launcher.
+    /// The launcher's card width.
+    pub launcher_width: Pixels,
+    /// Its search text.
+    pub launcher_text_size: Pixels,
+    /// One result row.
+    pub launcher_row_height: Pixels,
+    /// An app icon in a result row.
+    pub launcher_icon_size: Pixels,
 }
 
 impl Theme {
@@ -212,6 +222,10 @@ impl Theme {
             osd_width: px(220.),
             osd_height: px(52.),
             osd_bottom_offset: px(64.),
+            launcher_width: px(560.),
+            launcher_text_size: px(18.),
+            launcher_row_height: px(40.),
+            launcher_icon_size: px(24.),
         }
     }
 }

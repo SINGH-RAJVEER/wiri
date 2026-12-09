@@ -2,7 +2,8 @@
 //!
 //! Events arrive in wiri's adjacent envelope, `{"type":"<name>","data":{...}}`
 //! (§3.2).  The state events of §6.2 replace or patch the model, and
-//! `shell_config_changed` replaces [`ShellState::config`]; every other event
+//! `shell_config_changed` replaces [`ShellState::config`]; `shell_key` is not
+//! state but an action, handed back as [`Applied::Key`]; every other event
 //! (wiri's legacy `window_focused`, `workspace_switched`, ..., and
 //! `config_loaded`, `window_layouts_changed` which the shell does not use) is
 //! ignored.
@@ -11,14 +12,16 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::ShellConfig;
-use crate::model::{ShellState, Window, Workspace};
+use crate::model::{ShellKey, ShellState, Window, Workspace};
 
 /// What applying one line did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Applied {
     /// A §6.2 event the shell keeps.
     Known,
-    /// Any other event: ignored.
+    /// A claimed key wiri swallowed (`shell_key`); the state is unchanged.
+    Key(ShellKey),
+    /// Any other event (or a `shell_key` this shell does not know): ignored.
     Ignored,
 }
 
@@ -118,6 +121,12 @@ struct OverviewOpenedOrClosed {
 #[derive(Deserialize)]
 struct ShellConfigChanged {
     config: ShellConfig,
+}
+
+/// `{"key":"volume_up"}`.
+#[derive(Deserialize)]
+struct ShellKeyEvent {
+    key: String,
 }
 
 fn parse<T:serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
@@ -233,6 +242,10 @@ impl Tracker {
             "shell_config_changed" => {
                 let e: ShellConfigChanged = parse(data)?;
                 state.config = Some(e.config);
+            }
+            "shell_key" => {
+                let e: ShellKeyEvent = parse(data)?;
+                return Ok(ShellKey::from_name(&e.key).map_or(Applied::Ignored, Applied::Key));
             }
             _ => return Ok(Applied::Ignored),
         }
@@ -545,6 +558,33 @@ mod tests {
         assert!(!Module::Unknown.is_implemented());
         assert!(!Module::Tray.is_implemented());
         assert!(Module::Clock.is_implemented());
+    }
+
+    #[test]
+    fn shell_keys_are_actions_not_state() {
+        let mut t = replayed();
+        let before = t.state.clone();
+        for (name, key) in [
+            ("volume_up", ShellKey::VolumeUp),
+            ("volume_down", ShellKey::VolumeDown),
+            ("volume_mute", ShellKey::VolumeMute),
+            ("quick_settings", ShellKey::QuickSettings),
+            ("volume_panel", ShellKey::VolumePanel),
+            ("show_bar", ShellKey::ShowBar),
+            ("launcher", ShellKey::Launcher),
+        ] {
+            let line = format!(r#"{{"type":"shell_key","data":{{"key":"{name}"}}}}"#);
+            assert_eq!(t.apply_line(&line).unwrap(), Applied::Key(key), "{name}");
+        }
+        // A key from a newer wiri is ignored; a malformed one is an error.
+        assert_eq!(
+            t.apply_line(r#"{"type":"shell_key","data":{"key":"notification_centre"}}"#)
+                .unwrap(),
+            Applied::Ignored
+        );
+        assert!(t.apply_line(r#"{"type":"shell_key","data":{}}"#).is_err());
+        assert!(t.apply_line(r#"{"type":"shell_key","data":{"key":3}}"#).is_err());
+        assert_eq!(t.state, before);
     }
 
     #[test]

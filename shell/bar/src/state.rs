@@ -12,15 +12,19 @@
 //! gpui update: a new clock format restarts the clock task; a new bar position
 //! or height is signalled to the bars task (`NativeEvent::GeometryChanged`),
 //! which repositions the app bars; `replace_taskbar` hides or shows the
-//! taskbar through [`Taskbar`].
+//! taskbar through [`Taskbar`]; a change of the keys to claim
+//! ([`keys::claims_for`]) is sent to wiri (only while connected: the IPC
+//! client re-sends the last set itself after a reconnect).
 
 use gpui::{App, AppContext, Context, Entity, Task};
 use wiri_shell_core::clock::{self as fmt, Tick};
-use wiri_shell_core::ShellState;
+use wiri_shell_core::ipc::CommandSender;
+use wiri_shell_core::{Command, ShellState};
 
 use crate::appbar::{self, Geometry, NativeEvent};
 use crate::banner_guard::{self, BannerSlot};
 use crate::clock;
+use crate::keys;
 use crate::taskbar::{self, Taskbar};
 
 pub struct Store {
@@ -67,7 +71,8 @@ pub fn flash_outputs(before: &ShellState, after: &ShellState) -> Vec<String> {
 
 impl Store {
     /// Create the store and start feeding it.  `bars` receives
-    /// `GeometryChanged`; `hide_taskbar` is the `--hide-taskbar` override.
+    /// `GeometryChanged`; `hide_taskbar` is the `--hide-taskbar` override;
+    /// `commands` takes the claims.
     pub fn start(
         cx: &mut App,
         updates: async_channel::Receiver<ShellState>,
@@ -75,6 +80,7 @@ impl Store {
         taskbar: Taskbar,
         hide_taskbar: bool,
         banners: BannerSlot,
+        commands: CommandSender,
     ) -> Entity<Store> {
         let store = cx.new(|cx| {
             let mut store = Store {
@@ -90,18 +96,28 @@ impl Store {
         // wiri's event stream → store.
         let weak = store.downgrade();
         cx.spawn(async move |cx| {
+            // The claims last sent; a new daemon starts with none.
+            let mut claimed = Vec::new();
             while let Ok(shell) = updates.recv().await {
-                let Ok((geometry_changed, want_hidden, flashes, quiet)) =
+                let Ok((geometry_changed, want_hidden, flashes, quiet, claims)) =
                     weak.update(cx, |store, cx| {
                         let flashes = flash_outputs(&store.shell, &shell);
                         let changed = store.apply(shell, cx);
                         let want = taskbar::want_hidden(store.shell.config(), hide_taskbar);
                         let quiet = banner_guard::want_suppressed(&store.shell);
-                        (changed, want, flashes, quiet)
+                        let claims = store.shell.connected.then(|| {
+                            keys::claims_for(store.shell.config.as_ref(), hide_taskbar)
+                        });
+                        (changed, want, flashes, quiet, claims)
                     })
                 else {
                     break;
                 };
+                if let Some(claims) = claims.filter(|c| *c != claimed) {
+                    tracing::info!(?claims, "claiming keys");
+                    claimed.clone_from(&claims);
+                    commands.send(Command::ShellClaims(claims));
+                }
                 // An autohidden bar shows briefly where the workspace changed.
                 for device in &flashes {
                     appbar::flash(device);

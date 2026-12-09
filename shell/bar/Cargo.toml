@@ -16,6 +16,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 # The providers the bar's widgets draw from (one Cargo feature each).
 wiri-shell-core = { workspace = true, features = [
+    "apps",
     "provider-audio",
     "provider-bluetooth",
     "provider-brightness",
@@ -29,6 +30,9 @@ wiri-shell-core = { workspace = true, features = [
 # embeds gpui's manifest (per-monitor-v2 DPI awareness, common controls v6).
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "windows-manifest"] }
 raw-window-handle = "0.6"
+# gpui's `RenderImage` holds `image::Frame`s (the launcher's app icons); the
+# same major as gpui's, so nothing more is built.
+image = { version = "0.25", default-features = false }
 
 # Same major as gpui 0.2.2 and wiri-shell-core, so only one `windows` is built.
 [target.'cfg(windows)'.dependencies]

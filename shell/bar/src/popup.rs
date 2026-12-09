@@ -153,6 +153,11 @@ pub fn show_at(hwnd: HWND, rect: Rect, role: Role) -> bool {
     }
 }
 
+/// Whether `hwnd` (a raw `HWND`) is the foreground window.
+pub fn is_foreground(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { GetForegroundWindow() }.0 as isize == hwnd
+}
+
 /// Move and resize a shown popup without activating it. UI thread, outside
 /// gpui updates.
 pub fn move_to(hwnd: HWND, rect: Rect) {
