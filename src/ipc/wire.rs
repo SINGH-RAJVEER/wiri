@@ -54,6 +54,9 @@ pub fn decode(value: Value) -> Result<Request, String> {
                 "Version" | "Outputs" | "Workspaces" | "Windows" | "KeyboardLayouts"
                 | "FocusedOutput" | "FocusedWindow" | "PickWindow" | "PickColor"
                 | "ReturnError" | "OverviewState" => json!({"type":snake_case(&name)}),
+                // wiri-shell's claims, in the externally tagged envelope its command
+                // connection speaks.  Not a niri request: no niri client sends it.
+                "ShellClaims" => json!({"type":"shell_claims","data":data}),
                 "Layers" | "Casts" => return Err(format!("{name} is not available on Windows")),
                 _ => {
                     return Err(format!(

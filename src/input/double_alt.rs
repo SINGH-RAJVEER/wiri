@@ -66,7 +66,7 @@ impl DoubleAlt {
                 consume: true,
                 mask_menu: true,
                 action: Some(Action::OverviewToggle),
-                chorded: false,
+                ..Default::default()
             }
         } else {
             self.first = Some(now);

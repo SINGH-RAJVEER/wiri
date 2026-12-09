@@ -470,13 +470,14 @@
       "description": "Externally tagged requests; supported typed Action and Output variants use PascalCase. Unknown requests receive Err without disconnecting.",
       "oneOf": [
         { "type": "string", "enum": ["Version", "Outputs", "Workspaces", "Windows", "KeyboardLayouts", "FocusedOutput", "FocusedWindow", "PickWindow", "PickColor", "EventStream", "ReturnError", "OverviewState"] },
-        { "type": "object", "minProperties": 1, "maxProperties": 1, "properties": { "Action": { "$ref": "#/$defs/NiriAction" }, "Output": {"type": "object"} }, "additionalProperties": false }
+        { "type": "object", "minProperties": 1, "maxProperties": 1, "properties": { "Action": { "$ref": "#/$defs/NiriAction" }, "Output": {"type": "object"}, "ShellClaims": { "$ref": "#/$defs/ShellClaims", "description": "wiri extension in this envelope (wiri-shell's command connection), not a niri request: the same as the shell_claims request. Answered {\"Ok\":\"Handled\"}." } }, "additionalProperties": false }
       ],
       "examples": [
         "Outputs", "FocusedOutput", "KeyboardLayouts", "PickWindow", "PickColor", "ReturnError", "EventStream",
         { "Action": { "SetColumnWidth": { "change": { "AdjustProportion": 0.1 }, "id": 42 } } },
         { "Action": { "MoveFloatingWindow": { "id": 42, "x": { "SetProportion": 50.0 } } } },
-        { "Output": { "output": "DISPLAY1", "action": { "Scale": { "scale": 1.25 } } } }
+        { "Output": { "output": "DISPLAY1", "action": { "Scale": { "scale": 1.25 } } } },
+        { "ShellClaims": { "claims": ["volume-keys", "quick-settings", "taskbar-keys", "launcher"] } }
       ]
     },
     "NiriReply": {
@@ -1358,9 +1359,35 @@
           "type": "object",
           "required": ["type"],
           "properties": { "type": { "const": "shell_config" } }
+        },
+
+        {
+          "description": "wiri-shell takes over the Windows keys of these claims while this connection stays open (shell_key events tell it about them). A new list replaces the connection's previous one; an empty list releases; closing the connection releases. Several connections: the union. Unknown names are ignored. Also accepted as {\"ShellClaims\":{\"claims\":[...]}} (answered {\"Ok\":\"Handled\"}). Reply: {\"success\":true}.",
+          "type": "object",
+          "required": ["type", "data"],
+          "properties": {
+            "type": { "const": "shell_claims" },
+            "data": { "$ref": "#/$defs/ShellClaims" }
+          },
+          "examples": [
+            { "type": "shell_claims", "data": { "claims": ["volume-keys", "quick-settings", "taskbar-keys", "launcher"] } },
+            { "type": "shell_claims", "data": { "claims": [] } }
+          ]
         }
 
       ]
+    },
+
+    "ShellClaims": {
+      "type": "object",
+      "required": ["claims"],
+      "properties": {
+        "claims": {
+          "type": "array",
+          "description": "volume-keys: VK_VOLUME_UP/DOWN/MUTE. quick-settings: Win+A, Win+Ctrl+V. taskbar-keys: Win+T, Win+B. launcher: the toggle-start-menu action. Other names are ignored (a later wiri may know them).",
+          "items": { "type": "string" }
+        }
+      }
     },
 
     "IpcEvent": {
@@ -1667,6 +1694,25 @@
               }
             }
           }
+        },
+
+        {
+          "description": "A key or action wiri-shell claimed (shell_claims) was kept from Windows; the shell acts on it. Not replayed to a new subscriber; never sent in niri's dialect.",
+          "type": "object",
+          "required": ["type", "data"],
+          "properties": {
+            "type": { "const": "shell_key" },
+            "data": {
+              "type": "object",
+              "required": ["key"],
+              "properties": {
+                "key": { "enum": ["volume_up", "volume_down", "volume_mute", "quick_settings", "volume_panel", "show_bar", "launcher"] }
+              }
+            }
+          },
+          "examples": [
+            { "type": "shell_key", "data": { "key": "volume_up" } }
+          ]
         },
 
         {

@@ -5,7 +5,9 @@
 //! consumes mouse events and dispatches them to the grab handler.
 //!
 //! WH_KEYBOARD_LL is the primary bind engine on the existing hotkey thread.
-//! Only bound non-modifier keys are consumed, with RegisterHotKey as a fallback.
+//! Only bound non-modifier keys are consumed, with RegisterHotKey as a fallback.  While
+//! wiri-shell claims keys (`shell_keys`), the bind engine consumes those too, and the callback
+//! queues their `shell_key` event to the hotkey thread.
 
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock};
@@ -542,6 +544,10 @@ unsafe extern "system" fn keyboard_hook_callback(
     }
     if decision.mask_menu {
         mask_shell_menu();
+    }
+    if let Some(key) = decision.shell_key {
+        // The broadcast runs on the hotkey thread after this callback has returned.
+        crate::input::dispatch::send_work(Box::new(move || crate::input::shell_keys::emit(key)));
     }
     if let Some(action) = decision.action {
         if decision.chorded {

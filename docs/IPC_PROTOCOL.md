@@ -503,12 +503,49 @@ Set the active workspace's layout mode.
 | `subscribe_events` | `event_types: string[]` | Subscribe to live events (see §6) |
 | `reload_config` | — | Hot-reload config.kdl |
 | `shell_config` | — | The `shell { }` section in use, read-only: `result` is `{"config": ShellConfig}`, the same object as the `data` of [`shell_config_changed`](#shell_config_changed) (the defaults, shell off, when the config has no `shell` section) |
+| `shell_claims` | `claims: string[]` | wiri-shell takes over these Windows keys for as long as this connection stays open; see [Shell key claims](#shell-key-claims) |
 | `quit` | — | Gracefully shut down the wiri daemon |
 | `spawn_command` | `command: string`, `args?: string[]` | Spawn an external process; with `args` the arguments are passed intact, without it `command` is split like a Windows command line (quoted paths with spaces work) and the program is searched on PATH |
 | `run_action` (also `action`) | `name: string` (also `action`), `args?: (string \| number \| boolean)[]`, `quoted?: boolean[]` | Run any action by its niri name as if its key were pressed (`wiri-ctl action focus-column-left`, `wiri-ctl action set-column-width +10%`); `args` are the words after the action name in a `binds {}` line; see [§4.8](#48-running-actions) |
 | `list_bindings` | — | List all registered Win32 hotkey bindings (raw: id, modifiers, vk_code) |
 | `get_bindings` | — | List bindings as human-readable `chord + action` table |
 | `set_auto_tile_threshold` | `threshold: usize \| null` | Window count above which auto-tile activates; null = disabled |
+
+#### Shell key claims
+
+wiri-shell asks wiri to keep some Windows keys from Explorer while the shell runs, and to tell the
+shell about them instead (the [`shell_key`](#shell_key) event).  The shell sends the request on its
+persistent command connection, in the externally tagged envelope that connection uses:
+
+```json
+{"ShellClaims":{"claims":["volume-keys","quick-settings","taskbar-keys","launcher"]}}
+```
+
+answered `{"Ok":"Handled"}`.  wiri's own envelope works too:
+`{"type":"shell_claims","data":{"claims":["volume-keys"]}}`, answered `{"success":true,...}`.
+`ShellClaims` is a wiri extension, not a niri request.
+
+| Claim | Kept from Windows | `shell_key` |
+|---|---|---|
+| `volume-keys` | Volume up, volume down and mute (`VK_VOLUME_UP/DOWN/MUTE`, with any modifiers): the key down and its auto-repeat; the key up is swallowed silently | `volume_up`, `volume_down` (again on each auto-repeat), `volume_mute` (once per press) |
+| `quick-settings` | Win+A; Win+Ctrl+V | `quick_settings`; `volume_panel` |
+| `taskbar-keys` | Win+T, Win+B | `show_bar` |
+| `launcher` | The `toggle-start-menu` action, from any source (Win+Space by default, the four-finger swipe down, `wiri-ctl action toggle-start-menu`): Start is not opened | `launcher` |
+
+- **Lifetime.** Claims belong to the connection that sent them.  A new `shell_claims` replaces that
+  connection's previous list; an empty list releases them; when the connection closes (the shell
+  exits or crashes) wiri forgets them at once and every key goes back to Windows.  When several
+  connections claim, the union applies.
+- **Binds win.** A bind in the config on the same chord (including the default binds, and an
+  inhibited bind) keeps the key; the claim covers only chords the config does not bind.
+- **The Win chords** are claimed with exactly those modifiers (Win+Shift+A stays with Windows); wiri
+  masks Start the way it does for its own Win binds, so releasing Win does not open Start.
+- **While `volume-keys` is claimed** wiri's own `volume-up`, `volume-down` and `toggle-volume-mute`
+  actions set the level without asking the taskbar, so Windows' volume flyout does not appear and
+  the shell's OSD shows the change.
+- Unknown claim names are ignored (a newer shell may know more) and logged once.  Media keys are
+  never claimed.  While wiri's own settings window is in the foreground no key is claimed, as no
+  bind fires there.
 
 ---
 
@@ -1232,6 +1269,33 @@ position are kebab-case in both.
 sent again after a reload that changes the section (a reload that leaves it as it was sends
 nothing; a reload that fails sends nothing, the last good section stays).  `shell_config` (§4.7)
 answers with the same object.  Not sent in niri's dialect.
+
+---
+
+### `shell_key`
+
+A key or action that wiri-shell claimed ([Shell key claims](#shell-key-claims)) happened and was
+kept from Windows: the shell acts on it.
+
+```json
+{"type":"shell_key","data":{"key":"volume_up"}}
+```
+
+| `key` | From | The shell |
+|---|---|---|
+| `volume_up`, `volume_down` | The volume keys (each auto-repeat too) | Steps the volume and shows its OSD |
+| `volume_mute` | The mute key (once per press) | Toggles mute |
+| `quick_settings` | Win+A | Opens its quick panel |
+| `volume_panel` | Win+Ctrl+V | Opens its volume panel |
+| `show_bar` | Win+T, Win+B | Shows the bar |
+| `launcher` | The `toggle-start-menu` action | Opens its launcher |
+
+**When:** as it happens, to every subscriber in wiri's dialect.  Not part of the state a new
+subscriber is told first (§6.2), not repeated to a subscriber that falls behind, and never sent in
+niri's dialect.  Before sending `quick_settings`, `volume_panel`, `show_bar` or `launcher`, wiri
+calls `AllowSetForegroundWindow` for the process of each claiming connection, so the window the
+shell opens can take the keyboard (Windows gives that right only to the process that received the
+input, which here is wiri).
 
 ---
 

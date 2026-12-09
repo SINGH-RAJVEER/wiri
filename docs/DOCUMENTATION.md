@@ -501,8 +501,23 @@ matching Windows Settings page. Media, Bluetooth and battery hide themselves whe
 nothing playing, no adapter or no battery. Each module's system watcher runs only while the
 module is configured. The Wi-Fi network list needs Windows' location access for desktop apps
 (Settings > Privacy & security > Location); without it the panel shows the connected network
-only. The `osd` pop-ups do not yet hide Windows' own volume and brightness display. A misspelled module, a height outside 16 to 128 or an empty clock format is an error,
+only. A misspelled module, a height outside 16 to 128 or an empty clock format is an error,
 like every other config error.
+
+While the shell runs, it takes over some Windows keys, and Windows never sees them:
+
+- With `osd { volume }`, the shell handles the volume keys: each press steps the volume, mute
+  toggles, and the shell shows its own pop-up. Windows' volume pop-up never appears, also not for
+  Wiri's `volume-up`, `volume-down` and `toggle-volume-mute` binds. The brightness pop-up is still
+  Windows' own.
+- With a `volume`, `network` or `bluetooth` module in the bar, Win+A opens the shell's quick panel
+  instead of Windows' Quick Settings, and Win+Ctrl+V opens its volume panel.
+- With the taskbar hidden, Win+T and Win+B show the bar.
+- `toggle-start-menu` (Win+Space and the four-finger swipe down) opens the shell's launcher
+  instead of Start.
+
+A bind of your own on one of these chords keeps it. Media keys always stay with Windows. When the
+shell stops or crashes, every key goes back to Windows at once.
 
 Wiri looks for `wiri-shell.exe` next to `wiri.exe`, then on PATH. If it finds neither, it says
 so once, in the log and in a notification. It passes the shell its IPC pipe (`--pipe`). Every

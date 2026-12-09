@@ -485,7 +485,8 @@ fn perform_swipe(
         }
         Swipe::Start => {
             // In the overview, swiping down lands on the selected app, as Enter does.
-            // Elsewhere it opens Start, and closes it again when it is already open.
+            // Elsewhere it opens Start, and closes it again when it is already open (or
+            // wiri-shell's launcher, when the shell claims `launcher`).
             if engine.is_overview() {
                 engine.overview_select(backend);
             } else {

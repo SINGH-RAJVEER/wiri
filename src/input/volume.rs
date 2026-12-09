@@ -10,6 +10,10 @@
 //! shell then steps the volume by its own amount and shows the flyout, and the worker waits for
 //! that step before setting the level wiri chose. The flyout follows the final level.
 //!
+//! While wiri-shell claims the volume keys (`shell_keys`, `osd { volume }`), the shell's OSD
+//! replaces the flyout: the taskbar is not asked, the level is set directly, and the shell shows
+//! the change it observes.
+//!
 //! The waiting happens on a worker thread, never on the hotkey thread that runs binds. Requests
 //! that arrive while it works are merged into one change.
 
@@ -182,9 +186,12 @@ fn apply(change: i32, toggle_mute: bool) -> windows::core::Result<()> {
             .Activate(CLSCTX_ALL, None)?
     };
     let context = std::ptr::null();
+    // Read once per change: a claim that starts or ends meanwhile applies to the next one.
+    let windows_flyout = !super::shell_keys::claimed(super::shell_keys::Claim::VolumeKeys);
     if toggle_mute {
         let muted = unsafe { volume.GetMute()? }.as_bool();
-        let shell_toggled = shell_command(APPCOMMAND_VOLUME_MUTE)
+        let shell_toggled = windows_flyout
+            && shell_command(APPCOMMAND_VOLUME_MUTE)
             && wait_for(|| unsafe { volume.GetMute() }.is_ok_and(|now| now.as_bool() != muted));
         if !shell_toggled {
             unsafe { volume.SetMute(!muted, context)? };
@@ -199,7 +206,7 @@ fn apply(change: i32, toggle_mute: bool) -> windows::core::Result<()> {
         } else {
             APPCOMMAND_VOLUME_DOWN
         };
-        if shell_command(command) && can_move {
+        if windows_flyout && shell_command(command) && can_move {
             wait_for(|| {
                 unsafe { volume.GetMasterVolumeLevelScalar() }.is_ok_and(|now| now != level)
             });

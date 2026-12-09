@@ -20,6 +20,7 @@ pub mod pointer_settings;
 pub mod recent;
 pub(crate) mod rule_scroll;
 pub(crate) mod scroll_emulation;
+pub mod shell_keys;
 pub mod snap_guide;
 pub mod system_actions;
 pub mod volume;

@@ -3,7 +3,7 @@
 //! inhibition, or releasing its modifiers first. Unbound downs are never captured later.
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,8 @@ pub struct Decision {
     /// merged into one diagonal grid action, so the engine continues from the state the
     /// first arrow started on instead of from where it already moved the focus.
     pub chorded: bool,
+    /// wiri-shell claimed the key (`crate::input::shell_keys`): tell it, the key is consumed.
+    pub shell_key: Option<super::shell_keys::ShellKey>,
 }
 
 /// The vertical arrow that opened a `unified-grid` chord, and what it needs to be
@@ -142,7 +144,16 @@ pub struct KeyboardEngine {
     chord: Option<ChordPending>,
     /// `layout { unified-grid-chord-ms }`; `0` disables merging.
     chord_ms: u32,
+    /// The claim mask wiri-shell holds (`shell_keys::CLAIMS` for the hook's engine).  Read with
+    /// one atomic load per key press: the hook never waits on the IPC side.
+    shell_claims: &'static AtomicU8,
+    /// Keys whose down went to wiri-shell: their repeats and their up are consumed too, even
+    /// when the claim ends while the key is held, so no application sees a lone up.
+    shell_captured: HashMap<u32, super::shell_keys::ShellKey>,
 }
+
+/// The claim source of an engine that is not the hook's: nothing is ever claimed.
+static NO_SHELL_CLAIMS: AtomicU8 = AtomicU8::new(0);
 impl Default for KeyboardEngine {
     fn default() -> Self {
         Self {
@@ -155,10 +166,20 @@ impl Default for KeyboardEngine {
             latin: None,
             chord: None,
             chord_ms: 0,
+            shell_claims: &NO_SHELL_CLAIMS,
+            shell_captured: HashMap::new(),
         }
     }
 }
 impl KeyboardEngine {
+    /// An engine that hands the keys wiri-shell claims in `claims` to the shell.
+    pub fn with_shell_claims(claims: &'static AtomicU8) -> Self {
+        Self {
+            shell_claims: claims,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_overview_state(&mut self, open: Arc<AtomicBool>) {
         self.overview_open = Some(open);
         self.overview_enter_down = false;
@@ -294,9 +315,10 @@ impl KeyboardEngine {
             return true;
         }
         if pressed {
-            self.captured.contains_key(&vk)
+            self.captured.contains_key(&vk) || self.shell_captured.contains_key(&vk)
         } else {
-            self.captured.remove(&vk).is_some()
+            let shell = self.shell_captured.remove(&vk).is_some();
+            self.captured.remove(&vk).is_some() || shell
         }
     }
     pub fn event(&mut self, vk: u32, pressed: bool, now: Instant) -> Decision {
@@ -397,8 +419,14 @@ impl KeyboardEngine {
                 return Decision {
                     consume: true,
                     action,
-                    mask_menu: false,
-                    chorded: false,
+                    ..Decision::default()
+                };
+            }
+            // The up of a key wiri-shell took is swallowed silently.
+            if self.shell_captured.remove(&vk).is_some() {
+                return Decision {
+                    consume: true,
+                    ..Decision::default()
                 };
             }
             return Decision::default();
@@ -416,8 +444,14 @@ impl KeyboardEngine {
             return Decision {
                 consume: true,
                 action,
-                mask_menu: false,
-                chorded: false,
+                ..Decision::default()
+            };
+        }
+        if let Some(&key) = self.shell_captured.get(&vk) {
+            return Decision {
+                consume: true,
+                shell_key: key.repeats().then_some(key),
+                ..Decision::default()
             };
         }
         // Do not steal an auto-repeat whose first down reached the application.
@@ -426,7 +460,8 @@ impl KeyboardEngine {
         }
         let mods = self.modifiers();
         let Some(key) = self.bound_key(mods, vk) else {
-            return Decision::default();
+            // No bind names the chord: wiri-shell may have claimed it.
+            return self.shell_claim(mods, vk);
         };
         if !self.active(key) {
             return Decision::default();
@@ -444,7 +479,28 @@ impl KeyboardEngine {
             consume: true,
             action,
             mask_menu: mods & (1 | 8) != 0,
-            chorded: false,
+            ..Decision::default()
+        }
+    }
+
+    /// The first down of a key no bind names: consumed and handed to wiri-shell when the shell
+    /// claims it, with the menu mask for a Win chord (as for a bind, so releasing Win does not
+    /// open Start).  An inhibited or absent bind is not this: a chord the config binds is the
+    /// user's, whatever the shell claims.
+    fn shell_claim(&mut self, mods: u32, vk: u32) -> Decision {
+        let claims = self.shell_claims.load(Ordering::Relaxed);
+        if claims == 0 {
+            return Decision::default();
+        }
+        let Some(key) = super::shell_keys::classify(claims, mods, vk) else {
+            return Decision::default();
+        };
+        self.shell_captured.insert(vk, key);
+        Decision {
+            consume: true,
+            mask_menu: mods & (1 | 8) != 0,
+            shell_key: Some(key),
+            ..Decision::default()
         }
     }
     /// RegisterHotKey is only a down fallback when the LL hook cannot observe input.
@@ -455,8 +511,11 @@ impl KeyboardEngine {
         self.bindings.get_mut(&key)?.fire(repeat, now)
     }
 }
-pub static ENGINE: LazyLock<Mutex<KeyboardEngine>> =
-    LazyLock::new(|| Mutex::new(KeyboardEngine::default()));
+pub static ENGINE: LazyLock<Mutex<KeyboardEngine>> = LazyLock::new(|| {
+    Mutex::new(KeyboardEngine::with_shell_claims(
+        &super::shell_keys::CLAIMS,
+    ))
+});
 
 /// Install the Latin-key fallback for the layout that is active now.
 ///
@@ -1073,5 +1132,156 @@ mod tests {
         assert!(down.consume && down.action.is_none());
         e.event(0x11, false, t);
         assert_eq!(e.event(0xE2, false, t).action, Some(Action::Refresh));
+    }
+
+    // ---- wiri-shell's key claims ---------------------------------------------------------
+
+    use super::super::shell_keys::{Claim, ShellKey};
+    use super::super::MOD_WIN;
+
+    const LWIN: u32 = 0x5B;
+    const LCTRL: u32 = 0xA2;
+    const VOLUME_UP: u32 = 0xAF;
+    const VOLUME_MUTE: u32 = 0xAD;
+
+    /// An engine with claims of its own (tests must not share the hook's mask).
+    fn claiming(claims: &[Claim]) -> (KeyboardEngine, &'static AtomicU8) {
+        let mask = claims.iter().fold(0, |mask, claim| mask | claim.bit());
+        let source: &'static AtomicU8 = Box::leak(Box::new(AtomicU8::new(mask)));
+        (KeyboardEngine::with_shell_claims(source), source)
+    }
+
+    #[test]
+    fn a_claimed_volume_key_goes_to_the_shell_down_and_repeat_with_a_silent_up() {
+        let t = Instant::now();
+        let (mut e, _) = claiming(&[Claim::VolumeKeys]);
+        let down = e.event(VOLUME_UP, true, t);
+        assert!(down.consume);
+        assert_eq!(down.shell_key, Some(ShellKey::VolumeUp));
+        assert!(down.action.is_none() && !down.mask_menu);
+        let repeat = e.event(VOLUME_UP, true, t);
+        assert!(repeat.consume);
+        assert_eq!(repeat.shell_key, Some(ShellKey::VolumeUp));
+        let up = e.event(VOLUME_UP, false, t);
+        assert!(up.consume && up.shell_key.is_none());
+        // Mute is not toggled again by the key's auto-repeat.
+        assert_eq!(
+            e.event(VOLUME_MUTE, true, t).shell_key,
+            Some(ShellKey::VolumeMute)
+        );
+        let repeat = e.event(VOLUME_MUTE, true, t);
+        assert!(repeat.consume && repeat.shell_key.is_none());
+        assert!(e.event(VOLUME_MUTE, false, t).consume);
+    }
+
+    #[test]
+    fn without_a_claim_nothing_is_swallowed() {
+        let t = Instant::now();
+        for mut e in [KeyboardEngine::default(), claiming(&[]).0] {
+            for (mods, vk) in [(None, VOLUME_UP), (Some(LWIN), 0x41), (Some(LWIN), 0x54)] {
+                if let Some(m) = mods {
+                    assert!(!e.event(m, true, t).consume);
+                }
+                let down = e.event(vk, true, t);
+                assert!(!down.consume && down.shell_key.is_none());
+                assert!(!e.event(vk, true, t).consume, "repeat");
+                assert!(!e.event(vk, false, t).consume);
+                if let Some(m) = mods {
+                    assert!(!e.event(m, false, t).consume);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claimed_win_chords_mask_start_and_name_their_event() {
+        let t = Instant::now();
+        let (mut e, _) = claiming(&[Claim::QuickSettings, Claim::TaskbarKeys]);
+        e.event(LWIN, true, t);
+        let a = e.event(0x41, true, t);
+        assert!(a.consume && a.mask_menu);
+        assert_eq!(a.shell_key, Some(ShellKey::QuickSettings));
+        // A held Win+A does not reopen the panel on every repeat.
+        let repeat = e.event(0x41, true, t);
+        assert!(repeat.consume && repeat.shell_key.is_none());
+        assert!(e.event(0x41, false, t).consume);
+        assert_eq!(e.event(0x54, true, t).shell_key, Some(ShellKey::ShowBar));
+        assert!(e.event(0x54, false, t).consume);
+        assert_eq!(e.event(0x42, true, t).shell_key, Some(ShellKey::ShowBar));
+        assert!(e.event(0x42, false, t).consume);
+        // Win+V (clipboard history) stays with Windows; Win+Ctrl+V is the volume panel.
+        assert!(!e.event(0x56, true, t).consume);
+        assert!(!e.event(0x56, false, t).consume);
+        e.event(LCTRL, true, t);
+        let v = e.event(0x56, true, t);
+        assert!(v.consume && v.mask_menu);
+        assert_eq!(v.shell_key, Some(ShellKey::VolumePanel));
+        assert!(e.event(0x56, false, t).consume);
+        e.event(LCTRL, false, t);
+        assert!(
+            !e.event(LWIN, false, t).consume,
+            "modifiers always pass through"
+        );
+    }
+
+    #[test]
+    fn a_bind_on_the_same_chord_wins_over_a_claim() {
+        let t = Instant::now();
+        let (mut e, _) = claiming(&[Claim::QuickSettings, Claim::VolumeKeys]);
+        e.configure(
+            &[
+                (MOD_WIN, 0x41, Action::Refresh),
+                (0, VOLUME_UP, Action::Quit),
+            ],
+            &HashMap::new(),
+        );
+        e.event(LWIN, true, t);
+        let a = e.event(0x41, true, t);
+        assert_eq!(a.action, Some(Action::Refresh));
+        assert!(a.shell_key.is_none());
+        e.event(0x41, false, t);
+        e.event(LWIN, false, t);
+        let up = e.event(VOLUME_UP, true, t);
+        assert_eq!(up.action, Some(Action::Quit));
+        assert!(up.shell_key.is_none());
+        e.event(VOLUME_UP, false, t);
+        // An inhibited bind still owns its chord: the key goes to the application.
+        e.toggle_inhibit();
+        let inhibited = e.event(VOLUME_UP, true, t);
+        assert!(!inhibited.consume && inhibited.shell_key.is_none());
+        e.event(VOLUME_UP, false, t);
+        // A chord the config does not bind is the shell's.
+        e.toggle_inhibit();
+        assert_eq!(e.event(0xAE, true, t).shell_key, Some(ShellKey::VolumeDown));
+    }
+
+    #[test]
+    fn a_held_key_keeps_its_owner_when_the_claim_changes() {
+        let t = Instant::now();
+        let (mut e, source) = claiming(&[Claim::VolumeKeys]);
+        assert!(e.event(VOLUME_UP, true, t).consume);
+        // The shell exits while the key is held: the rest of the press is still swallowed,
+        // so no application sees a lone up.
+        source.store(0, Ordering::Relaxed);
+        assert!(e.event(VOLUME_UP, true, t).consume);
+        assert!(e.event(VOLUME_UP, false, t).consume);
+        // The next press is Windows' again.
+        assert!(!e.event(VOLUME_UP, true, t).consume);
+        // A claim made while the key is held does not steal its repeats or its up.
+        source.store(Claim::VolumeKeys.bit(), Ordering::Relaxed);
+        assert!(!e.event(VOLUME_UP, true, t).consume);
+        assert!(!e.event(VOLUME_UP, false, t).consume);
+    }
+
+    #[test]
+    fn a_modal_surface_retires_a_claimed_key_without_leaking_its_up() {
+        let t = Instant::now();
+        let (mut e, _) = claiming(&[Claim::VolumeKeys]);
+        assert!(e.event(VOLUME_UP, true, t).consume);
+        assert!(e.modal_event(VOLUME_UP, false));
+        assert!(
+            !e.modal_event(VOLUME_UP, true),
+            "a new press under the surface is not ours"
+        );
     }
 }

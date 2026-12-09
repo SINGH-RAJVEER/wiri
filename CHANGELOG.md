@@ -14,6 +14,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - IPC: the `shell_config_changed` event carries the section. Subscribers get it right after
   `config_loaded` when they subscribe, and again when a reload changes the section. A
   `shell_config` request returns the same object.
+- While wiri-shell runs, it can take over Windows keys: the volume keys (with `osd { volume }`,
+  so Windows' volume pop-up no longer appears), Win+A and Win+Ctrl+V (its quick and volume
+  panels), Win+T and Win+B (show the bar while the taskbar is hidden), and `toggle-start-menu`
+  (its launcher). Binds in the config on the same chord win. The keys return to Windows as soon
+  as the shell stops. IPC: the `shell_claims` request (also `{"ShellClaims":{...}}`) and the
+  `shell_key` event, which niri clients never see.
 - Release ZIPs include `wiri-shell.exe`.
 - Tiles follow work-area changes at once: an app bar appearing, moving or closing, or the
   taskbar being hidden or set to auto-hide, re-lays out the affected monitors (previously

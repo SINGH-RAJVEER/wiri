@@ -49,6 +49,36 @@ pub struct IpcServer {
     /// is told after `config_loaded`, what `shell_config` answers, and what a reload is compared
     /// with so that an unchanged section sends nothing.
     shell_config: parking_lot::Mutex<Option<crate::config::shell_config::ShellConfig>>,
+    /// wiri-shell's key claims, per connection (`shell_claims`); it drives the mask the
+    /// keyboard hook reads.
+    shell_claims: &'static crate::input::shell_keys::ClaimRegistry,
+    /// Numbers the connections, so that claims end with the connection that made them.
+    next_connection: std::sync::atomic::AtomicU64,
+}
+
+/// Forgets a connection's key claims when its handler ends, however it ends (the client closed,
+/// a write failed, the request stream turned into an event stream).
+/// The process at the client end of `pipe`.
+fn pipe_client_pid(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let mut pid = 0u32;
+    let handle = windows::Win32::Foundation::HANDLE(pipe.as_raw_handle());
+    // SAFETY: the handle is the live pipe instance; the call only writes `pid`.
+    unsafe { windows::Win32::System::Pipes::GetNamedPipeClientProcessId(handle, &mut pid) }
+        .ok()
+        .map(|()| pid)
+        .filter(|&pid| pid != 0)
+}
+
+struct ConnectionClaims {
+    registry: &'static crate::input::shell_keys::ClaimRegistry,
+    connection: u64,
+}
+
+impl Drop for ConnectionClaims {
+    fn drop(&mut self) {
+        self.registry.release(self.connection);
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +156,7 @@ impl IpcServer {
         let (event_tx, _) = broadcast::channel(64);
         crate::screenshot::set_event_sender(event_tx.clone());
         crate::input::pointer_settings::set_event_sender(event_tx.clone());
+        crate::input::shell_keys::set_event_sender(event_tx.clone());
         Self {
             event_tx,
             engine: None,
@@ -136,7 +167,17 @@ impl IpcServer {
             mirror: parking_lot::Mutex::new(Mirror::default()),
             last_config: parking_lot::Mutex::new((0, None)),
             shell_config: parking_lot::Mutex::new(None),
+            shell_claims: &crate::input::shell_keys::REGISTRY,
+            next_connection: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// `shell_claims` from `connection`: what it claims becomes `claims` (see
+    /// `crate::input::shell_keys`).  Answered here, not on the blocking pool: it takes one
+    /// short lock and never the engine.
+    fn set_shell_claims(&self, connection: u64, claims: &[String]) -> serde_json::Value {
+        self.shell_claims.set(connection, claims);
+        serde_json::json!({"success": true})
     }
 
     /// Tell the server which config file is in use.
@@ -496,6 +537,16 @@ impl IpcServer {
     ) -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let connection = self
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _claims = ConnectionClaims {
+            registry: self.shell_claims,
+            connection,
+        };
+        if let Some(pid) = pipe_client_pid(&pipe) {
+            self.shell_claims.set_client_pid(connection, pid);
+        }
         let mut buffer = [0u8; 8192];
         let mut framer = super::wire::Framer::default();
         let mut queued = std::collections::VecDeque::new();
@@ -581,6 +632,8 @@ impl IpcServer {
                         Ok(value) => serde_json::json!({"success":true,"result":{"color":value}}),
                         Err(error) => serde_json::json!({"success":false,"error":error}),
                     }
+                } else if let IpcMessage::ShellClaims { claims } = &request.message {
+                    self.set_shell_claims(connection, claims)
                 } else {
                     self.respond(request.message).await
                 };
@@ -883,6 +936,10 @@ impl IpcServer {
                     config_revision: revision,
                 };
                 serde_json::json!({"success":true,"result":identity})
+            }
+            // Claims belong to a connection: `handle_client` answers them.
+            IpcMessage::ShellClaims { .. } => {
+                serde_json::json!({"success":false,"error":"shell_claims needs a connection of its own"})
             }
             IpcMessage::ShellConfig => {
                 // Before the first publication (only a moment at startup) the section is the
@@ -2619,6 +2676,8 @@ fn is_query(message: &IpcMessage) -> bool {
             | IpcMessage::Version
             | IpcMessage::SettingsStatus
             | IpcMessage::ShellConfig
+            // Claims change keys, not windows or workspaces.
+            | IpcMessage::ShellClaims { .. }
             | IpcMessage::ReturnError
     )
 }
@@ -4361,6 +4420,191 @@ mod tests {
             serde_json::to_value(IpcEvent::ShellConfigChanged { config: shell_on() }).unwrap()
                 ["data"]
         );
+    }
+
+    // ---- wiri-shell's key claims ----------------------------------------------------------
+
+    /// A server whose claims drive a mask of their own, not the keyboard hook's.
+    fn server_with_own_claims() -> (IpcServer, &'static crate::input::shell_keys::ClaimRegistry) {
+        let mask: &'static std::sync::atomic::AtomicU8 =
+            Box::leak(Box::new(std::sync::atomic::AtomicU8::new(0)));
+        let registry: &'static _ =
+            Box::leak(Box::new(crate::input::shell_keys::ClaimRegistry::new(mask)));
+        let mut server = IpcServer::new();
+        server.shell_claims = registry;
+        (server, registry)
+    }
+
+    #[test]
+    fn shell_claims_is_accepted_in_both_envelopes_and_answered_in_each() {
+        use super::super::wire::{decode, reply, Dialect};
+        let claims = serde_json::json!(["volume-keys", "launcher"]);
+        // The contract's spelling, on the shell's command connection.
+        let tagged = decode(serde_json::json!({"ShellClaims":{"claims":claims}})).unwrap();
+        // wiri's own envelope.
+        let adjacent =
+            decode(serde_json::json!({"type":"shell_claims","data":{"claims":claims}})).unwrap();
+        for request in [&tagged, &adjacent] {
+            match &request.message {
+                IpcMessage::ShellClaims { claims } => {
+                    assert_eq!(claims, &["volume-keys", "launcher"])
+                }
+                other => panic!("unexpected {:?}", other),
+            }
+            assert_eq!(request.name, "shell_claims");
+            assert!(is_query(&request.message), "claims change no window");
+        }
+        let (server, _) = server_with_own_claims();
+        let answer = server.set_shell_claims(1, &[]);
+        assert_eq!(
+            reply(tagged.dialect, &tagged.name, answer.clone()),
+            serde_json::json!({"Ok":"Handled"})
+        );
+        assert_eq!(adjacent.dialect, Dialect::Wiri);
+        assert_eq!(
+            reply(adjacent.dialect, &adjacent.name, answer),
+            serde_json::json!({"success":true,"schema_version":super::super::wire::SCHEMA_VERSION})
+        );
+        // Malformed claims are an error of the request, not of the connection.
+        assert!(decode(serde_json::json!({"ShellClaims":{"claims":"volume-keys"}})).is_err());
+        assert!(decode(serde_json::json!({"type":"shell_claims","data":{"claims":[1]}})).is_err());
+        // An empty object is an empty list: it releases.
+        match decode(serde_json::json!({"ShellClaims":{}}))
+            .unwrap()
+            .message
+        {
+            IpcMessage::ShellClaims { claims } => assert!(claims.is_empty()),
+            other => panic!("unexpected {:?}", other),
+        }
+        // Outside a connection there is nothing to tie the claims to.
+        assert_eq!(
+            server.process_message(IpcMessage::ShellClaims { claims: vec![] })["success"],
+            false
+        );
+    }
+
+    #[test]
+    fn claims_end_with_the_connection_that_made_them() {
+        let (server, registry) = server_with_own_claims();
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let shell = ConnectionClaims {
+            registry,
+            connection: 1,
+        };
+        let other = ConnectionClaims {
+            registry,
+            connection: 2,
+        };
+        server.set_shell_claims(1, &names(&["volume-keys", "quick-settings"]));
+        server.set_shell_claims(2, &names(&["taskbar-keys", "not-yet-invented"]));
+        assert_eq!(registry.effective(), 1 | 2 | 4);
+        // A new list replaces the connection's previous one.
+        server.set_shell_claims(1, &names(&["volume-keys"]));
+        assert_eq!(registry.effective(), 1 | 4);
+        // The shell exits or crashes: its connection's handler ends.
+        drop(shell);
+        assert_eq!(registry.effective(), 4);
+        drop(other);
+        assert_eq!(registry.effective(), 0);
+        // Connections are numbered apart.
+        let first = server
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let second = server
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn shell_key_is_a_wiri_event_outside_the_replay() {
+        use crate::input::shell_keys::ShellKey;
+        let event = IpcEvent::ShellKey {
+            key: ShellKey::VolumeUp,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"type":"shell_key","data":{"key":"volume_up"}})
+        );
+        // A niri client never sees it.
+        assert_eq!(
+            super::super::wire::event(super::super::wire::Dialect::Niri, &event),
+            None
+        );
+        assert!(subscription_allows_event(
+            &["shell_key".into()],
+            &serde_json::to_value(&event).unwrap()
+        ));
+        let (server, _engine) = server_with_windows(&[100]);
+        let (mut rx, replay) = server.subscribe_with_replay();
+        server.broadcast_event(event);
+        assert_eq!(types(&drain(&mut rx)), ["shell_key"]);
+        // A later subscriber is not told a key it was not there for.
+        let (_rx, replay_after) = server.subscribe_with_replay();
+        assert_eq!(types(&replay), types(&replay_after));
+        assert!(!types(&replay_after).contains(&"shell_key".to_string()));
+    }
+
+    #[test]
+    fn the_documented_shell_claims_and_shell_key_match_the_wire() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../docs/IPC_SCHEMA.json")).unwrap();
+        let defs = &schema["$defs"];
+        let entry = |list: &str, name: &str| {
+            defs[list]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["properties"]["type"]["const"] == name)
+                .unwrap_or_else(|| panic!("{name} is not documented in {list}"))
+                .clone()
+        };
+        let request = entry("IpcMessage", "shell_claims");
+        for example in request["examples"].as_array().unwrap() {
+            let decoded = super::super::wire::decode(example.clone()).unwrap();
+            assert!(matches!(decoded.message, IpcMessage::ShellClaims { .. }));
+            assert_eq!(serde_json::to_value(&decoded.message).unwrap(), *example);
+        }
+        let event = entry("IpcEvent", "shell_key");
+        let keys = event["properties"]["data"]["properties"]["key"]["enum"]
+            .as_array()
+            .unwrap();
+        use crate::input::shell_keys::ShellKey;
+        let all = [
+            ShellKey::VolumeUp,
+            ShellKey::VolumeDown,
+            ShellKey::VolumeMute,
+            ShellKey::QuickSettings,
+            ShellKey::VolumePanel,
+            ShellKey::ShowBar,
+            ShellKey::Launcher,
+        ];
+        assert_eq!(keys.len(), all.len());
+        for key in all {
+            assert!(
+                keys.contains(&serde_json::to_value(key).unwrap()),
+                "{key:?}"
+            );
+        }
+        for example in event["examples"].as_array().unwrap() {
+            let decoded: IpcEvent = serde_json::from_value(example.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), *example);
+        }
+        // The claim names the schema lists are the ones wiri knows.
+        let described = defs["ShellClaims"]["properties"]["claims"]["description"]
+            .as_str()
+            .unwrap();
+        for claim in crate::input::shell_keys::Claim::ALL {
+            assert!(described.contains(claim.name()), "{}", claim.name());
+        }
+        // The protocol document shows the same shapes.
+        let protocol = include_str!("../../docs/IPC_PROTOCOL.md");
+        for line in [
+            r#"{"ShellClaims":{"claims":["volume-keys","quick-settings","taskbar-keys","launcher"]}}"#,
+            r#"{"type":"shell_key","data":{"key":"volume_up"}}"#,
+        ] {
+            assert!(protocol.contains(line), "IPC_PROTOCOL.md lacks {line}");
+        }
     }
 
     #[test]

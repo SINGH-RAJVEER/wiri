@@ -766,6 +766,15 @@ pub enum IpcMessage {
     /// `{"config": ShellConfig}`.  Read-only.
     #[serde(rename = "shell_config")]
     ShellConfig,
+    /// wiri-shell takes over the Windows keys of these claims (`volume-keys`,
+    /// `quick-settings`, `taskbar-keys`, `launcher`) for as long as this connection stays
+    /// open; a new list replaces the connection's previous one and an empty list releases.
+    /// Unknown names are ignored.  Also accepted as `{"ShellClaims":{"claims":[...]}}`.
+    #[serde(rename = "shell_claims")]
+    ShellClaims {
+        #[serde(default)]
+        claims: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -889,6 +898,13 @@ pub enum IpcEvent {
     #[serde(rename = "shell_config_changed")]
     ShellConfigChanged {
         config: crate::config::shell_config::ShellConfig,
+    },
+
+    /// A key wiri-shell claimed (`shell_claims`) was pressed and kept from Windows: the shell
+    /// acts on it.  Not part of the state a new subscriber is told first.
+    #[serde(rename = "shell_key")]
+    ShellKey {
+        key: crate::input::shell_keys::ShellKey,
     },
 
     /// Fired when keyboard focus moves to a different tracked window.
